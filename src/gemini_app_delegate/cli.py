@@ -788,6 +788,30 @@ def _restore_sidebar(cua: CuaClient, pid: int, window_id: int, sidebar_was_open:
         pass
 
 
+def _open_folder_menu_items(
+    cua: CuaClient, pid: int, window_id: int, els: List[Dict[str, Any]], attempts: int = 3
+) -> List[Dict[str, Any]]:
+    """Open the Connected Folders menu and parse it, retrying with a growing wait.
+
+    The menu renders asynchronously; a single 0.35s read raced with window
+    animations and produced spurious FOLDER_MENU_EMPTY errors.
+    """
+    for attempt in range(1, attempts + 1):
+        folder_btn = find_folder_chip_button(els)
+        if folder_btn is None:
+            break
+        cua.click_token(pid, window_id, folder_btn["element_token"], allow_ax_25204=True)
+        time.sleep(0.35 * attempt)
+        menu_state = cua.get_elements(pid, window_id, max_depth=14, max_elements=250, timeout_ms=5000)
+        items = parse_folder_menu_items(menu_state["elements"])
+        if items:
+            return items
+        _dismiss_open_menu_if_any(cua, pid, window_id)
+        time.sleep(0.4)
+        els = cua.get_elements(pid, window_id, max_depth=14, max_elements=200, timeout_ms=5000)["elements"]
+    return []
+
+
 def read_authorized_folders(cua: CuaClient, *, force_refresh: bool = False) -> List[Dict[str, str]]:
     if not force_refresh and FOLDERS_CACHE_FILE.exists():
         try:
@@ -802,12 +826,7 @@ def read_authorized_folders(cua: CuaClient, *, force_refresh: bool = False) -> L
         sidebar_was_open = False
         try:
             sidebar_was_open, els = _prepare_new_task_view(cua, pid, window_id)
-            folder_btn = find_folder_chip_button(els)
-            assert folder_btn is not None
-            cua.click_token(pid, window_id, folder_btn["element_token"], allow_ax_25204=True)
-            time.sleep(0.35)
-            menu_state = cua.get_elements(pid, window_id, max_depth=14, max_elements=250, timeout_ms=5000)
-            items = parse_folder_menu_items(menu_state["elements"])
+            items = _open_folder_menu_items(cua, pid, window_id, els)
             clean = [{"name": it["name"], "path": it["path"], "resolved_path": it["resolved_path"]} for it in items]
             _write_cached_folders(clean)
             return clean
@@ -875,12 +894,7 @@ def dispatch_task(
         try:
             sidebar_was_open, els = _prepare_new_task_view(cua, pid, window_id)
 
-            folder_btn = find_folder_chip_button(els)
-            assert folder_btn is not None
-            cua.click_token(pid, window_id, folder_btn["element_token"], allow_ax_25204=True)
-            time.sleep(0.35)
-            menu_state = cua.get_elements(pid, window_id, max_depth=14, max_elements=250, timeout_ms=5000)
-            live_items = parse_folder_menu_items(menu_state["elements"])
+            live_items = _open_folder_menu_items(cua, pid, window_id, els)
             if not live_items:
                 raise DelegateError("Could not read Connected Folders menu items from Gemini.app.", code="FOLDER_MENU_EMPTY")
 
@@ -996,16 +1010,20 @@ def inspect_job_status(job_id: str, *, check_ui: bool = False) -> Dict[str, Any]
         try:
             cua = CuaClient()
             pid, window_id, _ = cua.find_gemini_window()
-            st = cua.get_elements(
-                pid,
-                window_id,
-                max_depth=6,
-                max_elements=140,
-                timeout_ms=3000,
-                query="进行中|准备就绪|In progress|Ready|回答了|task.md|stop_button",
-            )
+            # Declare UI use: never read the window while another harness is dispatching.
+            with dispatch_lock(timeout_sec=3.0):
+                st = cua.get_elements(
+                    pid,
+                    window_id,
+                    max_depth=6,
+                    max_elements=140,
+                    timeout_ms=3000,
+                    query="进行中|准备就绪|In progress|Ready|回答了|task.md|stop_button",
+                )
             labels = [str(e.get("label") or "") for e in st["elements"] if e.get("label")]
             ui_hint = " | ".join(labels[:8])
+        except DelegateError as exc:
+            ui_hint = "ui_check_skipped: dispatch in progress" if exc.code == "LOCK_TIMEOUT" else f"ui_check_error: {exc}"
         except Exception as exc:
             ui_hint = f"ui_check_error: {exc}"
 
