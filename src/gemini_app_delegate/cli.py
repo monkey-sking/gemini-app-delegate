@@ -35,13 +35,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from . import __version__
+from . import __version__, native_ax
 
 CACHE_DIR = Path.home() / ".cache" / "gemini-app-delegate"
 JOBS_DIR = CACHE_DIR / "jobs"
 LOCK_FILE = CACHE_DIR / "dispatch.lock"
 FOLDERS_CACHE_FILE = CACHE_DIR / "folders_cache.json"
 FOLDERS_CACHE_TTL_SEC = 600
+MENU_READ_MAX_ELEMENTS = 1500
+MENU_READ_FALLBACK_MAX_ELEMENTS = 2000
 GEMINI_APP_BUNDLE = Path("/Applications/Gemini.app")
 SENTINEL_PREFIX = "<!-- GEMINI_DELEGATE_DONE:"
 SENTINEL_SUFFIX = " -->"
@@ -373,6 +375,8 @@ class CuaClient:
     def __init__(self, binary: Optional[str] = None, session: Optional[str] = None):
         self.binary = resolve_cua_driver_bin(binary)
         self.session = session or f"gemini-delegate-{os.getpid()}-{secrets.token_hex(3)}"
+        self._cursor_disabled = False
+        self._supports_post_action_wait = True
 
     def _require_binary(self) -> str:
         if not self.binary:
@@ -406,6 +410,23 @@ class CuaClient:
             return json.loads(out)
         except json.JSONDecodeError:
             return {"raw": out}
+
+    def disable_cursor_overlay(self) -> None:
+        """Disable the session's agent cursor overlay to eliminate cua-driver's 600ms/move floor."""
+        if self._cursor_disabled:
+            return
+        try:
+            self.call("set_agent_cursor_enabled", {"enabled": False}, timeout=5.0)
+        except Exception:
+            pass
+        self._cursor_disabled = True
+
+    def end_session(self) -> None:
+        """Best-effort cleanup of the cua-driver lifecycle session."""
+        try:
+            self.call("end_session", {}, timeout=5.0)
+        except Exception:
+            pass
 
     def find_gemini_window(self) -> Tuple[int, int, Dict[str, Any]]:
         res = self.call("list_windows", {"app": "Gemini"})
@@ -454,6 +475,26 @@ class CuaClient:
             )
         return res
 
+    def _call_with_optional_post_wait(
+        self,
+        tool: str,
+        args: Dict[str, Any],
+        *,
+        post_action_wait: Optional[str],
+    ) -> Any:
+        payload = dict(args)
+        use_paw = bool(post_action_wait and self._supports_post_action_wait)
+        if use_paw:
+            payload["post_action_wait"] = post_action_wait
+        try:
+            return self.call(tool, payload)
+        except DelegateError as exc:
+            if use_paw and "post_action_wait" in str(exc):
+                self._supports_post_action_wait = False
+                payload.pop("post_action_wait", None)
+                return self.call(tool, payload)
+            raise
+
     def click_token(
         self,
         pid: int,
@@ -462,6 +503,7 @@ class CuaClient:
         *,
         action: Optional[str] = None,
         allow_ax_25204: bool = False,
+        post_action_wait: Optional[str] = "none",
     ) -> Any:
         args: Dict[str, Any] = {
             "pid": pid,
@@ -472,24 +514,30 @@ class CuaClient:
         if action:
             args["action"] = action
         try:
-            return self.call("click", args)
+            return self._call_with_optional_post_wait("click", args, post_action_wait=post_action_wait)
         except DelegateError as exc:
             # macOS NSMenu popups frequently return -25204 from AXPress even though the menu opened cleanly.
             if allow_ax_25204 and "-25204" in str(exc):
                 return {"warning": "ax_25204_ignored"}
             raise
 
-    def type_into(self, pid: int, window_id: int, token: str, text: str) -> Any:
-        return self.call(
-            "type_text",
-            {
-                "pid": pid,
-                "window_id": window_id,
-                "element_token": token,
-                "text": text,
-                "delivery_mode": "background",
-            },
-        )
+    def type_into(
+        self,
+        pid: int,
+        window_id: int,
+        token: str,
+        text: str,
+        *,
+        post_action_wait: Optional[str] = "none",
+    ) -> Any:
+        args: Dict[str, Any] = {
+            "pid": pid,
+            "window_id": window_id,
+            "element_token": token,
+            "text": text,
+            "delivery_mode": "background",
+        }
+        return self._call_with_optional_post_wait("type_text", args, post_action_wait=post_action_wait)
 
 
 # ---------------------------------------------------------------------------
@@ -656,46 +704,139 @@ def _write_cached_folders(clean: List[Dict[str, str]]) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _dismiss_open_menu_if_any(cua: CuaClient, pid: int, window_id: int) -> None:
-    try:
-        state = cua.get_elements(
-            pid,
-            window_id,
-            max_depth=6,
-            max_elements=80,
-            timeout_ms=3000,
-            query="AXMenu",
+def _folder_chip_label(el: Optional[Dict[str, Any]]) -> str:
+    if not el:
+        return ""
+    for k in ("label", "description", "title"):
+        val = str(el.get(k) or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _make_native_session(pid: int) -> native_ax.NativeGeminiSession:
+    return native_ax.NativeGeminiSession(
+        pid,
+        sidebar_toggle_ids=SIDEBAR_TOGGLE_IDS,
+        sidebar_toggle_labels=SIDEBAR_TOGGLE_LABELS,
+        new_chat_labels=NEW_CHAT_LABELS,
+        task_mode_ids=TASK_MODE_IDS,
+        task_mode_labels=TASK_MODE_LABELS,
+        folder_btn_labels=FOLDER_BTN_LABELS,
+        send_btn_ids=SEND_BTN_IDS,
+        send_btn_labels=SEND_BTN_LABELS,
+        stop_btn_ids=STOP_BTN_IDS,
+        stop_btn_labels=STOP_BTN_LABELS,
+        remove_btn_labels=REMOVE_BTN_LABELS,
+    )
+
+
+def _map_native_runtime_error(exc: RuntimeError) -> DelegateError:
+    raw = str(exc)
+    if raw == "TASK_MODE_BTN_MISSING":
+        return DelegateError(
+            "Could not find Task Mode button ('任务' / 'Task') on the new conversation screen. "
+            "Verify your Google account & region support Gemini Mac app Task Mode.",
+            code="TASK_MODE_BTN_MISSING",
         )
-        menu = find_element(state["elements"], roles=("AXMenu",))
+    if raw == "FOLDER_BTN_MISSING":
+        return DelegateError(
+            "Switched to Task Mode, but the Connected Folders button ('文件夹' / 'Folders') did not appear.",
+            code="FOLDER_BTN_MISSING",
+        )
+    if raw == "FOLDER_CHIP_MISSING":
+        return DelegateError("Lost folder chip button while attaching folder.", code="FOLDER_CHIP_MISSING")
+    if raw == "FOLDER_MENU_EMPTY":
+        return DelegateError("Could not read Connected Folders menu items from Gemini.app.", code="FOLDER_MENU_EMPTY")
+    if raw.startswith("EXTRA_FOLDER_MISSING:"):
+        return DelegateError(
+            f"Extra folder disappeared from menu: {raw.split(':', 1)[1]}",
+            code="EXTRA_FOLDER_MISSING",
+        )
+    if raw.startswith("FOLDER_MOUNT_UNVERIFIED:") or raw.startswith("EXTRA_FOLDER_MOUNT_UNVERIFIED:"):
+        return DelegateError(
+            f"Clicked Connected Folder item, but Gemini.app did not attach it: {raw.split(':', 1)[1]}",
+            code="FOLDER_MOUNT_UNVERIFIED",
+        )
+    if raw == "TEXTAREA_MISSING":
+        return DelegateError("Could not find Task Mode AXTextArea input box.", code="TEXTAREA_MISSING")
+    if raw == "SEND_BTN_MISSING":
+        return DelegateError("Inserted prompt, but submit button did not appear.", code="SEND_BTN_MISSING")
+    return DelegateError(f"Native Accessibility dispatch failed: {raw}", code="NATIVE_AX_FAILED")
+
+
+def _can_use_native_ax(win_info: Dict[str, Any]) -> bool:
+    """Use the pure-Python ctypes Async-AX fast path whenever the window is on the current Space and trusted."""
+    if win_info.get("on_current_space") is False:
+        return False
+    return native_ax.is_trusted()
+
+
+def _dismiss_open_menu_if_any(
+    cua: CuaClient,
+    pid: int,
+    window_id: int,
+    *,
+    existing_elements: Optional[List[Dict[str, Any]]] = None,
+) -> None:
+    """Dismiss any open AXMenu without walking the 500+ item application AXMenuBar."""
+    try:
+        if existing_elements is not None:
+            menu = find_element(existing_elements, roles=("AXMenu",))
+            if not menu:
+                return
+        else:
+            state = cua.get_elements(
+                pid,
+                window_id,
+                max_depth=10,
+                max_elements=MENU_READ_MAX_ELEMENTS,
+                timeout_ms=3000,
+            )
+            menu = find_element(state["elements"], roles=("AXMenu",))
         if menu:
-            cua.click_token(pid, window_id, menu["element_token"], action="AXCancel", allow_ax_25204=True)
-            time.sleep(0.3)
+            cua.click_token(
+                pid,
+                window_id,
+                menu["element_token"],
+                action="AXCancel",
+                allow_ax_25204=True,
+                post_action_wait="none",
+            )
+            time.sleep(0.15)
     except Exception:
         pass
 
 
 def _prepare_new_task_view(cua: CuaClient, pid: int, window_id: int) -> Tuple[bool, List[Dict[str, Any]]]:
     """
-    Open a brand-new Task Mode conversation with sidebar collapsed (~26 AX nodes).
+    Open a brand-new Task Mode conversation with sidebar collapsed (~28 AX nodes).
     Returns `(sidebar_was_open, elements_after_task_mode)`.
+
+    Avoids `query="..."` on `get_window_state`, which expands the entire 500+ node
+    application AXMenuBar and adds ~0.6-1.5s per read.
     """
-    _dismiss_open_menu_if_any(cua, pid, window_id)
+    cua.disable_cursor_overlay()
     state = cua.get_elements(
         pid,
         window_id,
-        max_depth=6,
-        max_elements=180,
+        max_depth=10,
+        max_elements=MENU_READ_MAX_ELEMENTS,
         timeout_ms=4000,
-        query="打开/关闭边栏|Toggle Sidebar|Show Sidebar|Hide Sidebar|sidebar_toggle|发起新对话|New chat|New Chat|chat-input-mode-assign|AXOutline",
     )
     els = state["elements"]
+    if find_element(els, roles=("AXMenu",)):
+        _dismiss_open_menu_if_any(cua, pid, window_id, existing_elements=els)
+        state = cua.get_elements(pid, window_id, max_depth=8, max_elements=250, timeout_ms=4000)
+        els = state["elements"]
+
     new_chat_btn = find_element(els, roles=("AXButton",), labels=NEW_CHAT_LABELS)
     sidebar_toggle = find_element(els, roles=("AXButton",), ids=SIDEBAR_TOGGLE_IDS, labels=SIDEBAR_TOGGLE_LABELS)
     sidebar_was_open = new_chat_btn is not None or find_element(els, roles=("AXOutline",)) is not None
 
     if not sidebar_was_open:
         if not sidebar_toggle:
-            full = cua.get_elements(pid, window_id, max_depth=12, max_elements=150, timeout_ms=4000)
+            full = cua.get_elements(pid, window_id, max_depth=12, max_elements=400, timeout_ms=4000)
             sidebar_toggle = find_element(
                 full["elements"], roles=("AXButton",), ids=SIDEBAR_TOGGLE_IDS, labels=SIDEBAR_TOGGLE_LABELS
             )
@@ -705,16 +846,9 @@ def _prepare_new_task_view(cua: CuaClient, pid: int, window_id: int) -> Tuple[bo
                 "Make sure Gemini.app is on its Gemini Chat/Task view (not Antigravity view).",
                 code="UI_ELEMENT_MISSING",
             )
-        cua.click_token(pid, window_id, sidebar_toggle["element_token"])
-        time.sleep(0.45)
-        state = cua.get_elements(
-            pid,
-            window_id,
-            max_depth=6,
-            max_elements=180,
-            timeout_ms=4000,
-            query="打开/关闭边栏|Toggle Sidebar|Show Sidebar|Hide Sidebar|sidebar_toggle|发起新对话|New chat|New Chat",
-        )
+        cua.click_token(pid, window_id, sidebar_toggle["element_token"], post_action_wait="none")
+        time.sleep(0.25)
+        state = cua.get_elements(pid, window_id, max_depth=8, max_elements=200, timeout_ms=4000)
         els = state["elements"]
         new_chat_btn = find_element(els, roles=("AXButton",), labels=NEW_CHAT_LABELS)
         sidebar_toggle = find_element(els, roles=("AXButton",), ids=SIDEBAR_TOGGLE_IDS, labels=SIDEBAR_TOGGLE_LABELS)
@@ -725,24 +859,22 @@ def _prepare_new_task_view(cua: CuaClient, pid: int, window_id: int) -> Tuple[bo
             code="NEW_CHAT_BTN_MISSING",
         )
 
-    cua.click_token(pid, window_id, new_chat_btn["element_token"])
-    time.sleep(0.45)
+    cua.click_token(pid, window_id, new_chat_btn["element_token"], post_action_wait="none")
+    time.sleep(0.25)
 
-    if sidebar_toggle:
-        st2 = cua.get_elements(
-            pid,
-            window_id,
-            max_depth=6,
-            max_elements=120,
-            timeout_ms=4000,
-            query="打开/关闭边栏|Toggle Sidebar|Show Sidebar|Hide Sidebar|sidebar_toggle",
-        )
-        sb = find_element(st2["elements"], roles=("AXButton",), ids=SIDEBAR_TOGGLE_IDS, labels=SIDEBAR_TOGGLE_LABELS)
-        if sb:
-            cua.click_token(pid, window_id, sb["element_token"])
-            time.sleep(0.45)
+    # Collapse the sidebar so subsequent window snapshots stay tiny (~28 nodes) and never truncate AXMenu.
+    for _ in range(2):
+        st2 = cua.get_elements(pid, window_id, max_depth=8, max_elements=160, timeout_ms=4000)
+        st2_els = st2["elements"]
+        if not find_element(st2_els, roles=("AXButton",), labels=NEW_CHAT_LABELS):
+            break
+        sb = find_element(st2_els, roles=("AXButton",), ids=SIDEBAR_TOGGLE_IDS, labels=SIDEBAR_TOGGLE_LABELS)
+        if not sb:
+            break
+        cua.click_token(pid, window_id, sb["element_token"], post_action_wait="none")
+        time.sleep(0.25)
 
-    collapsed = cua.get_elements(pid, window_id, max_depth=14, max_elements=200, timeout_ms=5000)
+    collapsed = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)
     c_els = collapsed["elements"]
     task_btn = find_element(c_els, roles=("AXButton",), ids=TASK_MODE_IDS, labels=TASK_MODE_LABELS)
     if not task_btn:
@@ -753,9 +885,9 @@ def _prepare_new_task_view(cua: CuaClient, pid: int, window_id: int) -> Tuple[bo
         )
 
     if not find_folder_chip_button(c_els):
-        cua.click_token(pid, window_id, task_btn["element_token"])
-        time.sleep(0.45)
-        collapsed = cua.get_elements(pid, window_id, max_depth=14, max_elements=200, timeout_ms=5000)
+        cua.click_token(pid, window_id, task_btn["element_token"], post_action_wait="none")
+        time.sleep(0.25)
+        collapsed = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)
         c_els = collapsed["elements"]
 
     if not find_folder_chip_button(c_els):
@@ -763,6 +895,15 @@ def _prepare_new_task_view(cua: CuaClient, pid: int, window_id: int) -> Tuple[bo
             "Switched to Task Mode, but the Connected Folders button ('文件夹' / 'Folders') did not appear.",
             code="FOLDER_BTN_MISSING",
         )
+
+    # Detach any pre-attached folder chip on a fresh task to guarantee least-privilege mounting.
+    rem_btn = find_element(c_els, roles=("AXButton",), labels=REMOVE_BTN_LABELS)
+    if rem_btn:
+        cua.click_token(pid, window_id, rem_btn["element_token"], post_action_wait="none")
+        time.sleep(0.2)
+        collapsed = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)
+        c_els = collapsed["elements"]
+
     return sidebar_was_open, c_els
 
 
@@ -770,20 +911,13 @@ def _restore_sidebar(cua: CuaClient, pid: int, window_id: int, sidebar_was_open:
     if not sidebar_was_open:
         return
     try:
-        state = cua.get_elements(
-            pid,
-            window_id,
-            max_depth=8,
-            max_elements=120,
-            timeout_ms=3000,
-            query="打开/关闭边栏|Toggle Sidebar|Show Sidebar|Hide Sidebar|sidebar_toggle|发起新对话|New chat|New Chat",
-        )
+        state = cua.get_elements(pid, window_id, max_depth=8, max_elements=160, timeout_ms=3000)
         els = state["elements"]
         if find_element(els, roles=("AXButton",), labels=NEW_CHAT_LABELS):
             return
         sb = find_element(els, roles=("AXButton",), ids=SIDEBAR_TOGGLE_IDS, labels=SIDEBAR_TOGGLE_LABELS)
         if sb:
-            cua.click_token(pid, window_id, sb["element_token"])
+            cua.click_token(pid, window_id, sb["element_token"], post_action_wait="none")
     except Exception:
         pass
 
@@ -791,25 +925,135 @@ def _restore_sidebar(cua: CuaClient, pid: int, window_id: int, sidebar_was_open:
 def _open_folder_menu_items(
     cua: CuaClient, pid: int, window_id: int, els: List[Dict[str, Any]], attempts: int = 3
 ) -> List[Dict[str, Any]]:
-    """Open the Connected Folders menu and parse it, retrying with a growing wait.
+    """Open the Connected Folders menu via cua-driver and parse all folder rows without truncation.
 
-    The menu renders asynchronously; a single 0.35s read raced with window
-    animations and produced spurious FOLDER_MENU_EMPTY errors.
+    Uses `max_elements=1500` (escalating to `2000` if `truncated=True`) so large folder
+    lists or an uncollapsed sidebar never truncate `ConnectedFolderScrollContainerView`
+    into a false `FOLDER_MENU_EMPTY`.
     """
     for attempt in range(1, attempts + 1):
         folder_btn = find_folder_chip_button(els)
         if folder_btn is None:
             break
-        cua.click_token(pid, window_id, folder_btn["element_token"], allow_ax_25204=True)
-        time.sleep(0.35 * attempt)
-        menu_state = cua.get_elements(pid, window_id, max_depth=14, max_elements=250, timeout_ms=5000)
+        cua.click_token(
+            pid,
+            window_id,
+            folder_btn["element_token"],
+            allow_ax_25204=True,
+            post_action_wait="none",
+        )
+        time.sleep(0.25 * attempt)
+        menu_state = cua.get_elements(
+            pid,
+            window_id,
+            max_depth=14,
+            max_elements=MENU_READ_MAX_ELEMENTS,
+            timeout_ms=5000,
+        )
         items = parse_folder_menu_items(menu_state["elements"])
+        if not items and menu_state.get("truncated"):
+            menu_state = cua.get_elements(
+                pid,
+                window_id,
+                max_depth=14,
+                max_elements=MENU_READ_FALLBACK_MAX_ELEMENTS,
+                timeout_ms=5000,
+            )
+            items = parse_folder_menu_items(menu_state["elements"])
         if items:
             return items
-        _dismiss_open_menu_if_any(cua, pid, window_id)
-        time.sleep(0.4)
-        els = cua.get_elements(pid, window_id, max_depth=14, max_elements=200, timeout_ms=5000)["elements"]
+        _dismiss_open_menu_if_any(cua, pid, window_id, existing_elements=menu_state["elements"])
+        time.sleep(0.25)
+        els = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)["elements"]
     return []
+
+
+def _cua_verify_folder_mounted(
+    cua: CuaClient,
+    pid: int,
+    window_id: int,
+    *,
+    prev_label: Optional[str],
+    timeout_sec: float = 1.5,
+) -> Tuple[Optional[str], List[Dict[str, Any]]]:
+    """Poll until Gemini.app confirms the folder chip mounted (`移除`/`Remove` + updated chip label)."""
+    deadline = time.monotonic() + timeout_sec
+    last_els: List[Dict[str, Any]] = []
+    while True:
+        st = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)
+        last_els = st["elements"]
+        rem = find_element(last_els, roles=("AXButton",), labels=REMOVE_BTN_LABELS)
+        chip = find_folder_chip_button(last_els)
+        lbl = _folder_chip_label(chip)
+        if rem and chip and lbl and lbl not in FOLDER_BTN_LABELS and (prev_label is None or lbl != prev_label):
+            return lbl, last_els
+        if time.monotonic() >= deadline:
+            return None, last_els
+        time.sleep(0.15)
+
+
+def _cua_mount_folders(
+    cua: CuaClient,
+    pid: int,
+    window_id: int,
+    els: List[Dict[str, Any]],
+    resolve_targets: Any,
+) -> Tuple[List[Dict[str, str]], List[Dict[str, str]], List[Dict[str, Any]]]:
+    """Mount primary and extra folders via cua-driver with truncation-safe reads and post-mount checks."""
+    live_items = _open_folder_menu_items(cua, pid, window_id, els)
+    if not live_items:
+        raise DelegateError("Could not read Connected Folders menu items from Gemini.app.", code="FOLDER_MENU_EMPTY")
+
+    clean_live = [{"name": it["name"], "path": it["path"], "resolved_path": it["resolved_path"]} for it in live_items]
+    unique_needed = resolve_targets(live_items)
+
+    first = unique_needed[0]
+    mounted_folders: List[Dict[str, str]] = []
+    cua.click_token(pid, window_id, first["element_token"], post_action_wait="none")
+    chip_label, cur_els = _cua_verify_folder_mounted(cua, pid, window_id, prev_label=None, timeout_sec=1.5)
+    if chip_label is None:
+        # Retry once in case the NSMenu dismissed right before the click landed.
+        _dismiss_open_menu_if_any(cua, pid, window_id, existing_elements=cur_els)
+        retry_items = _open_folder_menu_items(cua, pid, window_id, cur_els)
+        retry_target = next((m for m in retry_items if m["resolved_path"] == first["resolved_path"]), None)
+        if not retry_target:
+            raise DelegateError(
+                f"Clicked Connected Folder '{first['path']}', but it did not mount and could not be re-located.",
+                code="FOLDER_MOUNT_UNVERIFIED",
+            )
+        cua.click_token(pid, window_id, retry_target["element_token"], post_action_wait="none")
+        chip_label, cur_els = _cua_verify_folder_mounted(cua, pid, window_id, prev_label=None, timeout_sec=1.5)
+        if chip_label is None:
+            raise DelegateError(
+                f"Clicked Connected Folder '{first['path']}', but Gemini.app did not attach it.",
+                code="FOLDER_MOUNT_UNVERIFIED",
+            )
+    mounted_folders.append({"name": first["name"], "path": first["path"], "resolved_path": first["resolved_path"]})
+    prev_label = chip_label
+
+    for extra in unique_needed[1:]:
+        mitems = _open_folder_menu_items(cua, pid, window_id, cur_els)
+        if not mitems:
+            raise DelegateError(
+                f"Could not re-open Connected Folders menu for extra folder: {extra['path']}",
+                code="FOLDER_MENU_EMPTY",
+            )
+        target_item = next((m for m in mitems if m["resolved_path"] == extra["resolved_path"]), None)
+        if not target_item:
+            raise DelegateError(f"Extra folder disappeared from menu: {extra['path']}", code="EXTRA_FOLDER_MISSING")
+        cua.click_token(pid, window_id, target_item["element_token"], post_action_wait="none")
+        new_label, cur_els = _cua_verify_folder_mounted(cua, pid, window_id, prev_label=prev_label, timeout_sec=1.5)
+        if new_label is None:
+            raise DelegateError(
+                f"Clicked extra Connected Folder '{extra['path']}', but Gemini.app did not attach it.",
+                code="FOLDER_MOUNT_UNVERIFIED",
+            )
+        prev_label = new_label
+        mounted_folders.append(
+            {"name": target_item["name"], "path": target_item["path"], "resolved_path": target_item["resolved_path"]}
+        )
+
+    return clean_live, mounted_folders, cur_els
 
 
 def read_authorized_folders(cua: CuaClient, *, force_refresh: bool = False) -> List[Dict[str, str]]:
@@ -821,8 +1065,27 @@ def read_authorized_folders(cua: CuaClient, *, force_refresh: bool = False) -> L
         except Exception:
             pass
 
-    pid, window_id, _ = cua.find_gemini_window()
+    pid, window_id, win_info = cua.find_gemini_window()
     with dispatch_lock():
+        if _can_use_native_ax(win_info):
+            try:
+                with _make_native_session(pid) as nax:
+                    we_opened_sidebar = False
+                    try:
+                        we_opened_sidebar = nax.prepare_new_task_view()
+                        clean = nax.read_authorized_folders()
+                        _write_cached_folders(clean)
+                        return clean
+                    finally:
+                        nax.dismiss_open_menu_if_any()
+                        nax.restore_sidebar(we_opened_sidebar)
+            except native_ax.NativeAXUnavailable:
+                pass
+            except DelegateError:
+                raise
+            except RuntimeError as exc:
+                raise _map_native_runtime_error(exc) from exc
+
         sidebar_was_open = False
         try:
             sidebar_was_open, els = _prepare_new_task_view(cua, pid, window_id)
@@ -833,6 +1096,23 @@ def read_authorized_folders(cua: CuaClient, *, force_refresh: bool = False) -> L
         finally:
             _dismiss_open_menu_if_any(cua, pid, window_id)
             _restore_sidebar(cua, pid, window_id, sidebar_was_open)
+            cua.end_session()
+
+
+def _resolve_unique_folders(
+    required_paths: List[Path],
+    live_items: List[Dict[str, Any]],
+    *,
+    allow_home: bool,
+) -> List[Dict[str, Any]]:
+    unique_needed: List[Dict[str, Any]] = []
+    seen_resolved: set[str] = set()
+    for rp in required_paths:
+        matched = resolve_authorized_folder(rp, live_items, allow_home=allow_home)
+        if matched["resolved_path"] not in seen_resolved:
+            seen_resolved.add(matched["resolved_path"])
+            unique_needed.append(matched)
+    return unique_needed
 
 
 def dispatch_task(
@@ -848,6 +1128,7 @@ def dispatch_task(
     caller: str,
     lang: str = "auto",
 ) -> Dict[str, Any]:
+    dispatch_started = time.monotonic()
     resolved_lang = detect_prompt_lang(prompt, lang)
     cached_folders = _read_cached_folders()
     default_root = choose_default_handoff_root(cached_folders)
@@ -885,79 +1166,87 @@ def dispatch_task(
 
     short_prompt = build_dispatch_prompt(task_file, final_result_file, resolved_lang)
 
-    pid, window_id, _ = cua.find_gemini_window()
+    pid, window_id, win_info = cua.find_gemini_window()
     mounted_folders: List[Dict[str, str]] = []
     window_title = ""
+    started = False
+    backend_used = "cua_driver"
+
+    def _resolve_targets(live_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return _resolve_unique_folders(required_paths, live_items, allow_home=allow_home)
 
     with dispatch_lock():
-        sidebar_was_open = False
-        try:
-            sidebar_was_open, els = _prepare_new_task_view(cua, pid, window_id)
+        native_done = False
+        if _can_use_native_ax(win_info):
+            try:
+                with _make_native_session(pid) as nax:
+                    we_opened_sidebar = False
+                    try:
+                        we_opened_sidebar = nax.prepare_new_task_view()
+                        live_folders, mounted_folders = nax.mount_folders(_resolve_targets)
+                        _write_cached_folders(live_folders)
+                        window_title, started = nax.insert_prompt_and_submit(short_prompt)
+                        backend_used = "native_ax"
+                        native_done = True
+                    finally:
+                        nax.dismiss_open_menu_if_any()
+                        nax.restore_sidebar(we_opened_sidebar)
+            except native_ax.NativeAXUnavailable:
+                native_done = False
+            except DelegateError:
+                raise
+            except RuntimeError as exc:
+                raise _map_native_runtime_error(exc) from exc
 
-            live_items = _open_folder_menu_items(cua, pid, window_id, els)
-            if not live_items:
-                raise DelegateError("Could not read Connected Folders menu items from Gemini.app.", code="FOLDER_MENU_EMPTY")
-
-            _write_cached_folders(
-                [{"name": it["name"], "path": it["path"], "resolved_path": it["resolved_path"]} for it in live_items]
-            )
-
-            unique_needed: List[Dict[str, Any]] = []
-            seen_resolved: set[str] = set()
-            for rp in required_paths:
-                matched = resolve_authorized_folder(rp, live_items, allow_home=allow_home)
-                if matched["resolved_path"] not in seen_resolved:
-                    seen_resolved.add(matched["resolved_path"])
-                    unique_needed.append(matched)
-
-            first = unique_needed[0]
-            cua.click_token(pid, window_id, first["element_token"])
-            mounted_folders.append({"name": first["name"], "path": first["path"], "resolved_path": first["resolved_path"]})
-            time.sleep(0.4)
-
-            for extra in unique_needed[1:]:
-                st = cua.get_elements(pid, window_id, max_depth=14, max_elements=200, timeout_ms=5000)
-                fbtn = find_folder_chip_button(st["elements"])
-                if not fbtn:
-                    raise DelegateError("Lost folder chip button while attaching extra folder.", code="FOLDER_CHIP_MISSING")
-                cua.click_token(pid, window_id, fbtn["element_token"], allow_ax_25204=True)
-                time.sleep(0.35)
-                mst = cua.get_elements(pid, window_id, max_depth=14, max_elements=250, timeout_ms=5000)
-                mitems = parse_folder_menu_items(mst["elements"])
-                target_item = next((m for m in mitems if m["resolved_path"] == extra["resolved_path"]), None)
-                if not target_item:
-                    raise DelegateError(f"Extra folder disappeared from menu: {extra['path']}", code="EXTRA_FOLDER_MISSING")
-                cua.click_token(pid, window_id, target_item["element_token"])
-                mounted_folders.append(
-                    {"name": target_item["name"], "path": target_item["path"], "resolved_path": target_item["resolved_path"]}
+        if not native_done:
+            sidebar_was_open = False
+            try:
+                sidebar_was_open, els = _prepare_new_task_view(cua, pid, window_id)
+                clean_live, mounted_folders, cur_els = _cua_mount_folders(
+                    cua, pid, window_id, els, _resolve_targets
                 )
-                time.sleep(0.4)
+                _write_cached_folders(clean_live)
 
-            st = cua.get_elements(pid, window_id, max_depth=14, max_elements=200, timeout_ms=5000)
-            textarea = find_element(st["elements"], roles=("AXTextArea",))
-            if not textarea:
-                raise DelegateError("Could not find Task Mode AXTextArea input box.", code="TEXTAREA_MISSING")
-            cua.type_into(pid, window_id, textarea["element_token"], short_prompt)
-            time.sleep(0.35)
+                textarea = find_element(cur_els, roles=("AXTextArea",))
+                if not textarea:
+                    st = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)
+                    textarea = find_element(st["elements"], roles=("AXTextArea",))
+                if not textarea:
+                    raise DelegateError("Could not find Task Mode AXTextArea input box.", code="TEXTAREA_MISSING")
+                cua.type_into(pid, window_id, textarea["element_token"], short_prompt, post_action_wait="none")
+                time.sleep(0.2)
 
-            st_send = cua.get_elements(pid, window_id, max_depth=14, max_elements=200, timeout_ms=5000)
-            send_btn = find_element(st_send["elements"], roles=("AXButton",), ids=SEND_BTN_IDS, labels=SEND_BTN_LABELS)
-            if not send_btn:
-                raise DelegateError("Inserted prompt, but submit button did not appear.", code="SEND_BTN_MISSING")
-            cua.click_token(pid, window_id, send_btn["element_token"])
-            time.sleep(1.2)
+                st_send = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)
+                send_btn = find_element(st_send["elements"], roles=("AXButton",), ids=SEND_BTN_IDS, labels=SEND_BTN_LABELS)
+                if not send_btn:
+                    raise DelegateError("Inserted prompt, but submit button did not appear.", code="SEND_BTN_MISSING")
+                cua.click_token(pid, window_id, send_btn["element_token"], post_action_wait="none")
 
-            st_after = cua.get_elements(pid, window_id, max_depth=12, max_elements=150, timeout_ms=5000)
-            win_el = find_element(st_after["elements"], roles=("AXWindow",))
-            window_title = str((win_el or {}).get("title") or (win_el or {}).get("label") or "")
-            started = find_element(st_after["elements"], roles=("AXButton",), ids=STOP_BTN_IDS, labels=STOP_BTN_LABELS) is not None
-        finally:
-            _dismiss_open_menu_if_any(cua, pid, window_id)
-            _restore_sidebar(cua, pid, window_id, sidebar_was_open)
+                # Poll briefly for stop_button rather than unconditionally sleeping 1.2s.
+                poll_deadline = time.monotonic() + 1.5
+                st_after_els: List[Dict[str, Any]] = []
+                while True:
+                    time.sleep(0.2)
+                    st_after = cua.get_elements(pid, window_id, max_depth=12, max_elements=250, timeout_ms=5000)
+                    st_after_els = st_after["elements"]
+                    if find_element(st_after_els, roles=("AXButton",), ids=STOP_BTN_IDS, labels=STOP_BTN_LABELS):
+                        started = True
+                        break
+                    if time.monotonic() >= poll_deadline:
+                        started = False
+                        break
+                win_el = find_element(st_after_els, roles=("AXWindow",))
+                window_title = str((win_el or {}).get("title") or (win_el or {}).get("label") or "")
+            finally:
+                _dismiss_open_menu_if_any(cua, pid, window_id)
+                _restore_sidebar(cua, pid, window_id, sidebar_was_open)
+                cua.end_session()
 
     meta: Dict[str, Any] = {
         "job_id": job_id,
         "status": "running" if started else "dispatched",
+        "backend": backend_used,
+        "dispatch_elapsed_sec": round(time.monotonic() - dispatch_started, 2),
         "caller": caller,
         "lang": resolved_lang,
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -1007,8 +1296,8 @@ def inspect_job_status(job_id: str, *, check_ui: bool = False) -> Dict[str, Any]
 
     ui_hint: Optional[str] = None
     if check_ui and status not in ("completed", "completed_no_sentinel"):
+        cua = CuaClient()
         try:
-            cua = CuaClient()
             pid, window_id, _ = cua.find_gemini_window()
             # Declare UI use: never read the window while another harness is dispatching.
             with dispatch_lock(timeout_sec=3.0):
@@ -1026,6 +1315,8 @@ def inspect_job_status(job_id: str, *, check_ui: bool = False) -> Dict[str, Any]
             ui_hint = "ui_check_skipped: dispatch in progress" if exc.code == "LOCK_TIMEOUT" else f"ui_check_error: {exc}"
         except Exception as exc:
             ui_hint = f"ui_check_error: {exc}"
+        finally:
+            cua.end_session()
 
     if status != meta.get("status"):
         meta["status"] = status
@@ -1083,10 +1374,13 @@ def read_job_result(job_id: str) -> Dict[str, Any]:
 def run_doctor(cua: CuaClient) -> Dict[str, Any]:
     next_steps: List[str] = []
     cached_folders = _read_cached_folders()
+    ax_trusted = native_ax.is_trusted()
     report: Dict[str, Any] = {
         "version": __version__,
         "cua_driver_bin": cua.binary,
         "cua_driver_found": bool(cua.binary),
+        "native_ax_trusted": ax_trusted,
+        "fast_path_ready": False,
         "gemini_app_installed": GEMINI_APP_BUNDLE.exists(),
         "default_handoff_root": str(choose_default_handoff_root(cached_folders)),
         "jobs_dir": str(JOBS_DIR),
@@ -1113,11 +1407,14 @@ def run_doctor(cua: CuaClient) -> Dict[str, Any]:
                 "on_current_space": win.get("on_current_space"),
                 "is_on_screen": win.get("is_on_screen"),
             }
+            report["fast_path_ready"] = bool(ax_trusted and win.get("on_current_space") is not False)
             report["ok"] = True
         except DelegateError as exc:
             report["error"] = str(exc)
             next_steps.append("Open /Applications/Gemini.app so its main window is available.")
             next_steps.append("If Accessibility permission is missing, run: cua-driver permissions grant")
+        finally:
+            cua.end_session()
 
     if report["ok"] and not cached_folders:
         next_steps.append("Discover your pre-authorized Connected Folders: gemini-app-delegate folders --refresh")
