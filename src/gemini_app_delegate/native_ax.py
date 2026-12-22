@@ -57,12 +57,37 @@ class _AXLib:
         self.cf = ctypes.CDLL(
             "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
         )
+        self.cg = ctypes.CDLL(
+            "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
+        )
+        self.objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+        # Ensure AppKit classes (NSRunningApplication) are loaded in the ObjC runtime.
+        ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
 
         c_void_p = ctypes.c_void_p
         c_int32 = ctypes.c_int32
         c_float = ctypes.c_float
         c_long = ctypes.c_long
         c_bool = ctypes.c_bool
+
+        self.cg.CGWindowListCopyWindowInfo.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        self.cg.CGWindowListCopyWindowInfo.restype = c_void_p
+
+        self.cf.CFDictionaryGetValue.argtypes = [c_void_p, c_void_p]
+        self.cf.CFDictionaryGetValue.restype = c_void_p
+
+        self.cf.CFNumberGetValue.argtypes = [c_void_p, ctypes.c_int, c_void_p]
+        self.cf.CFNumberGetValue.restype = c_bool
+
+        self.objc.objc_getClass.argtypes = [ctypes.c_char_p]
+        self.objc.objc_getClass.restype = c_void_p
+        self.objc.sel_registerName.argtypes = [ctypes.c_char_p]
+        self.objc.sel_registerName.restype = c_void_p
+        self._msg_id_i = ctypes.CFUNCTYPE(c_void_p, c_void_p, c_void_p, c_int32)(("objc_msgSend", self.objc))
+        self._msg_bool_ulong = ctypes.CFUNCTYPE(c_bool, c_void_p, c_void_p, ctypes.c_ulong)(("objc_msgSend", self.objc))
+        self._cls_ns_running_app = self.objc.objc_getClass(b"NSRunningApplication")
+        self._sel_running_app_for_pid = self.objc.sel_registerName(b"runningApplicationWithProcessIdentifier:")
+        self._sel_activate_with_options = self.objc.sel_registerName(b"activateWithOptions:")
 
         self.app_svc.AXIsProcessTrusted.argtypes = []
         self.app_svc.AXIsProcessTrusted.restype = c_bool
@@ -220,6 +245,195 @@ class _AXLib:
             return int(self.app_svc.AXUIElementSetAttributeValue(el, self.const_cfstr(name), cf_val))
         finally:
             self.release(cf_val)
+
+    def layer0_windows(self, *, limit: int = 20) -> List[Tuple[int, int]]:
+        """Return on-screen layer-0 `(window_number, owner_pid)` pairs in front-to-back z-order."""
+        # kCGWindowListOptionOnScreenOnly (1) | kCGWindowListExcludeDesktopElements (16) = 17
+        arr = self.cg.CGWindowListCopyWindowInfo(17, 0)
+        if not arr:
+            return []
+        k_layer = self.const_cfstr("kCGWindowLayer")
+        k_num = self.const_cfstr("kCGWindowNumber")
+        k_pid = self.const_cfstr("kCGWindowOwnerPID")
+        kCFNumberSInt32Type = 3
+        out: List[Tuple[int, int]] = []
+        try:
+            count = int(self.cf.CFArrayGetCount(arr))
+            for idx in range(count):
+                entry = self.cf.CFArrayGetValueAtIndex(arr, idx)
+                if not entry:
+                    continue
+                layer_ref = self.cf.CFDictionaryGetValue(entry, k_layer)
+                num_ref = self.cf.CFDictionaryGetValue(entry, k_num)
+                pid_ref = self.cf.CFDictionaryGetValue(entry, k_pid)
+                layer = ctypes.c_int32(0)
+                wnum = ctypes.c_int32(0)
+                opid = ctypes.c_int32(0)
+                if layer_ref:
+                    self.cf.CFNumberGetValue(layer_ref, kCFNumberSInt32Type, ctypes.byref(layer))
+                if layer.value != 0:
+                    continue
+                if num_ref:
+                    self.cf.CFNumberGetValue(num_ref, kCFNumberSInt32Type, ctypes.byref(wnum))
+                if pid_ref:
+                    self.cf.CFNumberGetValue(pid_ref, kCFNumberSInt32Type, ctypes.byref(opid))
+                if opid.value > 0:
+                    out.append((int(wnum.value), int(opid.value)))
+                    if len(out) >= limit:
+                        break
+        finally:
+            self.release(arr)
+        return out
+
+    def is_pid_frontmost(self, pid: int) -> bool:
+        if pid <= 0:
+            return False
+        app = self.app_svc.AXUIElementCreateApplication(int(pid))
+        if not app:
+            return False
+        try:
+            self.set_timeout(app, 0.2)
+            return self.attr_bool(app, "AXFrontmost") is True
+        finally:
+            self.release(app)
+
+    def get_frontmost_pid(self, windows: Optional[Sequence[Tuple[int, int]]] = None) -> int:
+        """Identify the live frontmost application PID without spawning subprocesses."""
+        pool = list(windows) if windows is not None else self.layer0_windows(limit=12)
+        seen: set[int] = set()
+        for _, opid in pool:
+            if opid in seen:
+                continue
+            seen.add(opid)
+            if self.is_pid_frontmost(opid):
+                return opid
+        return -1
+
+    def activate_pid(self, pid: int) -> bool:
+        """Hand keyboard focus back to `pid` via public NSRunningApplication.activateWithOptions:."""
+        if pid <= 0 or not self._cls_ns_running_app:
+            return False
+        nsapp = self._msg_id_i(self._cls_ns_running_app, self._sel_running_app_for_pid, int(pid))
+        if not nsapp:
+            return False
+        # NSApplicationActivateIgnoringOtherApps = 1 << 1 = 2
+        return bool(self._msg_bool_ulong(nsapp, self._sel_activate_with_options, 2))
+
+
+class _FocusGuard:
+    """
+    Captures the user's frontmost app and layer-0 window stack above Gemini.app right before
+    opening `ConnectedFolderNSMenu`, then immediately restores z-order + keyboard focus once
+    the menu closes — without yanking focus if the user switched to a third app meanwhile.
+    """
+
+    def __init__(self, ax: _AXLib, gemini_pid: int) -> None:
+        self.ax = ax
+        self.gemini_pid = int(gemini_pid)
+        self.prior_front_pid: int = -1
+        self._prior_app: Optional[int] = None
+        self._prior_win: Optional[int] = None
+        # Non-frontmost windows that were strictly above Gemini, top-to-bottom: [(app_ref, win_ref)]
+        self._above_windows: List[Tuple[int, int]] = []
+        self._capture()
+
+    def _capture_app_window(self, pid: int, *, prefer_focused: bool) -> Tuple[Optional[int], Optional[int]]:
+        app = self.ax.app_svc.AXUIElementCreateApplication(int(pid))
+        if not app:
+            return None, None
+        self.ax.set_timeout(app, 0.25)
+        first_attr = "AXFocusedWindow" if prefer_focused else "AXMainWindow"
+        second_attr = "AXMainWindow" if prefer_focused else "AXFocusedWindow"
+        win = self.ax.attr_raw(app, first_attr) or self.ax.attr_raw(app, second_attr)
+        if not win:
+            self.ax.release(app)
+            return None, None
+        return int(app), int(win)
+
+    def _capture(self) -> None:
+        try:
+            windows = self.ax.layer0_windows(limit=16)
+            front_pid = self.ax.get_frontmost_pid(windows)
+            if front_pid <= 0 or front_pid == self.gemini_pid:
+                return
+            self.prior_front_pid = front_pid
+            self._prior_app, self._prior_win = self._capture_app_window(front_pid, prefer_focused=True)
+
+            # Record distinct non-frontmost apps strictly above Gemini in z-order (e.g. split-screen sibling).
+            seen_pids: set[int] = {front_pid, self.gemini_pid}
+            for _, opid in windows:
+                if opid == self.gemini_pid:
+                    break
+                if opid in seen_pids:
+                    continue
+                seen_pids.add(opid)
+                app_ref, win_ref = self._capture_app_window(opid, prefer_focused=False)
+                if app_ref and win_ref:
+                    self._above_windows.append((app_ref, win_ref))
+                    if len(self._above_windows) >= 3:
+                        break
+        except Exception:
+            self.prior_front_pid = -1
+
+    def restore(self, *, only_if_gemini_raised: bool = False) -> bool:
+        if self.prior_front_pid <= 0:
+            return False
+        try:
+            if only_if_gemini_raised:
+                top = self.ax.layer0_windows(limit=2)
+                gemini_on_top = bool(top and top[0][1] == self.gemini_pid)
+                if not gemini_on_top and not self.ax.is_pid_frontmost(self.gemini_pid):
+                    return False
+
+            # Never yank the user away if they deliberately switched to a third app during the menu blink.
+            prior_is_front = self.ax.is_pid_frontmost(self.prior_front_pid)
+            gemini_is_front = self.ax.is_pid_frontmost(self.gemini_pid)
+            if not prior_is_front and not gemini_is_front:
+                # Only demote Gemini if it is sitting on top of the user's newly chosen third app.
+                top = self.ax.layer0_windows(limit=4)
+                if top and top[0][1] == self.gemini_pid:
+                    new_front = self.ax.get_frontmost_pid(top)
+                    if new_front > 0 and new_front != self.gemini_pid:
+                        new_app, new_win = self._capture_app_window(new_front, prefer_focused=True)
+                        try:
+                            if new_win:
+                                self.ax.perform_action(new_win, "AXRaise")
+                            self.ax.activate_pid(new_front)
+                        finally:
+                            self.ax.release(new_win)
+                            self.ax.release(new_app)
+                return False
+
+            # Restore non-frontmost windows that were strictly above Gemini (bottom-to-top, no activation).
+            for _, win_ref in reversed(self._above_windows):
+                try:
+                    self.ax.perform_action(win_ref, "AXRaise")
+                except Exception:
+                    pass
+
+            # Restore the user's frontmost window to z=0 and hand keyboard focus straight back.
+            if self._prior_win:
+                self.ax.perform_action(self._prior_win, "AXRaise")
+            self.ax.activate_pid(self.prior_front_pid)
+            return True
+        except Exception:
+            return False
+
+    def close(self) -> None:
+        self.ax.release(self._prior_win)
+        self.ax.release(self._prior_app)
+        self._prior_win = None
+        self._prior_app = None
+        for app_ref, win_ref in self._above_windows:
+            self.ax.release(win_ref)
+            self.ax.release(app_ref)
+        self._above_windows.clear()
+
+    def __enter__(self) -> "_FocusGuard":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
 
 
 _AX_SINGLETON: Optional[_AXLib] = None
@@ -547,6 +761,25 @@ class NativeGeminiSession:
             return True
         return False
 
+    def _is_clean_new_conversation(self) -> bool:
+        """Return True iff Gemini.app is already on a fresh, empty, non-running conversation."""
+        task_btn = self._find_button(ids=self.task_mode_ids, labels=self.task_mode_labels)
+        if not task_btn:
+            return False
+        self.ax.release(task_btn)
+        stop_btn = self._find_button(ids=self.stop_btn_ids, labels=self.stop_btn_labels)
+        if stop_btn:
+            self.ax.release(stop_btn)
+            return False
+        ta = _walk_find(self.ax, self.win, lambda e, r: r == "AXTextArea", max_depth=14)
+        if not ta:
+            return False
+        try:
+            draft = self.ax.attr_str(ta, "AXValue").strip()
+            return draft == ""
+        finally:
+            self.ax.release(ta)
+
     def prepare_new_task_view(self) -> bool:
         """
         Open a brand-new Task Mode view WITHOUT collapsing an already-open sidebar.
@@ -556,29 +789,33 @@ class NativeGeminiSession:
         self.dismiss_open_menu_if_any()
         we_opened_sidebar = False
 
-        new_chat = self._find_button(labels=self.new_chat_labels)
-        if not new_chat:
-            sb = self._find_button(ids=self.sidebar_toggle_ids, labels=self.sidebar_toggle_labels)
-            if not sb:
-                raise NativeAXUnavailable("Could not locate Gemini.app sidebar toggle button via native AX.")
+        if not self._is_clean_new_conversation():
+            new_chat = self._find_button(labels=self.new_chat_labels)
+            if not new_chat:
+                for attempt in range(2):
+                    sb = self._find_button(ids=self.sidebar_toggle_ids, labels=self.sidebar_toggle_labels)
+                    if not sb:
+                        raise NativeAXUnavailable("Could not locate Gemini.app sidebar toggle button via native AX.")
+                    try:
+                        self.ax.perform_action(sb, "AXPress")
+                    finally:
+                        self.ax.release(sb)
+                    we_opened_sidebar = True
+                    new_chat = _poll_until(
+                        lambda: self._find_button(labels=self.new_chat_labels),
+                        timeout_sec=0.7 if attempt == 0 else 1.2,
+                        interval_sec=0.03,
+                    )
+                    if new_chat:
+                        break
+
+            if not new_chat:
+                raise NativeAXUnavailable("Could not locate 'New chat' button via native AX.")
+
             try:
-                self.ax.perform_action(sb, "AXPress")
+                self.ax.perform_action(new_chat, "AXPress")
             finally:
-                self.ax.release(sb)
-            we_opened_sidebar = True
-            new_chat = _poll_until(
-                lambda: self._find_button(labels=self.new_chat_labels),
-                timeout_sec=1.8,
-                interval_sec=0.03,
-            )
-
-        if not new_chat:
-            raise NativeAXUnavailable("Could not locate 'New chat' button via native AX.")
-
-        try:
-            self.ax.perform_action(new_chat, "AXPress")
-        finally:
-            self.ax.release(new_chat)
+                self.ax.release(new_chat)
 
         # Wait until the new-conversation mode switcher (`任务`/`Task`) is rendered.
         task_btn = _poll_until(
@@ -632,8 +869,21 @@ class NativeGeminiSession:
                     self.ax.perform_action(sb, "AXPress")
                 finally:
                     self.ax.release(sb)
+                # Let the sidebar close animation settle before releasing dispatch_lock.
+                _poll_until(
+                    lambda: True if not self._has_new_chat_btn() else None,
+                    timeout_sec=0.45,
+                    interval_sec=0.03,
+                )
         except Exception:
             pass
+
+    def _has_new_chat_btn(self) -> bool:
+        btn = self._find_button(labels=self.new_chat_labels)
+        if btn:
+            self.ax.release(btn)
+            return True
+        return False
 
     def _collect_menu_folder_entries(self, menu: int) -> List[Tuple[Dict[str, str], int]]:
         """
@@ -681,84 +931,93 @@ class NativeGeminiSession:
             if not fbtn:
                 raise RuntimeError("FOLDER_CHIP_MISSING")
 
-            # Retain an extra reference exclusively for the worker thread.
-            self.ax.retain(fbtn)
-            press_done = threading.Event()
-            press_rc: Dict[str, int] = {}
+            # Snapshot the user's current frontmost window stack right before opening NSMenu.
+            with _FocusGuard(self.ax, self.pid) as focus_guard:
+                # Retain an extra reference exclusively for the worker thread.
+                self.ax.retain(fbtn)
+                press_done = threading.Event()
+                press_rc: Dict[str, int] = {}
 
-            def _open_worker() -> None:
+                def _open_worker() -> None:
+                    try:
+                        self.ax.set_timeout(fbtn, 1.5)
+                        press_rc["rc"] = self.ax.perform_action(fbtn, "AXPress")
+                    finally:
+                        self.ax.release(fbtn)
+                        press_done.set()
+
+                worker = threading.Thread(target=_open_worker, daemon=True)
+                worker.start()
+
+                menu: Optional[int] = None
+                entries: List[Tuple[Dict[str, str], int]] = []
+                handler_succeeded = False
                 try:
-                    self.ax.set_timeout(fbtn, 1.5)
-                    press_rc["rc"] = self.ax.perform_action(fbtn, "AXPress")
-                finally:
-                    self.ax.release(fbtn)
-                    press_done.set()
-
-            worker = threading.Thread(target=_open_worker, daemon=True)
-            worker.start()
-
-            menu: Optional[int] = None
-            entries: List[Tuple[Dict[str, str], int]] = []
-            handler_succeeded = False
-            try:
-                deadline = time.monotonic() + (1.2 + 0.3 * attempt)
-                while time.monotonic() < deadline:
-                    time.sleep(0.02)
-                    if menu is None:
-                        menu = _walk_find(self.ax, self.win, lambda e, r: r == "AXMenu", max_depth=12)
-                    if menu is not None:
-                        entries = self._collect_menu_folder_entries(menu)
-                        if entries:
-                            break
-                    if press_done.is_set() and menu is None:
-                        # Worker finished without opening a menu; give one final check then retry.
-                        menu = _walk_find(self.ax, self.win, lambda e, r: r == "AXMenu", max_depth=12)
+                    t_open = time.monotonic()
+                    deadline = t_open + (1.2 + 0.3 * attempt)
+                    while time.monotonic() < deadline:
+                        # Poll tightly (10ms) for the first 300ms so NSMenu is dismissed as fast as possible.
+                        time.sleep(0.01 if (time.monotonic() - t_open) < 0.3 else 0.02)
+                        if menu is None:
+                            menu = _walk_find(self.ax, self.win, lambda e, r: r == "AXMenu", max_depth=12)
                         if menu is not None:
                             entries = self._collect_menu_folder_entries(menu)
-                        break
+                            if entries:
+                                break
+                        if press_done.is_set() and menu is None:
+                            # Worker finished without opening a menu; give one final check then retry.
+                            menu = _walk_find(self.ax, self.win, lambda e, r: r == "AXMenu", max_depth=12)
+                            if menu is not None:
+                                entries = self._collect_menu_folder_entries(menu)
+                            break
 
-                if menu is not None and entries:
-                    try:
-                        res = handler(menu, entries)
-                        handler_succeeded = True
-                        return res
-                    except Exception:
-                        # Ensure the popup never remains open on semantic or click errors.
+                    if menu is not None and entries:
                         try:
-                            self.ax.perform_action(menu, "AXCancel")
+                            res = handler(menu, entries)
+                            handler_succeeded = True
+                            # Restore user's window stack & keyboard focus immediately (before worker.join!).
+                            focus_guard.restore(only_if_gemini_raised=False)
+                            return res
                         except Exception:
-                            pass
-                        raise
-            except _RetryableMenuError as exc:
-                last_err = exc
-            except Exception as exc:
-                last_err = exc
-                # Propagate caller-raised semantic errors immediately (don't retry).
-                if menu is not None and entries:
-                    raise
-            finally:
-                _release_all(self.ax, [mi for _, mi in entries])
-                if menu is not None:
-                    # Only cancel before joining if the handler did NOT already select/close the menu;
-                    # calling AXCancel right after AXPress(menuItem) could race with selection.
-                    if not handler_succeeded and not press_done.is_set():
-                        still_open = _walk_find(self.ax, self.win, lambda e, r: r == "AXMenu", max_depth=12)
-                        if still_open:
+                            # Ensure the popup never remains open on semantic or click errors.
                             try:
-                                self.ax.perform_action(still_open, "AXCancel")
+                                self.ax.perform_action(menu, "AXCancel")
+                            except Exception:
+                                pass
+                            focus_guard.restore(only_if_gemini_raised=False)
+                            raise
+                except _RetryableMenuError as exc:
+                    last_err = exc
+                except Exception as exc:
+                    last_err = exc
+                    # Propagate caller-raised semantic errors immediately (don't retry).
+                    if menu is not None and entries:
+                        raise
+                finally:
+                    _release_all(self.ax, [mi for _, mi in entries])
+                    if menu is not None:
+                        # Only cancel before joining if the handler did NOT already select/close the menu;
+                        # calling AXCancel right after AXPress(menuItem) could race with selection.
+                        if not handler_succeeded and not press_done.is_set():
+                            still_open = _walk_find(self.ax, self.win, lambda e, r: r == "AXMenu", max_depth=12)
+                            if still_open:
+                                try:
+                                    self.ax.perform_action(still_open, "AXCancel")
+                                finally:
+                                    self.ax.release(still_open)
+                        self.ax.release(menu)
+                    worker.join(timeout=2.0)
+                    if not handler_succeeded:
+                        # Final sweep in case a popup stayed open after worker exit.
+                        dangling = _walk_find(self.ax, self.win, lambda e, r: r == "AXMenu", max_depth=12)
+                        if dangling:
+                            try:
+                                self.ax.perform_action(dangling, "AXCancel")
                             finally:
-                                self.ax.release(still_open)
-                    self.ax.release(menu)
-                worker.join(timeout=2.0)
-                if not handler_succeeded:
-                    # Final sweep in case a popup stayed open after worker exit.
-                    dangling = _walk_find(self.ax, self.win, lambda e, r: r == "AXMenu", max_depth=12)
-                    if dangling:
-                        try:
-                            self.ax.perform_action(dangling, "AXCancel")
-                        finally:
-                            self.ax.release(dangling)
-                self.ax.release(fbtn)
+                                self.ax.release(dangling)
+                    # Safety sweep after menu teardown in case AppKit re-raised Gemini on exit.
+                    focus_guard.restore(only_if_gemini_raised=True)
+                    self.ax.release(fbtn)
 
             time.sleep(0.12)
 
@@ -877,48 +1136,51 @@ class NativeGeminiSession:
         Insert `prompt` into Task Mode `AXTextArea`, click `send_button`, and wait briefly
         for `stop_button` to appear. Returns `(window_title, started)`.
         """
-        ta = _walk_find(self.ax, self.win, lambda e, r: r == "AXTextArea", max_depth=14)
-        if not ta:
-            raise RuntimeError("TEXTAREA_MISSING")
-        try:
-            rc = self.ax.set_str_attr(ta, "AXValue", prompt)
-            if rc != kAXErrorSuccess:
-                # Fallback to AXSelectedText if AXValue is rejected.
-                rc = self.ax.set_str_attr(ta, "AXSelectedText", prompt)
+        with _FocusGuard(self.ax, self.pid) as focus_guard:
+            ta = _walk_find(self.ax, self.win, lambda e, r: r == "AXTextArea", max_depth=14)
+            if not ta:
+                raise RuntimeError("TEXTAREA_MISSING")
+            try:
+                rc = self.ax.set_str_attr(ta, "AXValue", prompt)
                 if rc != kAXErrorSuccess:
-                    raise RuntimeError(f"TEXTAREA_SET_FAILED:{rc}")
-            readback = self.ax.attr_str(ta, "AXValue")
-            if not readback:
-                raise RuntimeError("TEXTAREA_EMPTY_AFTER_SET")
-        finally:
-            self.ax.release(ta)
+                    # Fallback to AXSelectedText if AXValue is rejected.
+                    rc = self.ax.set_str_attr(ta, "AXSelectedText", prompt)
+                    if rc != kAXErrorSuccess:
+                        raise RuntimeError(f"TEXTAREA_SET_FAILED:{rc}")
+                readback = self.ax.attr_str(ta, "AXValue")
+                if not readback:
+                    raise RuntimeError("TEXTAREA_EMPTY_AFTER_SET")
+            finally:
+                self.ax.release(ta)
 
-        send_btn = _poll_until(
-            lambda: self._find_enabled_send_btn(),
-            timeout_sec=1.5,
-            interval_sec=0.03,
-        )
-        if not send_btn:
-            raise RuntimeError("SEND_BTN_MISSING")
-        try:
-            rc_send = self.ax.perform_action(send_btn, "AXPress")
-            if rc_send != kAXErrorSuccess:
-                raise RuntimeError(f"SEND_CLICK_FAILED:{rc_send}")
-        finally:
-            self.ax.release(send_btn)
+            send_btn = _poll_until(
+                lambda: self._find_enabled_send_btn(),
+                timeout_sec=1.5,
+                interval_sec=0.03,
+            )
+            if not send_btn:
+                raise RuntimeError("SEND_BTN_MISSING")
+            try:
+                rc_send = self.ax.perform_action(send_btn, "AXPress")
+                if rc_send != kAXErrorSuccess:
+                    raise RuntimeError(f"SEND_CLICK_FAILED:{rc_send}")
+            finally:
+                self.ax.release(send_btn)
+                focus_guard.restore(only_if_gemini_raised=True)
 
-        # Wait up to 1.5s for stop_button to appear (returns immediately once streaming starts).
-        stop_btn = _poll_until(
-            lambda: self._find_button(ids=self.stop_btn_ids, labels=self.stop_btn_labels),
-            timeout_sec=1.5,
-            interval_sec=0.06,
-        )
-        started = stop_btn is not None
-        if stop_btn:
-            self.ax.release(stop_btn)
+            # Wait up to 1.5s for stop_button to appear (returns immediately once streaming starts).
+            stop_btn = _poll_until(
+                lambda: self._find_button(ids=self.stop_btn_ids, labels=self.stop_btn_labels),
+                timeout_sec=1.5,
+                interval_sec=0.06,
+            )
+            started = stop_btn is not None
+            if stop_btn:
+                self.ax.release(stop_btn)
 
-        win_title = self.ax.attr_str(self.win, "AXTitle")
-        return win_title, started
+            focus_guard.restore(only_if_gemini_raised=True)
+            win_title = self.ax.attr_str(self.win, "AXTitle")
+            return win_title, started
 
     def _find_enabled_send_btn(self) -> Optional[int]:
         btn = self._find_button(ids=self.send_btn_ids, labels=self.send_btn_labels)

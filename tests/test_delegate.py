@@ -321,6 +321,117 @@ class TestFolderOptimizationAndRouting(unittest.TestCase):
             finally:
                 gad.CACHE_DIR, gad.LOCK_FILE, gad.FOLDERS_CACHE_FILE = orig_cache, orig_lock, orig_folders
 
+    def test_focus_guard_restores_stack_bottom_to_top_and_releases_refs(self):
+        actions = []
+        released = []
+
+        class FakeAppSvc:
+            def AXUIElementCreateApplication(self, pid):
+                return pid * 100
+
+        class FakeAX:
+            def __init__(self):
+                self.app_svc = FakeAppSvc()
+                self.front_pid = 10
+                self.windows = [(1, 10), (2, 20), (3, 30), (4, 99)]
+
+            def layer0_windows(self, *, limit=20):
+                return self.windows[:limit]
+
+            def get_frontmost_pid(self, windows=None):
+                return self.front_pid
+
+            def is_pid_frontmost(self, pid):
+                return pid == self.front_pid
+
+            def set_timeout(self, el, seconds):
+                return 0
+
+            def attr_raw(self, el, name):
+                return el + 1
+
+            def perform_action(self, el, action):
+                actions.append((action, el))
+                return 0
+
+            def activate_pid(self, pid):
+                actions.append(("ACTIVATE", pid))
+                return True
+
+            def release(self, ref):
+                if ref:
+                    released.append(ref)
+
+        fake_ax = FakeAX()
+        with native_ax._FocusGuard(fake_ax, gemini_pid=99) as guard:
+            self.assertEqual(guard.prior_front_pid, 10)
+            # Simulate Gemini temporarily jumping to frontmost
+            fake_ax.front_pid = 99
+            fake_ax.windows = [(4, 99), (1, 10), (2, 20), (3, 30)]
+            self.assertTrue(guard.restore(only_if_gemini_raised=False))
+
+        # Bottom-to-top non-frontmost windows (30, then 20), then frontmost window (10) + activate(10)
+        self.assertEqual(
+            actions,
+            [("AXRaise", 3001), ("AXRaise", 2001), ("AXRaise", 1001), ("ACTIVATE", 10)],
+        )
+        # All retained app & window refs released on context exit
+        self.assertEqual(set(released), {1000, 1001, 2000, 2001, 3000, 3001})
+
+    def test_focus_guard_noop_when_gemini_already_frontmost_or_user_switched_apps(self):
+        actions = []
+
+        class FakeAppSvc:
+            def AXUIElementCreateApplication(self, pid):
+                return pid * 100
+
+        class FakeAX:
+            def __init__(self, front_pid, windows):
+                self.app_svc = FakeAppSvc()
+                self.front_pid = front_pid
+                self.windows = windows
+
+            def layer0_windows(self, *, limit=20):
+                return self.windows[:limit]
+
+            def get_frontmost_pid(self, windows=None):
+                return self.front_pid
+
+            def is_pid_frontmost(self, pid):
+                return pid == self.front_pid
+
+            def set_timeout(self, el, seconds):
+                return 0
+
+            def attr_raw(self, el, name):
+                return el + 1
+
+            def perform_action(self, el, action):
+                actions.append((action, el))
+                return 0
+
+            def activate_pid(self, pid):
+                actions.append(("ACTIVATE", pid))
+                return True
+
+            def release(self, ref):
+                pass
+
+        # Case 1: Gemini itself is already frontmost -> guard does nothing
+        ax1 = FakeAX(front_pid=99, windows=[(4, 99), (1, 10)])
+        with native_ax._FocusGuard(ax1, gemini_pid=99) as g1:
+            self.assertEqual(g1.prior_front_pid, -1)
+            self.assertFalse(g1.restore())
+        self.assertEqual(actions, [])
+
+        # Case 2: User switched to a 3rd app (pid=55) while menu was open -> do NOT yank back to pid=10!
+        ax2 = FakeAX(front_pid=10, windows=[(1, 10), (4, 99)])
+        with native_ax._FocusGuard(ax2, gemini_pid=99) as g2:
+            ax2.front_pid = 55
+            ax2.windows = [(5, 55), (1, 10), (4, 99)]
+            self.assertFalse(g2.restore(only_if_gemini_raised=False))
+        self.assertEqual(actions, [])
+
 
 if __name__ == "__main__":
     unittest.main()
