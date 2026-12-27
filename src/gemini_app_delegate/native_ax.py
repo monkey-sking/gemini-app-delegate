@@ -2159,7 +2159,7 @@ def _text_mentions_name(text: str, name: str) -> bool:
     """
     Case-insensitive boundary-safe match for a project/folder name inside a window title or
     sidebar description (handles mixed CJK + ASCII titles without false substring hits such as
-    matching `'aion'` inside `'explanation'`).
+    matching `'plan'` inside `'explanation'`).
     """
     t = (text or "").strip()
     n = (name or "").strip()
@@ -2287,7 +2287,7 @@ def folder_chip_matches_workdir(
             return True, cand
 
     # 2. Match candidate against known authorized folders covering `target_workdir`
-    #    (e.g. chip shows `dev` while workdir is `~/dev/LifeOS`, or `LifeOS` for `~/dev/LifeOS/sub`).
+    #    (e.g. chip shows `dev` while workdir is `~/dev/ProjectA`, or `ProjectA` for `~/dev/ProjectA/sub`).
     for cand in candidates:
         cand_low = cand.lower()
         for item in authorized_folders:

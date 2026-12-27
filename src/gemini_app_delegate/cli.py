@@ -779,7 +779,7 @@ def derive_task_title(
     """
     Build a concise, human-readable conversation title (`[project] summary`) placed on line 1 of
     the Gemini.app composer dispatch message so Gemini.app's sidebar and window titles identify
-    the real task instead of generic `'任务文件执行与结果输出'` / `'LifeOS 任务自动化处理'`.
+    the real task instead of generic `'任务文件执行与结果输出'` / `'ProjectA 任务自动化处理'`.
     """
     proj_tag = ""
     if workdir is not None:

@@ -3621,10 +3621,10 @@ class TestLazyQuotaSessionFocusGuardAndOpenPanelHardening(unittest.TestCase):
 
         # Auto-derived markdown heading prompt
         t_md = gad.derive_task_title(
-            "# V23 Porcelain Settings Redesign\nPlease update all rows.",
-            workdir=Path("/tmp/LifeOS"),
+            "# Settings Layout Redesign\nPlease update all rows.",
+            workdir=Path("/tmp/ProjectA"),
         )
-        self.assertEqual(t_md, "[LifeOS] V23 Porcelain Settings Redesign")
+        self.assertEqual(t_md, "[ProjectA] Settings Layout Redesign")
 
         # Explicit title adds project tag once if not already present
         t_exp = gad.derive_task_title("long prompt body", workdir=wd, explicit_title="Fix FocusGuard race")
@@ -3665,7 +3665,7 @@ class TestCrossSpaceMenuReuseAndConcurrencyLimit(unittest.TestCase):
             20: ("AXWindow", "", "Gemini", [], [], []),
             30: ("AXWindow", "AXSystemFloatingWindow", "", [], [], [31]),
             31: ("AXMenu", "", "", [], [], [32]),
-            32: ("AXMenuItem", "", "LifeOS", "~/dev/LifeOS", [], []),
+            32: ("AXMenuItem", "", "ProjectA", "~/dev/ProjectA", [], []),
             50: ("AXMenuBar", "", "", [], [], [51]),
             51: ("AXMenu", "", "", [], [], [52]),
             52: ("AXMenuItem", "", "File", "", [], []),
@@ -3704,7 +3704,7 @@ class TestCrossSpaceMenuReuseAndConcurrencyLimit(unittest.TestCase):
         # Also verify direct AXApplication.AXChildren menu discovery when AXWindows only has self.win
         tree[10] = ("AXApplication", "", "", [], [20], [50, 20, 60])
         tree[60] = ("AXMenu", "", "", [], [], [61])
-        tree[61] = ("AXMenuItem", "", "LifeOS", "~/dev/LifeOS", [], [])
+        tree[61] = ("AXMenuItem", "", "ProjectA", "~/dev/ProjectA", [], [])
         self.assertEqual(sess.find_open_menu(), 60)
 
         # Verify menubar AXMenu 51 is never returned when no popup menu exists
@@ -3714,7 +3714,7 @@ class TestCrossSpaceMenuReuseAndConcurrencyLimit(unittest.TestCase):
         # Verify trigger-nested AXMenu is found immediately
         tree[70] = ("AXMenuButton", "", "Folders", "", [], [71])
         tree[71] = ("AXMenu", "", "", [], [], [72])
-        tree[72] = ("AXMenuItem", "", "LifeOS", "~/dev/LifeOS", [], [])
+        tree[72] = ("AXMenuItem", "", "ProjectA", "~/dev/ProjectA", [], [])
         self.assertEqual(sess.find_open_menu(trigger=70), 71)
 
     def test_with_open_button_menu_recovers_from_transient_empty_menu_shell(self):
@@ -3769,12 +3769,12 @@ class TestCrossSpaceMenuReuseAndConcurrencyLimit(unittest.TestCase):
                 lambda: 99,
                 "MISSING",
                 "EMPTY",
-                lambda m: [("LifeOS", 32)] if m == 31 else [],
+                lambda m: [("ProjectA", 32)] if m == 31 else [],
                 lambda entries: None,
                 lambda m, entries: (m, entries[0][0]),
                 attempts=1,
             )
-        self.assertEqual(res, (31, "LifeOS"))
+        self.assertEqual(res, (31, "ProjectA"))
         self.assertIn(80, fake_ax.released)
 
     def test_cua_read_open_menu_elements_scans_sibling_popup_windows(self):
@@ -3782,7 +3782,7 @@ class TestCrossSpaceMenuReuseAndConcurrencyLimit(unittest.TestCase):
         main_els = [{"role": "AXWindow", "title": "Gemini"}, {"role": "AXButton", "label": "文件夹", "element_token": "s1:1"}]
         popup_els = [
             {"role": "AXMenu", "element_token": "p1:1"},
-            {"role": "AXMenuItem", "title": "LifeOS", "value": "~/dev/LifeOS", "enabled": True, "element_token": "p1:2"},
+            {"role": "AXMenuItem", "title": "ProjectA", "value": "~/dev/ProjectA", "enabled": True, "element_token": "p1:2"},
         ]
 
         def fake_get_elements(pid, wid, **kwargs):
@@ -3808,7 +3808,7 @@ class TestCrossSpaceMenuReuseAndConcurrencyLimit(unittest.TestCase):
         self.assertEqual(checked, [200, 300])
         items = gad.parse_folder_menu_items(els)
         self.assertEqual(len(items), 1)
-        self.assertEqual(items[0]["name"], "LifeOS")
+        self.assertEqual(items[0]["name"], "ProjectA")
 
     def test_list_sidebar_conversations_reads_inline_and_skips_empty_and_duplicates(self):
         class VirtualSidebarAX:
@@ -3825,7 +3825,7 @@ class TestCrossSpaceMenuReuseAndConcurrencyLimit(unittest.TestCase):
                 if el == 11:
                     if name == "AXIdentifier":
                         return "sidebar.conversation.c_live1" if self.node_calls[(el, name)] == 1 else ""
-                    return {"AXRole": "AXButton", "AXDescription": "“LifeOS 审查”，进行中"}.get(name, "")
+                    return {"AXRole": "AXButton", "AXDescription": "“ProjectA 审查”，进行中"}.get(name, "")
                 if el == 12:
                     return {
                         "AXRole": "AXButton",
@@ -3838,7 +3838,7 @@ class TestCrossSpaceMenuReuseAndConcurrencyLimit(unittest.TestCase):
                     return {
                         "AXRole": "AXButton",
                         "AXIdentifier": "sidebar.conversation.c_idle2",
-                        "AXDescription": "LifeOS 文档整理",
+                        "AXDescription": "ProjectA 文档整理",
                     }.get(name, "")
                 return ""
 
@@ -3866,24 +3866,24 @@ class TestCrossSpaceMenuReuseAndConcurrencyLimit(unittest.TestCase):
 
     def test_reuse_verification_helpers_and_native_verify_reused_conversation(self):
         auth = [
-            {"name": "LifeOS", "path": "~/dev/LifeOS", "resolved_path": str(Path("~/dev/LifeOS").expanduser().resolve())},
-            {"name": "Noctis", "path": "~/dev/Noctis", "resolved_path": str(Path("~/dev/Noctis").expanduser().resolve())},
-            {"name": "aion", "path": "~/dev/aion", "resolved_path": str(Path("~/dev/aion").expanduser().resolve())},
+            {"name": "ProjectA", "path": "~/dev/ProjectA", "resolved_path": str(Path("~/dev/ProjectA").expanduser().resolve())},
+            {"name": "ProjectB", "path": "~/dev/ProjectB", "resolved_path": str(Path("~/dev/ProjectB").expanduser().resolve())},
+            {"name": "plan", "path": "~/dev/plan", "resolved_path": str(Path("~/dev/plan").expanduser().resolve())},
             {"name": "dev", "path": "~/dev", "resolved_path": str(Path("~/dev").expanduser().resolve())},
         ]
-        lifeos = Path("~/dev/LifeOS").expanduser().resolve()
+        project_a = Path("~/dev/ProjectA").expanduser().resolve()
 
         # Generic title allowed; conflicting sibling project blocked; substring false positive ("explanation") ignored
-        self.assertIsNone(native_ax.detect_conflicting_project_in_title("Gemini - 任务文件执行与结果输出", lifeos, auth))
-        self.assertIsNone(native_ax.detect_conflicting_project_in_title("Gemini - Architecture explanation", lifeos, auth))
-        self.assertIsNone(native_ax.detect_conflicting_project_in_title("Gemini - LifeOS V23 review", lifeos, auth))
-        self.assertEqual(native_ax.detect_conflicting_project_in_title("Gemini - Noctis 睡眠监测开发", lifeos, auth), "Noctis")
+        self.assertIsNone(native_ax.detect_conflicting_project_in_title("Gemini - 任务文件执行与结果输出", project_a, auth))
+        self.assertIsNone(native_ax.detect_conflicting_project_in_title("Gemini - Architecture explanation", project_a, auth))
+        self.assertIsNone(native_ax.detect_conflicting_project_in_title("Gemini - ProjectA V2 review", project_a, auth))
+        self.assertEqual(native_ax.detect_conflicting_project_in_title("Gemini - ProjectB 音频模块开发", project_a, auth), "ProjectB")
 
         # Chip matching
-        self.assertEqual(native_ax.folder_chip_matches_workdir("LifeOS", "LifeOS", True, lifeos, auth), (True, "LifeOS"))
-        self.assertEqual(native_ax.folder_chip_matches_workdir("dev", "dev", True, lifeos, auth), (True, "dev"))
-        self.assertEqual(native_ax.folder_chip_matches_workdir("文件夹", "", False, lifeos, auth), (False, "not_mounted"))
-        self.assertEqual(native_ax.folder_chip_matches_workdir("Noctis", "Noctis", True, lifeos, auth), (False, "mismatch:Noctis"))
+        self.assertEqual(native_ax.folder_chip_matches_workdir("ProjectA", "ProjectA", True, project_a, auth), (True, "ProjectA"))
+        self.assertEqual(native_ax.folder_chip_matches_workdir("dev", "dev", True, project_a, auth), (True, "dev"))
+        self.assertEqual(native_ax.folder_chip_matches_workdir("文件夹", "", False, project_a, auth), (False, "not_mounted"))
+        self.assertEqual(native_ax.folder_chip_matches_workdir("ProjectB", "ProjectB", True, project_a, auth), (False, "mismatch:ProjectB"))
 
         # Native verify_reused_conversation blocks wrong title, wrong folder, missing chip, and busy thread
         sess = gad._make_native_session(99)
@@ -3897,44 +3897,44 @@ class TestCrossSpaceMenuReuseAndConcurrencyLimit(unittest.TestCase):
             ax.release.return_value = None
             return ax
 
-        sess._ax = _make_fake_ax("Gemini - 任务文件执行与结果输出", "LifeOS")
+        sess._ax = _make_fake_ax("Gemini - 任务文件执行与结果输出", "ProjectA")
         sess.select_conversation = lambda cid: (
             True,
-            {"conversation_id": "c_ok", "description": "LifeOS 任务", "in_progress": False, "_switched": False},
+            {"conversation_id": "c_ok", "description": "ProjectA 任务", "in_progress": False, "_switched": False},
             False,
         )
-        sess.find_folder_chip = lambda: (55, "LifeOS", True)
+        sess.find_folder_chip = lambda: (55, "ProjectA", True)
         sess._find_button = lambda **kw: None
         ok_res = sess.verify_reused_conversation(
-            "sidebar.conversation.c_ok", mode="task", target_workdir=lifeos, authorized_folders=auth
+            "sidebar.conversation.c_ok", mode="task", target_workdir=project_a, authorized_folders=auth
         )
         self.assertEqual(ok_res["conversation_id"], "c_ok")
-        self.assertEqual(ok_res["matched_chip"], "LifeOS")
+        self.assertEqual(ok_res["matched_chip"], "ProjectA")
 
         # Wrong project title
-        sess._ax = _make_fake_ax("Gemini - Noctis 录音加固", "LifeOS")
+        sess._ax = _make_fake_ax("Gemini - ProjectB 音频加固", "ProjectA")
         with self.assertRaises(RuntimeError) as ctx_t:
-            sess.verify_reused_conversation("c_ok", mode="task", target_workdir=lifeos, authorized_folders=auth)
-        self.assertTrue(str(ctx_t.exception).startswith("REUSE_TITLE_PROJECT_MISMATCH:c_ok:Noctis:"))
+            sess.verify_reused_conversation("c_ok", mode="task", target_workdir=project_a, authorized_folders=auth)
+        self.assertTrue(str(ctx_t.exception).startswith("REUSE_TITLE_PROJECT_MISMATCH:c_ok:ProjectB:"))
 
         # Wrong folder chip
-        sess._ax = _make_fake_ax("Gemini - LifeOS 任务", "Noctis")
-        sess.find_folder_chip = lambda: (55, "Noctis", True)
+        sess._ax = _make_fake_ax("Gemini - ProjectA 任务", "ProjectB")
+        sess.find_folder_chip = lambda: (55, "ProjectB", True)
         with self.assertRaises(RuntimeError) as ctx_f:
-            sess.verify_reused_conversation("c_ok", mode="task", target_workdir=lifeos, authorized_folders=auth)
-        self.assertEqual(str(ctx_f.exception), "REUSE_FOLDER_MISMATCH:c_ok:mismatch:Noctis")
+            sess.verify_reused_conversation("c_ok", mode="task", target_workdir=project_a, authorized_folders=auth)
+        self.assertEqual(str(ctx_f.exception), "REUSE_FOLDER_MISMATCH:c_ok:mismatch:ProjectB")
 
         # No folder chip mounted
         sess.find_folder_chip = lambda: (55, "文件夹", False)
         with self.assertRaises(RuntimeError) as ctx_nm:
-            sess.verify_reused_conversation("c_ok", mode="task", target_workdir=lifeos, authorized_folders=auth)
+            sess.verify_reused_conversation("c_ok", mode="task", target_workdir=project_a, authorized_folders=auth)
         self.assertEqual(str(ctx_nm.exception), "REUSE_FOLDER_NOT_MOUNTED:c_ok")
 
         # Busy thread (stop_button visible)
-        sess.find_folder_chip = lambda: (55, "LifeOS", True)
+        sess.find_folder_chip = lambda: (55, "ProjectA", True)
         sess._find_button = lambda **kw: 77
         with self.assertRaises(RuntimeError) as ctx_b:
-            sess.verify_reused_conversation("c_ok", mode="task", target_workdir=lifeos, authorized_folders=auth)
+            sess.verify_reused_conversation("c_ok", mode="task", target_workdir=project_a, authorized_folders=auth)
         self.assertEqual(str(ctx_b.exception), "CONVERSATION_BUSY:c_ok")
 
     def test_concurrency_limit_preflight_blocks_before_filling_composer(self):
@@ -4051,45 +4051,45 @@ class TestCrossSpaceMenuReuseAndConcurrencyLimit(unittest.TestCase):
         cua = gad.CuaClient(binary="/usr/bin/true")
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td).resolve()
-            proj_dir = td_path / "LifeOS"
+            proj_dir = td_path / "ProjectA"
             proj_dir.mkdir(parents=True)
             orig_cache, orig_cfg = gad.CACHE_DIR, gad.ACCOUNTS_CONFIG_FILE
             try:
                 gad.CACHE_DIR = td_path / "cache"
                 gad.ACCOUNTS_CONFIG_FILE = td_path / "config" / "accounts.json"
                 gad._write_cached_folders(
-                    [{"name": "LifeOS", "path": str(proj_dir), "resolved_path": str(proj_dir)}]
+                    [{"name": "ProjectA", "path": str(proj_dir), "resolved_path": str(proj_dir)}]
                 )
 
                 sb_els = [
                     {
                         "role": "AXButton",
-                        "identifier": "sidebar.conversation.c_idle_lifeos",
-                        "description": "LifeOS 之前的任务",
+                        "identifier": "sidebar.conversation.c_idle_project_a",
+                        "description": "ProjectA 之前的任务",
                         "selected": True,
                         "element_token": "s1:10",
                     },
                     {"role": "AXButton", "identifier": "new_chat", "label": "发起新对话", "element_token": "s1:11"},
                 ]
                 reused_els = [
-                    {"role": "AXWindow", "title": "Gemini - LifeOS 任务"},
+                    {"role": "AXWindow", "title": "Gemini - ProjectA 任务"},
                     {
                         "role": "AXButton",
-                        "identifier": "sidebar.conversation.c_idle_lifeos",
-                        "description": "LifeOS 之前的任务",
+                        "identifier": "sidebar.conversation.c_idle_project_a",
+                        "description": "ProjectA 之前的任务",
                         "selected": True,
                         "element_token": "s1:10",
                     },
                     {"role": "AXButton", "identifier": "new_chat", "label": "发起新对话", "element_token": "s1:11"},
                     {"role": "AXButton", "label": "移除", "element_token": "s2:1"},
-                    {"role": "AXButton", "label": "LifeOS", "help": "LifeOS", "element_token": "s2:2"},
+                    {"role": "AXButton", "label": "ProjectA", "help": "ProjectA", "element_token": "s2:2"},
                     {"role": "AXTextArea", "description": "分配任务", "element_token": "s2:3"},
                 ]
                 send_els = list(reused_els) + [
                     {"role": "AXButton", "identifier": "send_button", "label": "提交", "enabled": True, "element_token": "s2:4"}
                 ]
                 after_els = [
-                    {"role": "AXWindow", "title": "Gemini - LifeOS 任务"},
+                    {"role": "AXWindow", "title": "Gemini - ProjectA 任务"},
                     {"role": "AXButton", "identifier": "stop_button", "label": "停止回答", "element_token": "s3:1"},
                 ]
 
@@ -4102,7 +4102,7 @@ class TestCrossSpaceMenuReuseAndConcurrencyLimit(unittest.TestCase):
                         return {"elements": after_els}
 
                 # Off-Space: native_ax skipped; CUA _cua_mount_folders raises FOLDER_MENU_EMPTY ->
-                # falls back safely to idle verified same-directory thread `c_idle_lifeos`!
+                # falls back safely to idle verified same-directory thread `c_idle_project_a`!
                 with mock.patch.object(
                     cua, "find_gemini_window", return_value=(100, 200, {"on_current_space": False, "is_on_screen": False})
                 ), mock.patch.object(cua, "get_elements", side_effect=fake_get_elements), mock.patch.object(
@@ -4117,7 +4117,7 @@ class TestCrossSpaceMenuReuseAndConcurrencyLimit(unittest.TestCase):
                 ), mock.patch("gemini_app_delegate.cli._restore_sidebar"):
                     meta = gad.dispatch_task(
                         cua,
-                        prompt="Continue LifeOS fix",
+                        prompt="Continue ProjectA fix",
                         workdir=proj_dir,
                         extra_folders=[],
                         context_files=[],
@@ -4131,8 +4131,8 @@ class TestCrossSpaceMenuReuseAndConcurrencyLimit(unittest.TestCase):
                 self.assertEqual(meta["backend"], "cua_driver")
                 self.assertTrue(meta["reused_conversation"])
                 self.assertEqual(meta["reuse_reason"], "folder_menu_empty_fallback")
-                self.assertEqual(meta["conversation_id"], "c_idle_lifeos")
-                self.assertEqual(meta["mounted_folders"][0]["name"], "LifeOS")
+                self.assertEqual(meta["conversation_id"], "c_idle_project_a")
+                self.assertEqual(meta["mounted_folders"][0]["name"], "ProjectA")
                 m_type.assert_called_once()
                 m_click.assert_called_once()
                 gad._prune_in_flight_job(meta["job_id"])
@@ -4140,9 +4140,9 @@ class TestCrossSpaceMenuReuseAndConcurrencyLimit(unittest.TestCase):
                 # CLI & MCP flags wiring
                 parser = gad.build_parser()
                 args = parser.parse_args(
-                    ["run", "--reuse-conversation", "c_idle_lifeos", "--max-concurrent", "0", "--prompt", "Hi"]
+                    ["run", "--reuse-conversation", "c_idle_project_a", "--max-concurrent", "0", "--prompt", "Hi"]
                 )
-                self.assertEqual(args.reuse_conversation, "c_idle_lifeos")
+                self.assertEqual(args.reuse_conversation, "c_idle_project_a")
                 self.assertEqual(args.max_concurrent, 0)
 
                 fake_cua = gad.CuaClient(binary="/usr/bin/true")
