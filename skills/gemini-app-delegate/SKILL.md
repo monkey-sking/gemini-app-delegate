@@ -36,6 +36,7 @@ Offload suitable work to `/Applications/Gemini.app` (**Task Mode**, **Ask Mode**
   - If an account lacks `--workdir` in `--mode task`: with `--auto-authorize-folder` (or `auto_authorize_folders: true`), authorizes the folder in place and retries on the highest-tier account; otherwise fails over to the next eligible account **without** placing the skipped account into quota cooldown.
 - **Multi-Conversation Concurrency Safety (`switch.lease` + `in_flight.json` + optional `peer-bus`)**:
   - `switch.lease` (`35s` TTL) ensures concurrent callers wait smoothly across `Gemini.app` account-switch restarts instead of failing with `GEMINI_WINDOW_NOT_FOUND`.
+  - Preflight concurrency guard defaults to `15` in-progress conversations (matching Google Gemini Tasks' official concurrent running limit across plans; override via `--max-concurrent`, `GEMINI_DELEGATE_MAX_CONCURRENT`, or `accounts.json` `max_concurrent_tasks`; `0` disables). Real `SEND_BTN_MISSING` errors remain preserved whenever active count is below the configured limit.
   - Shared `in_flight.json` tracks all active delegated jobs across processes (auto-pruned on completion sentinel or after `7200s`) and blocks account switches (`ACCOUNT_SWITCH_BLOCKED_BY_ACTIVE_TASK`) even before `Gemini.app`'s sidebar renders `"in progress"`.
   - Best-effort `peer-bus broadcast` (`[FYI|NO_REPLY]`) notifies sibling agents on account switches or failovers when `peer-bus` is installed.
 - **Meaningful Sidebar Conversation Titles (`--title` + Automatic Topic Derivation)**:

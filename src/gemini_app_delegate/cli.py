@@ -70,6 +70,7 @@ QUOTA_LOW_WATER_TTL_SEC = 1800
 QUOTA_LOW_WATER_PCT = 50
 QUOTA_HIGH_WATER_REFRESH_PCT = 80
 DEFAULT_QUOTA_THRESHOLD = 95
+DEFAULT_MAX_CONCURRENT_TASKS = 15  # Google Help: up to 15 concurrent running Gemini Tasks across plans.
 DEFAULT_COOLDOWN_FALLBACK_SEC = 3600
 MENU_READ_MAX_ELEMENTS = 1500
 MENU_READ_FALLBACK_MAX_ELEMENTS = 2000
@@ -289,6 +290,37 @@ def validate_mode_options(
             )
     if quota_threshold is not None:
         validate_quota_threshold(quota_threshold)
+
+
+def validate_max_concurrent(max_concurrent: Optional[int]) -> int:
+    if max_concurrent is None:
+        return DEFAULT_MAX_CONCURRENT_TASKS
+    val = int(max_concurrent)
+    if val < 0:
+        raise DelegateError(
+            f"Invalid --max-concurrent '{max_concurrent}'. Must be >= 0 (0 disables concurrency preflight).",
+            code="INVALID_MAX_CONCURRENT",
+            details={"max_concurrent": max_concurrent},
+        )
+    return val
+
+
+def _resolve_max_concurrent(explicit: Optional[int], config: Dict[str, Any]) -> int:
+    if explicit is not None:
+        return validate_max_concurrent(explicit)
+    env_raw = os.environ.get("GEMINI_DELEGATE_MAX_CONCURRENT", "").strip()
+    if env_raw:
+        try:
+            return validate_max_concurrent(int(env_raw))
+        except ValueError as exc:
+            raise DelegateError(
+                f"Invalid GEMINI_DELEGATE_MAX_CONCURRENT='{env_raw}'. Must be an integer >= 0.",
+                code="INVALID_MAX_CONCURRENT",
+                details={"max_concurrent": env_raw},
+            ) from exc
+    if "max_concurrent_tasks" in config and config["max_concurrent_tasks"] is not None:
+        return validate_max_concurrent(int(config["max_concurrent_tasks"]))
+    return DEFAULT_MAX_CONCURRENT_TASKS
 
 
 def resolve_cua_driver_bin(explicit: Optional[str] = None) -> Optional[str]:
@@ -852,6 +884,7 @@ def _default_accounts_config() -> Dict[str, Any]:
         "auto_authorize_folders": False,
         "prefer_highest_tier_when_idle": True,
         "lazy_quota_check": True,
+        "max_concurrent_tasks": DEFAULT_MAX_CONCURRENT_TASKS,
         "accounts": {},
     }
 
@@ -872,11 +905,18 @@ def load_accounts_config(path: Optional[Path] = None) -> Dict[str, Any]:
             "auto_authorize_folders",
             "prefer_highest_tier_when_idle",
             "lazy_quota_check",
+            "max_concurrent_tasks",
         ):
             if k in raw:
                 base[k] = raw[k]
         base["auto_authorize_folders"] = bool(base.get("auto_authorize_folders", False))
         base["lazy_quota_check"] = bool(base.get("lazy_quota_check", True))
+        try:
+            base["max_concurrent_tasks"] = max(
+                0, int(base.get("max_concurrent_tasks", DEFAULT_MAX_CONCURRENT_TASKS))
+            )
+        except Exception:
+            base["max_concurrent_tasks"] = DEFAULT_MAX_CONCURRENT_TASKS
         accts_raw = raw.get("accounts")
         if isinstance(accts_raw, dict):
             norm_accts: Dict[str, Dict[str, Any]] = {}
@@ -2314,7 +2354,55 @@ def _map_native_runtime_error(exc: RuntimeError, *, requested_model: Optional[st
     if raw == "FOLDER_CHIP_MISSING":
         return DelegateError("Lost folder chip button while attaching folder.", code="FOLDER_CHIP_MISSING")
     if raw == "FOLDER_MENU_EMPTY":
-        return DelegateError("Could not read Connected Folders menu items from Gemini.app.", code="FOLDER_MENU_EMPTY")
+        return DelegateError(
+            "Could not read Connected Folders menu items from Gemini.app. "
+            "If Gemini.app is on another macOS Space, retry with --reuse-conversation <cid|auto> "
+            "to continue an idle thread already mounted with this folder, or move Gemini.app to the current Space.",
+            code="FOLDER_MENU_EMPTY",
+        )
+    if raw.startswith("CONVERSATION_NOT_FOUND:"):
+        cid = raw.split(":", 1)[1]
+        return DelegateError(
+            f"Sidebar conversation '{cid}' was not found in Gemini.app.",
+            code="CONVERSATION_NOT_FOUND",
+            details={"conversation_id": cid},
+        )
+    if raw.startswith("CONVERSATION_BUSY:"):
+        cid = raw.split(":", 1)[1]
+        return DelegateError(
+            f"Conversation '{cid}' is currently in progress. Wait for it to finish before reusing it.",
+            code="CONVERSATION_BUSY",
+            details={"conversation_id": cid},
+        )
+    if raw.startswith("REUSE_FOLDER_NOT_MOUNTED:"):
+        cid = raw.split(":", 1)[1]
+        return DelegateError(
+            f"Conversation '{cid}' does not have a Connected Folder chip mounted. "
+            "Refusing to reuse it for Task Mode.",
+            code="REUSE_FOLDER_NOT_MOUNTED",
+            details={"conversation_id": cid},
+        )
+    if raw.startswith("REUSE_FOLDER_MISMATCH:"):
+        parts = raw.split(":", 2)
+        cid = parts[1] if len(parts) > 1 else ""
+        reason = parts[2] if len(parts) > 2 else ""
+        return DelegateError(
+            f"Conversation '{cid}' has a different Connected Folder mounted ({reason}). "
+            "Refusing to send this task into the wrong project.",
+            code="REUSE_FOLDER_MISMATCH",
+            details={"conversation_id": cid, "reason": reason},
+        )
+    if raw.startswith("REUSE_TITLE_PROJECT_MISMATCH:"):
+        parts = raw.split(":", 3)
+        cid = parts[1] if len(parts) > 1 else ""
+        conflict = parts[2] if len(parts) > 2 else ""
+        win_title = parts[3] if len(parts) > 3 else ""
+        return DelegateError(
+            f"Conversation '{cid}' appears to belong to another project ('{conflict}' in '{win_title}'). "
+            "Refusing to reuse it.",
+            code="REUSE_TITLE_PROJECT_MISMATCH",
+            details={"conversation_id": cid, "conflicting_project": conflict, "title": win_title},
+        )
     if raw == "ATTACH_BTN_MISSING":
         return DelegateError("Could not find Attach ('附加' / 'Attach', ⌘U) button.", code="ATTACH_BTN_MISSING")
     if raw == "DEEP_RESEARCH_TOOL_MISSING":
@@ -2544,13 +2632,17 @@ def _dismiss_open_popover_if_any(
 
 def _cua_list_sidebar_conversations(elements: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
+    seen_ids: set[str] = set()
     for el in elements:
         if el.get("role") != "AXButton":
             continue
         eid, lbl, desc, title = _el_texts(el)
         if not eid.startswith(SIDEBAR_CONV_PREFIX):
             continue
-        conv_id = eid[len(SIDEBAR_CONV_PREFIX) :]
+        conv_id = eid[len(SIDEBAR_CONV_PREFIX) :].strip()
+        if not conv_id or conv_id in seen_ids:
+            continue
+        seen_ids.add(conv_id)
         text = desc or lbl or title
         rows.append(
             {
@@ -2563,6 +2655,290 @@ def _cua_list_sidebar_conversations(elements: Sequence[Dict[str, Any]]) -> List[
             }
         )
     return rows
+
+
+def _raise_if_concurrency_limit_reached(
+    sidebar_rows: Sequence[Dict[str, Any]],
+    *,
+    max_concurrent: int,
+    account: Optional[str],
+    mode: str,
+    stage: str = "preflight",
+) -> None:
+    if max_concurrent <= 0:
+        return
+    active = [r for r in sidebar_rows if r.get("in_progress")]
+    if len(active) < max_concurrent:
+        return
+    if stage == "submit_btn_hidden_or_disabled":
+        reason = (
+            "Submit stayed hidden/disabled while in-progress conversations met the configured "
+            "concurrency guard (Google Gemini Tasks allows up to 15 concurrent running tasks across plans)."
+        )
+    else:
+        reason = (
+            "Refusing to fill the composer because the configured concurrency guard was reached "
+            "(Google Gemini Tasks allows up to 15 concurrent running tasks across plans)."
+        )
+    raise DelegateError(
+        f"Gemini.app already has {len(active)} in-progress conversation(s) "
+        f"(limit: {max_concurrent}). {reason} Wait for an active task "
+        "to finish, adjust accounts.json max_concurrent_tasks / GEMINI_DELEGATE_MAX_CONCURRENT, "
+        "or pass --max-concurrent 0 to bypass this preflight.",
+        code="CONCURRENCY_LIMIT_REACHED",
+        details={
+            "active_count": len(active),
+            "max_concurrent": max_concurrent,
+            "active_conversations": [
+                {
+                    "conversation_id": str(r.get("conversation_id") or ""),
+                    "description": str(r.get("description") or ""),
+                }
+                for r in active
+            ],
+            "account": account,
+            "mode": mode,
+            "stage": stage,
+        },
+    )
+
+
+def _find_reuse_candidates(
+    target_workdir: Optional[Path],
+    sidebar_rows: Sequence[Dict[str, Any]],
+    authorized_folders: Sequence[Dict[str, str]] = (),
+) -> List[str]:
+    """
+    Return ordered, deduplicated idle `conversation_id` candidates likely mounted with `target_workdir`:
+      1. Recent completed/idle task jobs recorded in `JOBS_DIR` with the same resolved `workdir`.
+      2. Idle sidebar rows whose description mentions `target_workdir.name` with no conflicting project.
+    """
+    if target_workdir is None:
+        return []
+    resolved_wd = target_workdir.resolve()
+    idle_by_id: Dict[str, Dict[str, Any]] = {}
+    for r in sidebar_rows:
+        cid = native_ax.normalize_conversation_id(str(r.get("conversation_id") or ""))
+        if cid and not r.get("in_progress"):
+            idle_by_id[cid] = dict(r)
+    if not idle_by_id:
+        return []
+
+    candidates: List[str] = []
+    seen: set[str] = set()
+
+    # 1. Recent job metadata matching exact resolved workdir
+    for job in list_all_jobs(limit=30):
+        if str(job.get("mode") or "task") != "task":
+            continue
+        raw_cid = str(job.get("conversation_id") or "").strip()
+        if not raw_cid:
+            continue
+        cid = native_ax.normalize_conversation_id(raw_cid)
+        if cid not in idle_by_id or cid in seen:
+            continue
+        job_wd_raw = str(job.get("workdir") or "").strip()
+        if not job_wd_raw:
+            continue
+        try:
+            if Path(os.path.expanduser(job_wd_raw)).resolve() != resolved_wd:
+                continue
+        except Exception:
+            continue
+        row_desc = str(idle_by_id[cid].get("description") or "")
+        if native_ax.detect_conflicting_project_in_title(row_desc, resolved_wd, authorized_folders):
+            continue
+        seen.add(cid)
+        candidates.append(cid)
+
+    # 2. Idle sidebar rows mentioning target_workdir.name (no conflicting project name)
+    wd_name = resolved_wd.name
+    if wd_name and wd_name.lower() not in native_ax._GENERIC_PROJECT_NAMES:
+        for cid, row in idle_by_id.items():
+            if cid in seen:
+                continue
+            desc = str(row.get("description") or "")
+            if not native_ax._text_mentions_name(desc, wd_name):
+                continue
+            if native_ax.detect_conflicting_project_in_title(desc, resolved_wd, authorized_folders):
+                continue
+            seen.add(cid)
+            candidates.append(cid)
+
+    return candidates
+
+
+def _build_reused_mounted_folders(
+    chip_label: str,
+    chip_help: str,
+    target_workdir: Optional[Path],
+    authorized_folders: Sequence[Dict[str, str]] = (),
+) -> List[Dict[str, str]]:
+    if target_workdir is None:
+        return []
+    lbl = native_ax._strip_bidi_isolates((chip_label or chip_help).strip())
+    if authorized_folders:
+        for item in authorized_folders:
+            raw_path = str(item.get("resolved_path") or item.get("path") or "").strip()
+            if not raw_path:
+                continue
+            fp = Path(os.path.expanduser(raw_path)).resolve()
+            item_name = str(item.get("name") or fp.name).strip()
+            if lbl and lbl.lower() in (item_name.lower(), fp.name.lower(), raw_path.lower(), str(fp).lower()):
+                return [
+                    {
+                        "name": item_name or fp.name,
+                        "path": str(item.get("path") or raw_path),
+                        "resolved_path": str(fp),
+                    }
+                ]
+    resolved_wd = target_workdir.resolve()
+    return [
+        {
+            "name": lbl or resolved_wd.name,
+            "path": str(resolved_wd),
+            "resolved_path": str(resolved_wd),
+        }
+    ]
+
+
+def _cua_verify_and_select_reused_conversation(
+    cua: CuaClient,
+    pid: int,
+    window_id: int,
+    conversation_id: str,
+    *,
+    mode: str = "task",
+    target_workdir: Optional[Path] = None,
+    authorized_folders: Sequence[Dict[str, str]] = (),
+    settle_timeout_sec: float = 1.5,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]], bool]:
+    """
+    CUA-driver mirror of `NativeGeminiSession.verify_reused_conversation(...)`.
+    Returns `(reuse_info, elements_after_select, we_opened_sidebar)`.
+    """
+    conv_id = native_ax.normalize_conversation_id(conversation_id)
+    if not conv_id:
+        raise DelegateError("Conversation ID is empty.", code="CONVERSATION_NOT_FOUND")
+
+    we_opened, els = _cua_ensure_sidebar_open(cua, pid, window_id)
+    rows = _cua_list_sidebar_conversations(els)
+    row = next((r for r in rows if r["conversation_id"] == conv_id), None)
+    if not row:
+        raise DelegateError(
+            f"Sidebar conversation '{conv_id}' was not found in Gemini.app.",
+            code="CONVERSATION_NOT_FOUND",
+            details={"conversation_id": conv_id},
+        )
+    if row.get("in_progress"):
+        raise DelegateError(
+            f"Conversation '{conv_id}' is currently in progress. Wait for it to finish before reusing it.",
+            code="CONVERSATION_BUSY",
+            details={"conversation_id": conv_id, "description": row.get("description")},
+        )
+
+    win_el_pre = find_element(els, roles=("AXWindow",))
+    prev_title = str((win_el_pre or {}).get("title") or (win_el_pre or {}).get("label") or "")
+    switched = not bool(row.get("selected"))
+    if switched and row.get("element_token"):
+        cua.click_token(pid, window_id, row["element_token"], post_action_wait="none")
+        time.sleep(0.2)
+        els = cua.get_elements(pid, window_id, max_depth=14, max_elements=600, timeout_ms=5000)["elements"]
+
+    def _inspect_els(cur_els: Sequence[Dict[str, Any]]) -> Tuple[str, str, str, bool, bool]:
+        w_el = find_element(cur_els, roles=("AXWindow",))
+        wt = str((w_el or {}).get("title") or (w_el or {}).get("label") or "")
+        chip_el = find_folder_chip_button(list(cur_els))
+        clbl = _folder_chip_label(chip_el)
+        chlp = str((chip_el or {}).get("help") or "")
+        has_rem = find_element(cur_els, roles=("AXButton",), labels=REMOVE_BTN_LABELS) is not None
+        has_stop = find_element(cur_els, roles=("AXButton",), ids=STOP_BTN_IDS, labels=STOP_BTN_LABELS) is not None
+        return wt, clbl, chlp, has_rem, has_stop
+
+    win_title, chip_label, chip_help, has_rem, has_stop = _inspect_els(els)
+    if switched and settle_timeout_sec > 0:
+        deadline = time.monotonic() + float(settle_timeout_sec)
+        while time.monotonic() < deadline:
+            title_settled = (win_title != prev_title) or (
+                bool(row.get("description")) and str(row["description"]).split("，")[0].strip("“”\" ") in win_title
+            )
+            chip_ok = True
+            if mode == "task" and target_workdir is not None:
+                chip_ok, _ = native_ax.folder_chip_matches_workdir(
+                    chip_label, chip_help, has_rem, target_workdir, authorized_folders
+                )
+            if title_settled and chip_ok and not has_stop:
+                break
+            time.sleep(0.15)
+            els = cua.get_elements(pid, window_id, max_depth=14, max_elements=600, timeout_ms=5000)["elements"]
+            win_title, chip_label, chip_help, has_rem, has_stop = _inspect_els(els)
+
+    if has_stop:
+        raise DelegateError(
+            f"Conversation '{conv_id}' is currently in progress. Wait for it to finish before reusing it.",
+            code="CONVERSATION_BUSY",
+            details={"conversation_id": conv_id},
+        )
+
+    matched_chip = ""
+    if mode == "task" and target_workdir is not None:
+        ok_chip, chip_reason = native_ax.folder_chip_matches_workdir(
+            chip_label, chip_help, has_rem, target_workdir, authorized_folders
+        )
+        if not ok_chip:
+            if chip_reason == "not_mounted":
+                raise DelegateError(
+                    f"Conversation '{conv_id}' does not have a Connected Folder chip mounted. "
+                    "Refusing to reuse it for Task Mode.",
+                    code="REUSE_FOLDER_NOT_MOUNTED",
+                    details={"conversation_id": conv_id},
+                )
+            raise DelegateError(
+                f"Conversation '{conv_id}' has a different Connected Folder mounted ({chip_reason}). "
+                "Refusing to send this task into the wrong project.",
+                code="REUSE_FOLDER_MISMATCH",
+                details={"conversation_id": conv_id, "reason": chip_reason},
+            )
+        matched_chip = chip_reason
+
+        conflict_win = native_ax.detect_conflicting_project_in_title(
+            win_title, target_workdir, authorized_folders
+        )
+        if conflict_win:
+            raise DelegateError(
+                f"Conversation '{conv_id}' appears to belong to another project ('{conflict_win}' in '{win_title}'). "
+                "Refusing to reuse it.",
+                code="REUSE_TITLE_PROJECT_MISMATCH",
+                details={"conversation_id": conv_id, "conflicting_project": conflict_win, "title": win_title},
+            )
+        conflict_row = native_ax.detect_conflicting_project_in_title(
+            str(row.get("description") or ""), target_workdir, authorized_folders
+        )
+        if conflict_row:
+            raise DelegateError(
+                f"Conversation '{conv_id}' appears to belong to another project "
+                f"('{conflict_row}' in '{row.get('description') or ''}'). Refusing to reuse it.",
+                code="REUSE_TITLE_PROJECT_MISMATCH",
+                details={
+                    "conversation_id": conv_id,
+                    "conflicting_project": conflict_row,
+                    "title": str(row.get("description") or ""),
+                },
+            )
+
+    return (
+        {
+            "conversation_id": conv_id,
+            "window_title": win_title,
+            "description": str(row.get("description") or ""),
+            "chip_label": chip_label,
+            "chip_help": chip_help,
+            "matched_chip": matched_chip,
+            "we_opened_sidebar": we_opened,
+        },
+        els,
+        we_opened,
+    )
 
 
 def _cua_ensure_sidebar_open(cua: CuaClient, pid: int, window_id: int) -> Tuple[bool, List[Dict[str, Any]]]:
@@ -3255,10 +3631,14 @@ def _read_folders_for_current_account_unlocked(
             pass
         except RuntimeError as exc:
             raw = str(exc)
-            if raw in ("TASK_MODE_UPGRADE_REQUIRED", "TASK_MODE_BTN_MISSING", "FOLDER_MENU_EMPTY"):
+            if raw == "FOLDER_MENU_EMPTY":
+                # Fall through to cua-driver multi-window menu lookup before giving up.
+                pass
+            elif raw in ("TASK_MODE_UPGRADE_REQUIRED", "TASK_MODE_BTN_MISSING"):
                 _write_cached_folders([], account=account_email)
                 return []
-            raise _map_native_runtime_error(exc) from exc
+            else:
+                raise _map_native_runtime_error(exc) from exc
 
     sidebar_was_open = False
     try:
@@ -3959,6 +4339,70 @@ def _restore_sidebar(cua: CuaClient, pid: int, window_id: int, sidebar_was_open:
         pass
 
 
+def _cua_read_open_menu_elements(
+    cua: CuaClient,
+    pid: int,
+    window_id: int,
+) -> Tuple[List[Dict[str, Any]], int, List[int]]:
+    """
+    Read an open `AXMenu` from `window_id` (depth 16), and when empty/missing also scan any
+    sibling/popup `window_id` owned by `pid` reported by `list_windows` (crucial when Gemini.app
+    lives on another macOS Space and AppKit hosts the `NSMenu` in a separate popup window).
+    Returns `(elements, menu_window_id, checked_window_ids)`.
+    """
+    checked: List[int] = [window_id]
+    menu_state = cua.get_elements(
+        pid,
+        window_id,
+        max_depth=16,
+        max_elements=MENU_READ_MAX_ELEMENTS,
+        timeout_ms=5000,
+    )
+    els = list(menu_state.get("elements") or [])
+    if not parse_folder_menu_items(els) and menu_state.get("truncated"):
+        menu_state = cua.get_elements(
+            pid,
+            window_id,
+            max_depth=16,
+            max_elements=MENU_READ_FALLBACK_MAX_ELEMENTS,
+            timeout_ms=5000,
+        )
+        els = list(menu_state.get("elements") or [])
+    if parse_folder_menu_items(els):
+        return els, window_id, checked
+
+    # Scan sibling/popup windows owned by `pid` (e.g. off-Space or standalone NSMenu panel)
+    try:
+        lw = cua.call("list_windows", {"app": "Gemini"})
+        win_list = lw.get("windows") if isinstance(lw, dict) else None
+    except Exception:
+        win_list = None
+    for w in win_list or []:
+        try:
+            cand_pid = int(w.get("pid", 0))
+            cand_wid = int(w.get("window_id", 0))
+        except Exception:
+            continue
+        if cand_pid != pid or cand_wid <= 0 or cand_wid in checked:
+            continue
+        checked.append(cand_wid)
+        try:
+            pop_state = cua.get_elements(
+                pid,
+                cand_wid,
+                max_depth=14,
+                max_elements=MENU_READ_MAX_ELEMENTS,
+                timeout_ms=4000,
+            )
+            pop_els = list(pop_state.get("elements") or [])
+            if parse_folder_menu_items(pop_els):
+                return pop_els, cand_wid, checked
+        except Exception:
+            continue
+
+    return els, window_id, checked
+
+
 def _open_folder_menu_items(
     cua: CuaClient, pid: int, window_id: int, els: List[Dict[str, Any]], attempts: int = 3
 ) -> List[Dict[str, Any]]:
@@ -3974,26 +4418,16 @@ def _open_folder_menu_items(
             post_action_wait="none",
         )
         time.sleep(0.25 * attempt)
-        menu_state = cua.get_elements(
-            pid,
-            window_id,
-            max_depth=14,
-            max_elements=MENU_READ_MAX_ELEMENTS,
-            timeout_ms=5000,
-        )
-        items = parse_folder_menu_items(menu_state["elements"])
-        if not items and menu_state.get("truncated"):
-            menu_state = cua.get_elements(
-                pid,
-                window_id,
-                max_depth=14,
-                max_elements=MENU_READ_FALLBACK_MAX_ELEMENTS,
-                timeout_ms=5000,
-            )
-            items = parse_folder_menu_items(menu_state["elements"])
+        menu_els, menu_wid, _ = _cua_read_open_menu_elements(cua, pid, window_id)
+        items = parse_folder_menu_items(menu_els)
         if items:
+            if menu_wid != window_id:
+                for it in items:
+                    it["menu_window_id"] = menu_wid
             return items
-        _dismiss_open_menu_if_any(cua, pid, window_id, existing_elements=menu_state["elements"])
+        _dismiss_open_menu_if_any(cua, pid, menu_wid, existing_elements=menu_els)
+        if menu_wid != window_id:
+            _dismiss_open_menu_if_any(cua, pid, window_id)
         time.sleep(0.25)
         els = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)["elements"]
     return []
@@ -4038,7 +4472,7 @@ def _cua_mount_folders(
 
     first = unique_needed[0]
     mounted_folders: List[Dict[str, str]] = []
-    cua.click_token(pid, window_id, first["element_token"], post_action_wait="none")
+    cua.click_token(pid, int(first.get("menu_window_id", window_id)), first["element_token"], post_action_wait="none")
     chip_label, cur_els = _cua_verify_folder_mounted(cua, pid, window_id, prev_label=None, timeout_sec=1.5)
     if chip_label is None:
         _dismiss_open_menu_if_any(cua, pid, window_id, existing_elements=cur_els)
@@ -4049,7 +4483,9 @@ def _cua_mount_folders(
                 f"Clicked Connected Folder '{first['path']}', but it did not mount and could not be re-located.",
                 code="FOLDER_MOUNT_UNVERIFIED",
             )
-        cua.click_token(pid, window_id, retry_target["element_token"], post_action_wait="none")
+        cua.click_token(
+            pid, int(retry_target.get("menu_window_id", window_id)), retry_target["element_token"], post_action_wait="none"
+        )
         chip_label, cur_els = _cua_verify_folder_mounted(cua, pid, window_id, prev_label=None, timeout_sec=1.5)
         if chip_label is None:
             raise DelegateError(
@@ -4069,7 +4505,9 @@ def _cua_mount_folders(
         target_item = next((m for m in mitems if m["resolved_path"] == extra["resolved_path"]), None)
         if not target_item:
             raise DelegateError(f"Extra folder disappeared from menu: {extra['path']}", code="EXTRA_FOLDER_MISSING")
-        cua.click_token(pid, window_id, target_item["element_token"], post_action_wait="none")
+        cua.click_token(
+            pid, int(target_item.get("menu_window_id", window_id)), target_item["element_token"], post_action_wait="none"
+        )
         new_label, cur_els = _cua_verify_folder_mounted(cua, pid, window_id, prev_label=prev_label, timeout_sec=1.5)
         if new_label is None:
             raise DelegateError(
@@ -4889,10 +5327,15 @@ def _attempt_single_account_ui_dispatch_unlocked(
     allow_home: bool,
     active_account: Optional[str],
     guard_silent_downgrade: bool,
+    reuse_conversation: Optional[str] = None,
+    max_concurrent: int = DEFAULT_MAX_CONCURRENT_TASKS,
+    target_workdir: Optional[Path] = None,
+    authorized_folders: Optional[Sequence[Dict[str, str]]] = None,
 ) -> Dict[str, Any]:
     """
     Execute a single UI dispatch attempt on the currently active account inside `dispatch_lock`,
-    enforcing Layer-2 (model popover quota/downgrade gate) and Layer-3 (composer quota banner gate).
+    enforcing concurrency preflight, optional safe conversation reuse (`--reuse-conversation`),
+    and Layer-2 (model popover quota/downgrade gate) + Layer-3 (composer quota banner gate).
     """
     mounted_folders: List[Dict[str, str]] = []
     window_title = ""
@@ -4901,6 +5344,20 @@ def _attempt_single_account_ui_dispatch_unlocked(
     conversation_id: Optional[str] = None
     model_selection_info: Dict[str, Any] = {}
     observed_active_account: Optional[str] = active_account
+    reused_conversation = False
+    reuse_reason: Optional[str] = None
+
+    reuse_raw = (reuse_conversation or "").strip()
+    reuse_auto = reuse_raw.lower() == "auto"
+    reuse_explicit_cid = (
+        native_ax.normalize_conversation_id(reuse_raw) if (reuse_raw and not reuse_auto) else None
+    )
+    eff_auth_folders = list(
+        authorized_folders
+        if authorized_folders is not None
+        else _read_cached_folders(account=observed_active_account)
+    )
+    eff_target_wd = target_workdir or (required_paths[0] if required_paths else None)
 
     def _resolve_targets(live_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         return _resolve_unique_folders(required_paths, live_items, allow_home=allow_home)
@@ -4911,7 +5368,7 @@ def _attempt_single_account_ui_dispatch_unlocked(
         try:
             with _make_native_session(pid) as nax:
                 we_opened_sidebar = False
-                we_opened_for_cid = False
+                we_opened_for_sb = False
                 try:
                     # Passively observe active account if unknown and sidebar is already open
                     if not observed_active_account:
@@ -4929,13 +5386,58 @@ def _attempt_single_account_ui_dispatch_unlocked(
                             except Exception:
                                 pass
 
-                    before_ids: List[str] = []
-                    if mode in ("ask", "deep-research"):
-                        we_opened_for_cid = nax.ensure_sidebar_open()
-                        before_ids = [r["conversation_id"] for r in nax.list_sidebar_conversations()]
+                    # Open sidebar once for concurrency preflight, conversation reuse, and before_ids capture
+                    we_opened_for_sb = nax.ensure_sidebar_open()
+                    we_opened_sidebar = we_opened_for_sb
+                    sidebar_rows = nax.list_sidebar_conversations()
+                    _raise_if_concurrency_limit_reached(
+                        sidebar_rows,
+                        max_concurrent=max_concurrent,
+                        account=observed_active_account,
+                        mode=mode,
+                        stage="preflight",
+                    )
+                    before_ids = [r["conversation_id"] for r in sidebar_rows]
 
-                    we_opened_prep = nax.prepare_new_view(mode=mode)
-                    we_opened_sidebar = we_opened_for_cid or we_opened_prep
+                    reuse_info: Optional[Dict[str, Any]] = None
+                    if reuse_explicit_cid:
+                        reuse_info = nax.verify_reused_conversation(
+                            reuse_explicit_cid,
+                            mode=mode,
+                            target_workdir=eff_target_wd,
+                            authorized_folders=eff_auth_folders,
+                        )
+                        reused_conversation = True
+                        reuse_reason = "explicit"
+                        we_opened_sidebar = we_opened_for_sb or bool(reuse_info.get("we_opened_sidebar"))
+                    elif reuse_auto:
+                        for cand_cid in _find_reuse_candidates(eff_target_wd, sidebar_rows, eff_auth_folders):
+                            try:
+                                reuse_info = nax.verify_reused_conversation(
+                                    cand_cid,
+                                    mode=mode,
+                                    target_workdir=eff_target_wd,
+                                    authorized_folders=eff_auth_folders,
+                                )
+                                reused_conversation = True
+                                reuse_reason = "auto_same_workdir"
+                                we_opened_sidebar = we_opened_for_sb or bool(reuse_info.get("we_opened_sidebar"))
+                                break
+                            except RuntimeError:
+                                continue
+
+                    if reused_conversation and reuse_info is not None:
+                        conversation_id = reuse_info["conversation_id"]
+                        if mode == "task":
+                            mounted_folders = _build_reused_mounted_folders(
+                                reuse_info.get("chip_label", ""),
+                                reuse_info.get("chip_help", ""),
+                                eff_target_wd,
+                                eff_auth_folders,
+                            )
+                    else:
+                        we_opened_prep = nax.prepare_new_view(mode=mode)
+                        we_opened_sidebar = we_opened_for_sb or we_opened_prep
 
                     # Layer 3 pre-submit composer quota banner check
                     if guard_silent_downgrade:
@@ -4948,7 +5450,7 @@ def _attempt_single_account_ui_dispatch_unlocked(
                                 details={"account": observed_active_account, "banner": banner_pre},
                             )
 
-                    if mode == "task":
+                    if mode == "task" and not reused_conversation:
                         live_folders, mounted_folders = nax.mount_folders(_resolve_targets)
                         _write_cached_folders(live_folders, account=observed_active_account)
 
@@ -4971,14 +5473,29 @@ def _attempt_single_account_ui_dispatch_unlocked(
                                 details={"account": observed_active_account, "banner": banner_post_model},
                             )
 
-                    window_title, started = nax.insert_prompt_and_submit(composer_prompt)
+                    try:
+                        window_title, started = nax.insert_prompt_and_submit(composer_prompt)
+                    except RuntimeError as sub_exc:
+                        if str(sub_exc) == "SEND_BTN_MISSING" and max_concurrent > 0:
+                            post_rows = nax.list_sidebar_conversations()
+                            _raise_if_concurrency_limit_reached(
+                                post_rows,
+                                max_concurrent=max_concurrent,
+                                account=observed_active_account,
+                                mode=mode,
+                                stage="submit_btn_hidden_or_disabled",
+                            )
+                        raise
 
-                    if mode in ("ask", "deep-research"):
-                        cid, opened_post = nax.capture_new_conversation_id(before_ids, timeout_sec=5.0)
+                    if not reused_conversation:
+                        cid, opened_post = nax.capture_new_conversation_id(
+                            before_ids,
+                            timeout_sec=5.0 if mode in ("ask", "deep-research") else 3.0,
+                        )
                         conversation_id = cid
                         we_opened_sidebar = we_opened_sidebar or opened_post
 
-                    return {
+                    res_native: Dict[str, Any] = {
                         "backend": "native_ax",
                         "mounted_folders": mounted_folders,
                         "model_selection_info": model_selection_info,
@@ -4987,6 +5504,11 @@ def _attempt_single_account_ui_dispatch_unlocked(
                         "conversation_id": conversation_id,
                         "active_account": observed_active_account,
                     }
+                    if reused_conversation:
+                        res_native["reused_conversation"] = True
+                        if reuse_reason:
+                            res_native["reuse_reason"] = reuse_reason
+                    return res_native
                 finally:
                     nax.dismiss_open_popover_if_any()
                     nax.dismiss_open_menu_if_any()
@@ -4996,19 +5518,70 @@ def _attempt_single_account_ui_dispatch_unlocked(
         except DelegateError:
             raise
         except RuntimeError as exc:
-            raise _map_native_runtime_error(exc, requested_model=model) from exc
+            # Automatically degrade to cua-driver multi-window menu / reuse fallback on FOLDER_MENU_EMPTY
+            if str(exc) == "FOLDER_MENU_EMPTY" and not reused_conversation:
+                pass
+            else:
+                raise _map_native_runtime_error(exc, requested_model=model) from exc
 
-    # CUA fallback path
+    # CUA fallback path (also handles off-Space windows and native_ax FOLDER_MENU_EMPTY degradation)
     sidebar_was_open = False
     try:
-        before_ids_cua: List[str] = []
-        if mode in ("ask", "deep-research"):
-            we_opened_pre, sb_pre_els = _cua_ensure_sidebar_open(cua, pid, window_id)
-            sidebar_was_open = not we_opened_pre
-            before_ids_cua = [r["conversation_id"] for r in _cua_list_sidebar_conversations(sb_pre_els)]
-            _, cur_els = _prepare_new_view(cua, pid, window_id, mode=mode)
+        we_opened_pre, sb_pre_els = _cua_ensure_sidebar_open(cua, pid, window_id)
+        sidebar_was_open = not we_opened_pre
+        cua_sidebar_rows = _cua_list_sidebar_conversations(sb_pre_els)
+        _raise_if_concurrency_limit_reached(
+            cua_sidebar_rows,
+            max_concurrent=max_concurrent,
+            account=observed_active_account,
+            mode=mode,
+            stage="preflight",
+        )
+        before_ids_cua = [r["conversation_id"] for r in cua_sidebar_rows]
+
+        cur_els: List[Dict[str, Any]] = sb_pre_els
+        reuse_info_cua: Optional[Dict[str, Any]] = None
+        if reuse_explicit_cid:
+            reuse_info_cua, cur_els, _ = _cua_verify_and_select_reused_conversation(
+                cua,
+                pid,
+                window_id,
+                reuse_explicit_cid,
+                mode=mode,
+                target_workdir=eff_target_wd,
+                authorized_folders=eff_auth_folders,
+            )
+            reused_conversation = True
+            reuse_reason = "explicit"
+        elif reuse_auto:
+            for cand_cid in _find_reuse_candidates(eff_target_wd, cua_sidebar_rows, eff_auth_folders):
+                try:
+                    reuse_info_cua, cur_els, _ = _cua_verify_and_select_reused_conversation(
+                        cua,
+                        pid,
+                        window_id,
+                        cand_cid,
+                        mode=mode,
+                        target_workdir=eff_target_wd,
+                        authorized_folders=eff_auth_folders,
+                    )
+                    reused_conversation = True
+                    reuse_reason = "auto_same_workdir"
+                    break
+                except DelegateError:
+                    continue
+
+        if reused_conversation and reuse_info_cua is not None:
+            conversation_id = reuse_info_cua["conversation_id"]
+            if mode == "task":
+                mounted_folders = _build_reused_mounted_folders(
+                    reuse_info_cua.get("chip_label", ""),
+                    reuse_info_cua.get("chip_help", ""),
+                    eff_target_wd,
+                    eff_auth_folders,
+                )
         else:
-            sidebar_was_open, cur_els = _prepare_new_view(cua, pid, window_id, mode=mode)
+            _, cur_els = _prepare_new_view(cua, pid, window_id, mode=mode)
 
         if guard_silent_downgrade:
             cua_banner = detect_cua_composer_quota_banner(cur_els)
@@ -5020,11 +5593,53 @@ def _attempt_single_account_ui_dispatch_unlocked(
                     details={"account": observed_active_account, "banner": cua_banner},
                 )
 
-        if mode == "task":
-            clean_live, mounted_folders, cur_els = _cua_mount_folders(
-                cua, pid, window_id, cur_els, _resolve_targets
-            )
-            _write_cached_folders(clean_live, account=observed_active_account)
+        if mode == "task" and not reused_conversation:
+            try:
+                clean_live, mounted_folders, cur_els = _cua_mount_folders(
+                    cua, pid, window_id, cur_els, _resolve_targets
+                )
+                _write_cached_folders(clean_live, account=observed_active_account)
+            except DelegateError as m_exc:
+                if m_exc.code != "FOLDER_MENU_EMPTY":
+                    raise
+                # Last-resort zero-focus-steal fallback: reuse a verified idle same-workdir thread
+                tried_cands = _find_reuse_candidates(eff_target_wd, cua_sidebar_rows, eff_auth_folders)
+                for cand_cid in tried_cands:
+                    try:
+                        reuse_info_cua, cur_els, _ = _cua_verify_and_select_reused_conversation(
+                            cua,
+                            pid,
+                            window_id,
+                            cand_cid,
+                            mode=mode,
+                            target_workdir=eff_target_wd,
+                            authorized_folders=eff_auth_folders,
+                        )
+                        reused_conversation = True
+                        reuse_reason = "folder_menu_empty_fallback"
+                        conversation_id = reuse_info_cua["conversation_id"]
+                        mounted_folders = _build_reused_mounted_folders(
+                            reuse_info_cua.get("chip_label", ""),
+                            reuse_info_cua.get("chip_help", ""),
+                            eff_target_wd,
+                            eff_auth_folders,
+                        )
+                        break
+                    except DelegateError:
+                        continue
+                if not reused_conversation:
+                    raise DelegateError(
+                        "Could not read Connected Folders menu items from Gemini.app. "
+                        "If Gemini.app is on another macOS Space, retry with --reuse-conversation <cid|auto> "
+                        "to continue an idle thread already mounted with this folder, or move Gemini.app to the current Space.",
+                        code="FOLDER_MENU_EMPTY",
+                        details={
+                            "on_current_space": win_info.get("on_current_space"),
+                            "is_on_screen": win_info.get("is_on_screen"),
+                            "window_id": window_id,
+                            "reuse_candidates_tried": tried_cands,
+                        },
+                    ) from m_exc
 
         if model or thinking or (guard_silent_downgrade and mode == "task"):
             model_selection_info, cur_els = _cua_select_model(
@@ -5049,7 +5664,16 @@ def _attempt_single_account_ui_dispatch_unlocked(
 
         st_send = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)
         send_btn = find_element(st_send["elements"], roles=("AXButton",), ids=SEND_BTN_IDS, labels=SEND_BTN_LABELS)
-        if not send_btn:
+        if not send_btn or send_btn.get("enabled") is False:
+            if max_concurrent > 0:
+                _, post_sb = _cua_ensure_sidebar_open(cua, pid, window_id)
+                _raise_if_concurrency_limit_reached(
+                    _cua_list_sidebar_conversations(post_sb),
+                    max_concurrent=max_concurrent,
+                    account=observed_active_account,
+                    mode=mode,
+                    stage="submit_btn_hidden_or_disabled",
+                )
             raise DelegateError("Inserted prompt, but submit button did not appear.", code="SEND_BTN_MISSING")
         cua.click_token(pid, window_id, send_btn["element_token"], post_action_wait="none")
 
@@ -5068,9 +5692,9 @@ def _attempt_single_account_ui_dispatch_unlocked(
         win_el = find_element(st_after_els, roles=("AXWindow",))
         window_title = str((win_el or {}).get("title") or (win_el or {}).get("label") or "")
 
-        if mode in ("ask", "deep-research"):
+        if not reused_conversation:
             before_set = set(before_ids_cua)
-            cid_deadline = time.monotonic() + 5.0
+            cid_deadline = time.monotonic() + (5.0 if mode in ("ask", "deep-research") else 3.0)
             _, sb_post_els = _cua_ensure_sidebar_open(cua, pid, window_id)
             while True:
                 rows_post = _cua_list_sidebar_conversations(sb_post_els)
@@ -5088,7 +5712,7 @@ def _attempt_single_account_ui_dispatch_unlocked(
                     "elements"
                 ]
 
-        return {
+        res_cua: Dict[str, Any] = {
             "backend": backend_used,
             "mounted_folders": mounted_folders,
             "model_selection_info": model_selection_info,
@@ -5097,6 +5721,11 @@ def _attempt_single_account_ui_dispatch_unlocked(
             "conversation_id": conversation_id,
             "active_account": observed_active_account,
         }
+        if reused_conversation:
+            res_cua["reused_conversation"] = True
+            if reuse_reason:
+                res_cua["reuse_reason"] = reuse_reason
+        return res_cua
     finally:
         _dismiss_open_popover_if_any(cua, pid, window_id)
         _dismiss_open_menu_if_any(cua, pid, window_id)
@@ -5226,8 +5855,11 @@ def dispatch_task(
     failover: bool = True,
     auto_authorize_folder: bool = False,
     title: Optional[str] = None,
+    reuse_conversation: Optional[str] = None,
+    max_concurrent: Optional[int] = None,
 ) -> Dict[str, Any]:
     config = load_accounts_config()
+    eff_max_concurrent = _resolve_max_concurrent(max_concurrent, config)
     eff_threshold = validate_quota_threshold(
         quota_threshold if quota_threshold is not None else config.get("quota_threshold")
     )
@@ -5369,6 +6001,10 @@ def dispatch_task(
                             allow_home=allow_home,
                             active_account=live_acct,
                             guard_silent_downgrade=bool(model),
+                            reuse_conversation=reuse_conversation,
+                            max_concurrent=eff_max_concurrent,
+                            target_workdir=effective_workdir,
+                            authorized_folders=_read_cached_folders(account=live_acct),
                         )
                     except DelegateError as exc:
                         can_auto_auth = exc.code == "FOLDER_NOT_AUTHORIZED" or (
@@ -5400,6 +6036,10 @@ def dispatch_task(
                                 allow_home=allow_home,
                                 active_account=live_acct,
                                 guard_silent_downgrade=bool(model),
+                                reuse_conversation=reuse_conversation,
+                                max_concurrent=eff_max_concurrent,
+                                target_workdir=effective_workdir,
+                                authorized_folders=_read_cached_folders(account=live_acct),
                             )
                         elif exc.code == "FOLDER_NOT_AUTHORIZED":
                             raise _enrich_folder_not_authorized_error(exc, account=live_acct) from exc
@@ -5613,6 +6253,10 @@ def dispatch_task(
                                 allow_home=allow_home,
                                 active_account=cur_active,
                                 guard_silent_downgrade=True,
+                                reuse_conversation=reuse_conversation,
+                                max_concurrent=eff_max_concurrent,
+                                target_workdir=effective_workdir,
+                                authorized_folders=_read_cached_folders(account=cur_active),
                             )
                             dispatched_account = cur_active
                             dispatched_tier, _ = (
@@ -5654,6 +6298,10 @@ def dispatch_task(
                                         allow_home=allow_home,
                                         active_account=cur_active,
                                         guard_silent_downgrade=True,
+                                        reuse_conversation=reuse_conversation,
+                                        max_concurrent=eff_max_concurrent,
+                                        target_workdir=effective_workdir,
+                                        authorized_folders=_read_cached_folders(account=cur_active),
                                     )
                                     dispatched_account = cur_active
                                     dispatched_tier, _ = (
@@ -5826,6 +6474,10 @@ def dispatch_task(
             {"target_path": r.get("target_path"), "added": r.get("added"), "account": r.get("account")}
             for r in auto_authorized_records
         ]
+    if attempt_res.get("reused_conversation"):
+        meta["reused_conversation"] = True
+        if attempt_res.get("reuse_reason"):
+            meta["reuse_reason"] = attempt_res["reuse_reason"]
     if inline_context_info is not None:
         meta["inline_context"] = inline_context_info
     if mode == "deep-research":
@@ -6303,6 +6955,21 @@ MCP_TOOLS = [
                     "default": False,
                     "description": "Automatically authorize missing Task Mode folder(s) via pure-AX NSOpenPanel on the selected account.",
                 },
+                "reuse_conversation": {
+                    "type": "string",
+                    "description": (
+                        "Reuse an idle conversation ID (or 'auto' to pick a verified idle same-workdir Task thread) "
+                        "instead of opening a new thread and Connected Folders menu."
+                    ),
+                },
+                "max_concurrent": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": (
+                        "Preflight cap on sidebar in-progress conversations before filling the composer "
+                        "(default 15, matching Gemini Tasks' concurrent running limit; 0 disables the preflight)."
+                    ),
+                },
                 "auto_confirm": {
                     "type": "boolean",
                     "default": True,
@@ -6518,6 +7185,8 @@ def _handle_mcp_tool(name: str, args: Dict[str, Any]) -> Any:
             failover=bool(args.get("failover", True)),
             auto_authorize_folder=bool(args.get("auto_authorize_folder", False)),
             title=str(args["title"]) if args.get("title") is not None else None,
+            reuse_conversation=str(args["reuse_conversation"]) if args.get("reuse_conversation") is not None else None,
+            max_concurrent=int(args["max_concurrent"]) if args.get("max_concurrent") is not None else None,
         )
         if args.get("wait", False):
             return wait_for_job(meta["job_id"], timeout_sec=float(args.get("timeout_sec", 600)))
@@ -6821,6 +7490,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Automatically authorize missing Task Mode folder(s) via background NSOpenPanel instead of failing.",
     )
     p_run.add_argument(
+        "--reuse-conversation",
+        default=None,
+        help=(
+            "Reuse an idle existing conversation ID (or 'auto' for a verified idle same-workdir Task thread) "
+            "after checking window title and mounted folder chip — avoids opening Connected Folders NSMenu."
+        ),
+    )
+    p_run.add_argument(
+        "--max-concurrent",
+        type=int,
+        default=None,
+        help=(
+            "Preflight limit on sidebar in-progress conversations before filling the composer "
+            "(default: 15, or GEMINI_DELEGATE_MAX_CONCURRENT / accounts.json max_concurrent_tasks; 0 disables)."
+        ),
+    )
+    p_run.add_argument(
         "--no-auto-confirm",
         dest="auto_confirm",
         action="store_false",
@@ -7023,6 +7709,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 failover=args.failover,
                 auto_authorize_folder=args.auto_authorize_folder,
                 title=args.title,
+                reuse_conversation=args.reuse_conversation,
+                max_concurrent=args.max_concurrent,
             )
             if not args.wait:
                 _emit(meta)

@@ -163,7 +163,7 @@ gemini-app-delegate jobs
 
 ## 注意事项与免责声明
 
-- **并发切号重启保护**：`Gemini.app` 切换 Google 账号时会重启应用。`gemini-app-delegate` 通过 `dispatch.lock`、`switch.lease`（35 秒重启宽限租约）以及 `in_flight.json` + 侧边栏 `"进行中"` / `stop_button` 联合守护，默认拒绝打断任何在途任务（`ACCOUNT_SWITCH_BLOCKED_BY_ACTIVE_TASK`），绝不误杀后台任务。
+- **并发切号重启保护**：`Gemini.app` 切换 Google 账号时会重启应用。`gemini-app-delegate` 通过 `dispatch.lock`、`switch.lease`（35 秒重启宽限租约）以及 `in_flight.json` + 侧边栏 `"进行中"` / `stop_button` 联合守护，默认拒绝打断任何在途任务（`ACCOUNT_SWITCH_BLOCKED_BY_ACTIVE_TASK`），绝不误杀后台任务。并发预检守卫默认上限为 `15`（与 Google Gemini Tasks 官方全套餐并发运行上限一致；可通过 `--max-concurrent`、`GEMINI_DELEGATE_MAX_CONCURRENT` 或 `accounts.json` 的 `max_concurrent_tasks` 覆盖，`0` 关闭预检）。
 - **`NSOpenPanel` 当前桌面空间要求**：首次新增关联文件夹（`folders add <path>` 或 `--auto-authorize-folder`）要求 `Gemini.app` 位于当前 macOS 桌面空间（若在其他 Space 会明确返回 `OPEN_PANEL_REQUIRES_CURRENT_SPACE`）；常规任务派发仍可通过 `cua-driver` 跨 Space 运行。
 - **本地隐私隔离**：所有账号配置、在途账本与配额状态仅保存在本机 `~/.config/gemini-app-delegate/` 与 `~/.cache/gemini-app-delegate/`，绝不写入项目仓库。
 - **合规说明**：本项目是非官方的本地 macOS 无障碍效率桥接工具，仅供个人单机合理使用自己已安装的官方 `Gemini.app`。不提取账号凭据、不逆向私有接口、不绕过安全沙箱，请遵守 Google 服务条款。

@@ -47,8 +47,30 @@ kAXErrorSuccess = 0
 kAXErrorCannotComplete = -25204
 
 # Subtrees that contain hundreds of unrelated items (chat history outline, top menu bar).
-_SKIP_ROLES = frozenset({"AXOutline", "AXMenuBar"})
-_SKIP_MENUBAR_ONLY = frozenset({"AXMenuBar"})
+_SKIP_MENUBAR_ONLY = frozenset({"AXMenuBar", "AXExtrasMenuBar"})
+_SKIP_ROLES = frozenset({"AXOutline", "AXMenuBar", "AXExtrasMenuBar"})
+_GENERIC_PROJECT_NAMES = frozenset(
+    {
+        "dev",
+        "desktop",
+        "documents",
+        "downloads",
+        "tmp",
+        "temp",
+        "home",
+        "users",
+        "app",
+        "apps",
+        "src",
+        "docs",
+        "web",
+        "projects",
+        "work",
+        "workspace",
+        "gemini-handoff",
+    }
+)
+_FOLDER_BTN_PLACEHOLDERS = ("文件夹", "Folders", "Connected folders", "Folder")
 
 # Known localized / canonical UI constants for macOS Gemini.app
 ASK_MODE_IDS_DEFAULT = ("chat-input-mode-ask",)
@@ -1458,6 +1480,9 @@ class _AXLib:
         self.cf.CFRetain.argtypes = [c_void_p]
         self.cf.CFRetain.restype = c_void_p
 
+        self.cf.CFEqual.argtypes = [c_void_p, c_void_p]
+        self.cf.CFEqual.restype = c_bool
+
         self.k_cf_boolean_true = int(c_void_p.in_dll(self.cf, "kCFBooleanTrue").value or 0)
         self.k_cf_boolean_false = int(c_void_p.in_dll(self.cf, "kCFBooleanFalse").value or 0)
 
@@ -1485,6 +1510,13 @@ class _AXLib:
 
     def retain(self, ref: int) -> int:
         return self.cf.CFRetain(ref)
+
+    def equal(self, a: int, b: int) -> bool:
+        if a == b:
+            return True
+        if not a or not b:
+            return False
+        return bool(self.cf.CFEqual(a, b))
 
     def is_trusted(self) -> bool:
         return bool(self.app_svc.AXIsProcessTrusted())
@@ -2115,6 +2147,165 @@ def _button_matches(
     return False
 
 
+def normalize_conversation_id(raw: str) -> str:
+    """Strip whitespace and optional `sidebar.conversation.` prefix from a conversation identifier."""
+    s = (raw or "").strip()
+    if s.startswith(SIDEBAR_CONV_PREFIX):
+        return s[len(SIDEBAR_CONV_PREFIX) :]
+    return s
+
+
+def _text_mentions_name(text: str, name: str) -> bool:
+    """
+    Case-insensitive boundary-safe match for a project/folder name inside a window title or
+    sidebar description (handles mixed CJK + ASCII titles without false substring hits such as
+    matching `'aion'` inside `'explanation'`).
+    """
+    t = (text or "").strip()
+    n = (name or "").strip()
+    if not t or not n:
+        return False
+    # For short ASCII names or standard identifiers, forbid adjacent ASCII word/hyphen chars.
+    if re.search(r"[A-Za-z0-9]", n):
+        pattern = r"(?<![A-Za-z0-9_-])" + re.escape(n) + r"(?![A-Za-z0-9_-])"
+        return bool(re.search(pattern, t, re.IGNORECASE))
+    return n in t
+
+
+def _collect_known_project_names(
+    target_workdir: Path,
+    authorized_folders: Sequence[Dict[str, str]] = (),
+) -> Tuple[set[str], set[str]]:
+    """
+    Return `(allowed_low_names, other_project_names)` derived from `target_workdir` and
+    `authorized_folders`. Generic container dirs (`dev`, `Downloads`, etc.) and ancestors of
+    `target_workdir` are excluded from `other_project_names` so they never cause false positives.
+    """
+    resolved_wd = target_workdir.resolve()
+    allowed_low = {resolved_wd.name.lower()} if resolved_wd.name else set()
+    ancestor_low = {p.name.lower() for p in resolved_wd.parents if p.name}
+    other_names: set[str] = set()
+    for item in authorized_folders:
+        raw_path = str(item.get("resolved_path") or item.get("path") or "").strip()
+        if not raw_path:
+            continue
+        fp = Path(os.path.expanduser(raw_path)).resolve()
+        # Exclude target_workdir itself, its ancestors, and its children.
+        try:
+            resolved_wd.relative_to(fp)
+            allowed_low.add(fp.name.lower())
+            continue
+        except ValueError:
+            pass
+        try:
+            fp.relative_to(resolved_wd)
+            continue
+        except ValueError:
+            pass
+        cand_name = str(item.get("name") or fp.name).strip() or fp.name
+        for nm in (cand_name, fp.name):
+            low = nm.lower()
+            if not nm or len(nm) < 2:
+                continue
+            if low in _GENERIC_PROJECT_NAMES or low in allowed_low or low in ancestor_low:
+                continue
+            other_names.add(nm)
+    return allowed_low, other_names
+
+
+def detect_conflicting_project_in_title(
+    title: str,
+    target_workdir: Path,
+    authorized_folders: Sequence[Dict[str, str]] = (),
+) -> Optional[str]:
+    """
+    Return the conflicting project name if `title` explicitly references a different authorized
+    project than `target_workdir`; otherwise return `None`.
+    Generic Gemini titles (e.g. `'Gemini - 任务文件执行与结果输出'`) return `None`.
+    """
+    clean_title = (title or "").strip()
+    if not clean_title:
+        return None
+    _, other_names = _collect_known_project_names(target_workdir, authorized_folders)
+    # Match longest project names first so `gemini-app-delegate` wins over shorter tokens.
+    for proj in sorted(other_names, key=len, reverse=True):
+        if _text_mentions_name(clean_title, proj):
+            return proj
+    return None
+
+
+def _extract_chip_folder_candidates(chip_label: str, chip_help: str = "") -> List[str]:
+    """Extract normalized folder name/path tokens from a Gemini.app Connected Folder chip."""
+    candidates: List[str] = []
+    for raw in (chip_help, chip_label):
+        s = _strip_bidi_isolates((raw or "").strip())
+        if not s:
+            continue
+        # Strip trailing multi-folder suffixes such as " 等 2 个文件夹", " +1", " and 1 more"
+        s_clean = re.sub(r"\s*(?:等\s*\d+\s*个文件夹|\+\s*\d+|and\s+\d+\s+more)\s*$", "", s, flags=re.IGNORECASE).strip()
+        if s_clean and s_clean not in candidates:
+            candidates.append(s_clean)
+        for part in re.split(r"[,，、;\n]+", s_clean):
+            p = part.strip()
+            if p and p not in candidates:
+                candidates.append(p)
+    return candidates
+
+
+def folder_chip_matches_workdir(
+    chip_label: str,
+    chip_help: str,
+    has_remove_button: bool,
+    target_workdir: Path,
+    authorized_folders: Sequence[Dict[str, str]] = (),
+) -> Tuple[bool, str]:
+    """
+    Verify that a thread's currently mounted Connected Folder chip covers `target_workdir`.
+    Returns `(True, matched_token)` or `(False, reason)`.
+    """
+    lbl = _strip_bidi_isolates((chip_label or "").strip())
+    hlp = _strip_bidi_isolates((chip_help or "").strip())
+    if not has_remove_button or not lbl or lbl in _FOLDER_BTN_PLACEHOLDERS:
+        return False, "not_mounted"
+
+    resolved_wd = target_workdir.resolve()
+    wd_name_low = resolved_wd.name.lower()
+    candidates = _extract_chip_folder_candidates(lbl, hlp)
+    if not candidates:
+        return False, "not_mounted"
+
+    # 1. Exact path match or exact basename match against `target_workdir`
+    for cand in candidates:
+        if cand.startswith("/") or cand.startswith("~"):
+            try:
+                cand_path = Path(os.path.expanduser(cand)).resolve()
+                resolved_wd.relative_to(cand_path)
+                return True, cand
+            except ValueError:
+                continue
+        if cand.lower() == wd_name_low:
+            return True, cand
+
+    # 2. Match candidate against known authorized folders covering `target_workdir`
+    #    (e.g. chip shows `dev` while workdir is `~/dev/LifeOS`, or `LifeOS` for `~/dev/LifeOS/sub`).
+    for cand in candidates:
+        cand_low = cand.lower()
+        for item in authorized_folders:
+            raw_path = str(item.get("resolved_path") or item.get("path") or "").strip()
+            if not raw_path:
+                continue
+            fp = Path(os.path.expanduser(raw_path)).resolve()
+            item_name = str(item.get("name") or fp.name).strip()
+            if cand_low in (item_name.lower(), fp.name.lower(), raw_path.lower(), str(fp).lower()):
+                try:
+                    resolved_wd.relative_to(fp)
+                    return True, cand
+                except ValueError:
+                    continue
+
+    return False, f"mismatch:{lbl}"
+
+
 def _poll_until(fn: Callable[[], Optional[Any]], *, timeout_sec: float, interval_sec: float = 0.025) -> Optional[Any]:
     deadline = time.monotonic() + timeout_sec
     while True:
@@ -2372,8 +2563,119 @@ class NativeGeminiSession:
         assert self._win is not None
         return self._win
 
+    def _ax_equal(self, a: int, b: int) -> bool:
+        eq_fn = getattr(self.ax, "equal", None)
+        if callable(eq_fn):
+            return bool(eq_fn(a, b))
+        return a == b
+
+    def _is_under_menubar(self, el: int, *, max_hops: int = 6) -> bool:
+        cur = el
+        owned_cur = False
+        try:
+            for _ in range(max_hops):
+                role = self.ax.attr_str(cur, "AXRole")
+                if role in _SKIP_MENUBAR_ONLY:
+                    return True
+                parent = self.ax.attr_raw(cur, "AXParent")
+                if owned_cur:
+                    self.ax.release(cur)
+                if not parent:
+                    owned_cur = False
+                    return False
+                cur = int(parent)
+                owned_cur = True
+            return False
+        finally:
+            if owned_cur:
+                self.ax.release(cur)
+
+    def find_open_menu(self, *, trigger: Optional[int] = None) -> Optional[int]:
+        """
+        Locate an active `AXMenu` across the trigger button, `self.win` (fast skip-outline pass
+        then full pass up to depth 16), sibling `AXApplication.AXWindows` (standalone popup/menu
+        windows, important when Gemini.app runs on another macOS Space), `AXApplication.AXChildren`,
+        and `AXFocusedUIElement`. Always skips `AXMenuBar` and `AXExtrasMenuBar`.
+        Caller MUST release the returned ref.
+        """
+        # 1. Menu nested directly beneath the trigger button (common for NSPopUpButton/AXMenuButton)
+        if trigger is not None:
+            found = _walk_find(
+                self.ax, trigger, lambda e, r: r == "AXMenu", max_depth=4, skip_roles=_SKIP_MENUBAR_ONLY
+            )
+            if found:
+                return found
+
+        # 2. Fast pass inside self.win (skips heavy AXOutline chat history)
+        found = _walk_find(
+            self.ax, self.win, lambda e, r: r == "AXMenu", max_depth=16, skip_roles=_SKIP_ROLES
+        )
+        if found:
+            return found
+
+        # 3. Full pass inside self.win up to depth 16 (only skips menu bars)
+        found = _walk_find(
+            self.ax, self.win, lambda e, r: r == "AXMenu", max_depth=16, skip_roles=_SKIP_MENUBAR_ONLY
+        )
+        if found:
+            return found
+
+        app_ref = getattr(self, "_app", None)
+        if not app_ref:
+            return None
+
+        checked_wins: List[int] = [self.win]
+        # 4. Sibling top-level AXWindows (popup/menu/popover windows under AXApplication)
+        app_wins = self.ax.attr_children(app_ref, "AXWindows")
+        try:
+            for w in app_wins:
+                if any(self._ax_equal(w, prev) for prev in checked_wins):
+                    continue
+                checked_wins.append(w)
+                if self.ax.attr_str(w, "AXRole") == "AXMenu":
+                    self.ax.retain(w)
+                    return w
+                found = _walk_find(
+                    self.ax, w, lambda e, r: r == "AXMenu", max_depth=12, skip_roles=_SKIP_MENUBAR_ONLY
+                )
+                if found:
+                    return found
+
+            # 5. Direct AXApplication.AXChildren (excluding menu bars and already-checked windows)
+            app_kids = self.ax.attr_children(app_ref, "AXChildren")
+            try:
+                for kid in app_kids:
+                    k_role = self.ax.attr_str(kid, "AXRole")
+                    if k_role in _SKIP_MENUBAR_ONLY:
+                        continue
+                    if any(self._ax_equal(kid, prev) for prev in checked_wins):
+                        continue
+                    if k_role == "AXMenu":
+                        self.ax.retain(kid)
+                        return kid
+                    found = _walk_find(
+                        self.ax, kid, lambda e, r: r == "AXMenu", max_depth=10, skip_roles=_SKIP_MENUBAR_ONLY
+                    )
+                    if found:
+                        return found
+            finally:
+                _release_all(self.ax, app_kids)
+        finally:
+            _release_all(self.ax, app_wins)
+
+        # 6. AXFocusedUIElement guard (only if it is itself an AXMenu outside the app menu bar)
+        focused = self.ax.attr_raw(app_ref, "AXFocusedUIElement")
+        if focused:
+            try:
+                if self.ax.attr_str(focused, "AXRole") == "AXMenu" and not self._is_under_menubar(focused):
+                    return int(focused)
+                self.ax.release(focused)
+            except Exception:
+                self.ax.release(focused)
+        return None
+
     def dismiss_open_menu_if_any(self) -> bool:
-        menu = _walk_find(self.ax, self.win, lambda e, r: r == "AXMenu", max_depth=12)
+        menu = self.find_open_menu()
         if not menu:
             return False
         try:
@@ -2770,6 +3072,7 @@ class NativeGeminiSession:
                 raise RuntimeError(missing_code)
 
             with _acquire_focus_guard(self.ax, self.pid) as focus_guard:
+                # Retain extra ref for worker thread; main thread retains its own ref for trigger-menu search.
                 self.ax.retain(tbtn)
                 press_done = threading.Event()
 
@@ -2787,26 +3090,33 @@ class NativeGeminiSession:
                 menu: Optional[int] = None
                 entries: List[Any] = []
                 handler_succeeded = False
+                post_press_deadline: Optional[float] = None
                 try:
                     t_open = time.monotonic()
                     deadline = t_open + (1.2 + 0.3 * attempt)
                     while time.monotonic() < deadline:
                         time.sleep(0.01 if (time.monotonic() - t_open) < 0.3 else 0.02)
                         if menu is None:
-                            menu = _walk_find(
-                                self.ax, self.win, lambda e, r: r == "AXMenu", max_depth=12, skip_roles=_SKIP_MENUBAR_ONLY
-                            )
+                            menu = self.find_open_menu(trigger=tbtn)
                         if menu is not None:
                             entries = collect_entries(menu)
                             if entries:
                                 break
-                        if press_done.is_set() and menu is None:
-                            menu = _walk_find(
-                                self.ax, self.win, lambda e, r: r == "AXMenu", max_depth=12, skip_roles=_SKIP_MENUBAR_ONLY
-                            )
+                            # Avoid latching onto an empty/unpopulated transient AXMenu shell
+                            self.ax.release(menu)
+                            menu = None
+                        if press_done.is_set():
+                            if post_press_deadline is None:
+                                post_press_deadline = time.monotonic() + 0.25
+                            menu = self.find_open_menu(trigger=tbtn)
                             if menu is not None:
                                 entries = collect_entries(menu)
-                            break
+                                if entries:
+                                    break
+                                self.ax.release(menu)
+                                menu = None
+                            if time.monotonic() >= post_press_deadline:
+                                break
 
                     if menu is not None and entries:
                         try:
@@ -2831,23 +3141,23 @@ class NativeGeminiSession:
                     release_entries(entries)
                     if menu is not None:
                         if not handler_succeeded and not press_done.is_set():
-                            still_open = _walk_find(
-                                self.ax, self.win, lambda e, r: r == "AXMenu", max_depth=12, skip_roles=_SKIP_MENUBAR_ONLY
-                            )
+                            still_open = self.find_open_menu(trigger=tbtn)
                             if still_open:
                                 try:
                                     self.ax.perform_action(still_open, "AXCancel")
+                                except Exception:
+                                    pass
                                 finally:
                                     self.ax.release(still_open)
                         self.ax.release(menu)
                     worker.join(timeout=2.0)
                     if not handler_succeeded:
-                        dangling = _walk_find(
-                            self.ax, self.win, lambda e, r: r == "AXMenu", max_depth=12, skip_roles=_SKIP_MENUBAR_ONLY
-                        )
+                        dangling = self.find_open_menu(trigger=tbtn)
                         if dangling:
                             try:
                                 self.ax.perform_action(dangling, "AXCancel")
+                            except Exception:
+                                pass
                             finally:
                                 self.ax.release(dangling)
                     focus_guard.restore(only_if_gemini_raised=True)
@@ -4993,36 +5303,46 @@ class NativeGeminiSession:
     def list_sidebar_conversations(self) -> List[Dict[str, Any]]:
         """
         Return all visible sidebar conversation rows (requires sidebar open).
-        NOTE: Must NOT skip `AXOutline` because sidebar rows live inside the sidebar outline/scroll area!
+        Reads `AXIdentifier`/`AXDescription`/`AXSelected` inline during traversal so virtualized
+        rows cannot recycle into empty stubs before a second pass, deduplicates by `conversation_id`,
+        and never skips `AXOutline`.
         """
-        btns: List[int] = []
-        _walk_collect(
-            self.ax,
-            self.win,
-            lambda e, r: r == "AXButton" and self.ax.attr_str(e, "AXIdentifier").startswith(SIDEBAR_CONV_PREFIX),
-            btns,
-            max_depth=16,
-            skip_roles=_SKIP_MENUBAR_ONLY,
-        )
         rows: List[Dict[str, Any]] = []
-        try:
-            for b in btns:
-                eid = self.ax.attr_str(b, "AXIdentifier")
-                conv_id = eid[len(SIDEBAR_CONV_PREFIX) :]
-                desc = self.ax.attr_str(b, "AXDescription") or self.ax.attr_str(b, "AXTitle")
-                sel = self.ax.attr_bool(b, "AXSelected") is True
-                in_prog = any(sfx in desc for sfx in IN_PROGRESS_SUFFIXES)
-                rows.append(
-                    {
-                        "conversation_id": conv_id,
-                        "identifier": eid,
-                        "description": desc,
-                        "selected": sel,
-                        "in_progress": in_prog,
-                    }
-                )
-        finally:
-            _release_all(self.ax, btns)
+        seen_ids: set[str] = set()
+
+        def _visit(node: int, depth: int) -> None:
+            if depth > 16:
+                return
+            role = self.ax.attr_str(node, "AXRole")
+            if role in _SKIP_MENUBAR_ONLY:
+                return
+            if role == "AXButton":
+                eid = self.ax.attr_str(node, "AXIdentifier")
+                if eid.startswith(SIDEBAR_CONV_PREFIX):
+                    conv_id = eid[len(SIDEBAR_CONV_PREFIX) :].strip()
+                    if conv_id and conv_id not in seen_ids:
+                        seen_ids.add(conv_id)
+                        desc = self.ax.attr_str(node, "AXDescription") or self.ax.attr_str(node, "AXTitle")
+                        sel = self.ax.attr_bool(node, "AXSelected") is True
+                        in_prog = any(sfx in desc for sfx in IN_PROGRESS_SUFFIXES)
+                        rows.append(
+                            {
+                                "conversation_id": conv_id,
+                                "identifier": eid,
+                                "description": desc,
+                                "selected": sel,
+                                "in_progress": in_prog,
+                            }
+                        )
+                    return
+            children = self.ax.attr_children(node)
+            try:
+                for child in children:
+                    _visit(child, depth + 1)
+            finally:
+                _release_all(self.ax, children)
+
+        _visit(self.win, 0)
         return rows
 
     def capture_new_conversation_id(
@@ -5075,13 +5395,10 @@ class NativeGeminiSession:
         Ensure `sidebar.conversation.<conversation_id>` is selected.
         Returns `(found, row_info, we_opened_sidebar)`.
         """
-        if not conversation_id:
+        conv_id = normalize_conversation_id(conversation_id)
+        if not conv_id:
             return False, None, False
-        target_id = (
-            conversation_id
-            if conversation_id.startswith(SIDEBAR_CONV_PREFIX)
-            else f"{SIDEBAR_CONV_PREFIX}{conversation_id}"
-        )
+        target_id = f"{SIDEBAR_CONV_PREFIX}{conv_id}"
         we_opened = self.ensure_sidebar_open()
         btn = _walk_find(
             self.ax,
@@ -5102,15 +5419,116 @@ class NativeGeminiSession:
             desc = self.ax.attr_str(btn, "AXDescription") or self.ax.attr_str(btn, "AXTitle")
             in_prog = any(sfx in desc for sfx in IN_PROGRESS_SUFFIXES)
             row = {
-                "conversation_id": target_id[len(SIDEBAR_CONV_PREFIX) :],
+                "conversation_id": conv_id,
                 "identifier": target_id,
                 "description": desc,
                 "selected": True,
                 "in_progress": in_prog,
+                "_switched": not is_sel,
             }
             return True, row, we_opened
         finally:
             self.ax.release(btn)
+
+    def verify_reused_conversation(
+        self,
+        conversation_id: str,
+        *,
+        mode: str = "task",
+        target_workdir: Optional[Path] = None,
+        authorized_folders: Sequence[Dict[str, str]] = (),
+        settle_timeout_sec: float = 1.5,
+    ) -> Dict[str, Any]:
+        """
+        Select an existing idle conversation and enforce safety invariants before continuing it:
+          - Conversation must exist (`CONVERSATION_NOT_FOUND:<cid>`).
+          - Conversation must not be `in_progress` and must not show `stop_button` (`CONVERSATION_BUSY:<cid>`).
+          - For `mode == "task"` with `target_workdir`:
+            1. Connected Folder chip MUST already be mounted and cover `target_workdir`
+               (`REUSE_FOLDER_NOT_MOUNTED:<cid>` / `REUSE_FOLDER_MISMATCH:<cid>:<reason>`).
+            2. `AXWindow` title and sidebar row description MUST NOT name another project
+               (`REUSE_TITLE_PROJECT_MISMATCH:<cid>:<conflict>:<title>`).
+        """
+        conv_id = normalize_conversation_id(conversation_id)
+        if not conv_id:
+            raise RuntimeError("CONVERSATION_NOT_FOUND:")
+
+        prev_title = self.ax.attr_str(self.win, "AXTitle")
+        found, row, we_opened = self.select_conversation(conv_id)
+        if not found or row is None:
+            raise RuntimeError(f"CONVERSATION_NOT_FOUND:{conv_id}")
+
+        if row.get("in_progress"):
+            raise RuntimeError(f"CONVERSATION_BUSY:{conv_id}")
+
+        switched = bool(row.get("_switched"))
+
+        def _read_state() -> Tuple[str, str, str, bool, bool]:
+            wt = self.ax.attr_str(self.win, "AXTitle")
+            chip, clbl, has_rem = self.find_folder_chip()
+            chlp = ""
+            if chip:
+                chlp = self.ax.attr_str(chip, "AXHelp")
+                self.ax.release(chip)
+            sb = self._find_button(ids=self.stop_btn_ids, labels=self.stop_btn_labels)
+            has_stop = sb is not None
+            if sb:
+                self.ax.release(sb)
+            return wt, clbl, chlp, has_rem, has_stop
+
+        win_title, chip_label, chip_help, has_rem, has_stop = _read_state()
+        if switched and settle_timeout_sec > 0:
+            deadline = time.monotonic() + float(settle_timeout_sec)
+            while time.monotonic() < deadline:
+                title_settled = (win_title != prev_title) or (
+                    bool(row.get("description")) and row["description"].split("，")[0].strip("“”\" ") in win_title
+                )
+                chip_ok = True
+                if mode == "task" and target_workdir is not None:
+                    chip_ok, _ = folder_chip_matches_workdir(
+                        chip_label, chip_help, has_rem, target_workdir, authorized_folders
+                    )
+                if title_settled and chip_ok and not has_stop:
+                    break
+                time.sleep(0.05)
+                win_title, chip_label, chip_help, has_rem, has_stop = _read_state()
+
+        if has_stop:
+            raise RuntimeError(f"CONVERSATION_BUSY:{conv_id}")
+
+        matched_chip = ""
+        if mode == "task" and target_workdir is not None:
+            ok_chip, chip_reason = folder_chip_matches_workdir(
+                chip_label, chip_help, has_rem, target_workdir, authorized_folders
+            )
+            if not ok_chip:
+                if chip_reason == "not_mounted":
+                    raise RuntimeError(f"REUSE_FOLDER_NOT_MOUNTED:{conv_id}")
+                raise RuntimeError(f"REUSE_FOLDER_MISMATCH:{conv_id}:{chip_reason}")
+            matched_chip = chip_reason
+
+            conflict_win = detect_conflicting_project_in_title(
+                win_title, target_workdir, authorized_folders
+            )
+            if conflict_win:
+                raise RuntimeError(f"REUSE_TITLE_PROJECT_MISMATCH:{conv_id}:{conflict_win}:{win_title}")
+            conflict_row = detect_conflicting_project_in_title(
+                str(row.get("description") or ""), target_workdir, authorized_folders
+            )
+            if conflict_row:
+                raise RuntimeError(
+                    f"REUSE_TITLE_PROJECT_MISMATCH:{conv_id}:{conflict_row}:{row.get('description') or ''}"
+                )
+
+        return {
+            "conversation_id": conv_id,
+            "window_title": win_title,
+            "description": str(row.get("description") or ""),
+            "chip_label": chip_label,
+            "chip_help": chip_help,
+            "matched_chip": matched_chip,
+            "we_opened_sidebar": we_opened,
+        }
 
     # -----------------------------------------------------------------------
     # Prompt Submission, Deep Research Plan Confirmation & Response Extraction

@@ -3656,5 +3656,687 @@ class TestLazyQuotaSessionFocusGuardAndOpenPanelHardening(unittest.TestCase):
         self.assertEqual(m_disp.call_args[1]["title"], "Audit Quota Router")
 
 
+class TestCrossSpaceMenuReuseAndConcurrencyLimit(unittest.TestCase):
+    def test_find_open_menu_searches_app_windows_children_and_skips_menubar(self):
+        # Window 20 (self.win) has NO AXMenu; popup AXWindow 30 under AXApplication hosts AXMenu 31;
+        # AXMenuBar 50 contains AXMenu 51 which MUST ALWAYS be skipped.
+        tree = {
+            10: ("AXApplication", "", "", [], [20, 30], [20, 30, 50]),
+            20: ("AXWindow", "", "Gemini", [], [], []),
+            30: ("AXWindow", "AXSystemFloatingWindow", "", [], [], [31]),
+            31: ("AXMenu", "", "", [], [], [32]),
+            32: ("AXMenuItem", "", "LifeOS", "~/dev/LifeOS", [], []),
+            50: ("AXMenuBar", "", "", [], [], [51]),
+            51: ("AXMenu", "", "", [], [], [52]),
+            52: ("AXMenuItem", "", "File", "", [], []),
+        }
+
+        class CrossWindowMenuAX:
+            def attr_str(self, el, name):
+                role, subrole, title, val, _, _ = tree[el]
+                return {"AXRole": role, "AXSubrole": subrole, "AXTitle": title, "AXValue": val}.get(name, "")
+
+            def attr_children(self, el, name="AXChildren"):
+                if name == "AXWindows":
+                    return list(tree[el][4])
+                return list(tree[el][5])
+
+            def attr_raw(self, el, name):
+                return None
+
+            def retain(self, el):
+                return el
+
+            def release(self, el):
+                return None
+
+            def equal(self, a, b):
+                return a == b
+
+        sess = gad._make_native_session(99)
+        sess._ax = CrossWindowMenuAX()
+        sess._app = 10
+        sess._win = 20
+
+        menu = sess.find_open_menu()
+        self.assertEqual(menu, 31)
+
+        # Also verify direct AXApplication.AXChildren menu discovery when AXWindows only has self.win
+        tree[10] = ("AXApplication", "", "", [], [20], [50, 20, 60])
+        tree[60] = ("AXMenu", "", "", [], [], [61])
+        tree[61] = ("AXMenuItem", "", "LifeOS", "~/dev/LifeOS", [], [])
+        self.assertEqual(sess.find_open_menu(), 60)
+
+        # Verify menubar AXMenu 51 is never returned when no popup menu exists
+        tree[10] = ("AXApplication", "", "", [], [20], [50, 20])
+        self.assertIsNone(sess.find_open_menu())
+
+        # Verify trigger-nested AXMenu is found immediately
+        tree[70] = ("AXMenuButton", "", "Folders", "", [], [71])
+        tree[71] = ("AXMenu", "", "", [], [], [72])
+        tree[72] = ("AXMenuItem", "", "LifeOS", "~/dev/LifeOS", [], [])
+        self.assertEqual(sess.find_open_menu(trigger=70), 71)
+
+    def test_with_open_button_menu_recovers_from_transient_empty_menu_shell(self):
+        # First poll returns empty AXMenu 80; second poll returns populated AXMenu 31 in sibling AXWindow 30.
+        class TransientEmptyAX:
+            def __init__(self):
+                self.polls = 0
+                self.released = []
+                self.cancelled = []
+
+            def set_timeout(self, el, sec):
+                return 0
+
+            def retain(self, el):
+                return el
+
+            def release(self, el):
+                self.released.append(el)
+
+            def attr_str(self, el, name):
+                if el == 99:
+                    return {"AXRole": "AXButton"}.get(name, "")
+                if el in (80, 31):
+                    return {"AXRole": "AXMenu"}.get(name, "")
+                return ""
+
+            def attr_children(self, el, name="AXChildren"):
+                return []
+
+            def perform_action(self, el, action):
+                if el == 99 and action == "AXPress":
+                    time.sleep(0.05)
+                    return 0
+                if action == "AXCancel":
+                    self.cancelled.append(el)
+                return 0
+
+        fake_ax = TransientEmptyAX()
+        sess = gad._make_native_session(99)
+        sess._ax = fake_ax
+        sess._app = 10
+        sess._win = 20
+
+        def _fake_find_menu(*, trigger=None):
+            fake_ax.polls += 1
+            return 80 if fake_ax.polls == 1 else 31
+
+        sess.find_open_menu = _fake_find_menu
+        with mock.patch("gemini_app_delegate.native_ax._acquire_focus_guard") as m_fg:
+            m_fg.return_value.__enter__.return_value = mock.MagicMock()
+            res = sess._with_open_button_menu(
+                lambda: 99,
+                "MISSING",
+                "EMPTY",
+                lambda m: [("LifeOS", 32)] if m == 31 else [],
+                lambda entries: None,
+                lambda m, entries: (m, entries[0][0]),
+                attempts=1,
+            )
+        self.assertEqual(res, (31, "LifeOS"))
+        self.assertIn(80, fake_ax.released)
+
+    def test_cua_read_open_menu_elements_scans_sibling_popup_windows(self):
+        cua = gad.CuaClient(binary="/usr/bin/true")
+        main_els = [{"role": "AXWindow", "title": "Gemini"}, {"role": "AXButton", "label": "文件夹", "element_token": "s1:1"}]
+        popup_els = [
+            {"role": "AXMenu", "element_token": "p1:1"},
+            {"role": "AXMenuItem", "title": "LifeOS", "value": "~/dev/LifeOS", "enabled": True, "element_token": "p1:2"},
+        ]
+
+        def fake_get_elements(pid, wid, **kwargs):
+            if wid == 200:
+                return {"elements": main_els, "truncated": False}
+            if wid == 300:
+                return {"elements": popup_els, "truncated": False}
+            return {"elements": [], "truncated": False}
+
+        with mock.patch.object(cua, "get_elements", side_effect=fake_get_elements), mock.patch.object(
+            cua,
+            "call",
+            return_value={
+                "windows": [
+                    {"pid": 100, "window_id": 200, "layer": 0},
+                    {"pid": 100, "window_id": 300, "layer": 101},
+                ]
+            },
+        ):
+            els, menu_wid, checked = gad._cua_read_open_menu_elements(cua, 100, 200)
+
+        self.assertEqual(menu_wid, 300)
+        self.assertEqual(checked, [200, 300])
+        items = gad.parse_folder_menu_items(els)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["name"], "LifeOS")
+
+    def test_list_sidebar_conversations_reads_inline_and_skips_empty_and_duplicates(self):
+        class VirtualSidebarAX:
+            def __init__(self):
+                self.node_calls = {}
+
+            def attr_str(self, el, name):
+                # Simulate virtualized button 11 losing its AXIdentifier if queried a second time
+                self.node_calls[(el, name)] = self.node_calls.get((el, name), 0) + 1
+                if el == 20:
+                    return {"AXRole": "AXWindow"}.get(name, "")
+                if el == 21:
+                    return {"AXRole": "AXOutline"}.get(name, "")
+                if el == 11:
+                    if name == "AXIdentifier":
+                        return "sidebar.conversation.c_live1" if self.node_calls[(el, name)] == 1 else ""
+                    return {"AXRole": "AXButton", "AXDescription": "“LifeOS 审查”，进行中"}.get(name, "")
+                if el == 12:
+                    return {
+                        "AXRole": "AXButton",
+                        "AXIdentifier": "sidebar.conversation.c_live1",
+                        "AXDescription": "duplicate",
+                    }.get(name, "")
+                if el == 13:
+                    return {"AXRole": "AXButton", "AXIdentifier": "sidebar.conversation.   "}.get(name, "")
+                if el == 14:
+                    return {
+                        "AXRole": "AXButton",
+                        "AXIdentifier": "sidebar.conversation.c_idle2",
+                        "AXDescription": "LifeOS 文档整理",
+                    }.get(name, "")
+                return ""
+
+            def attr_bool(self, el, name):
+                return el == 14 if name == "AXSelected" else False
+
+            def attr_children(self, el, name="AXChildren"):
+                if el == 20:
+                    return [21]
+                if el == 21:
+                    return [11, 12, 13, 14]
+                return []
+
+            def release(self, el):
+                return None
+
+        sess = gad._make_native_session(99)
+        sess._ax = VirtualSidebarAX()
+        sess._win = 20
+        rows = sess.list_sidebar_conversations()
+        self.assertEqual([r["conversation_id"] for r in rows], ["c_live1", "c_idle2"])
+        self.assertTrue(rows[0]["in_progress"])
+        self.assertFalse(rows[1]["in_progress"])
+        self.assertTrue(rows[1]["selected"])
+
+    def test_reuse_verification_helpers_and_native_verify_reused_conversation(self):
+        auth = [
+            {"name": "LifeOS", "path": "~/dev/LifeOS", "resolved_path": str(Path("~/dev/LifeOS").expanduser().resolve())},
+            {"name": "Noctis", "path": "~/dev/Noctis", "resolved_path": str(Path("~/dev/Noctis").expanduser().resolve())},
+            {"name": "aion", "path": "~/dev/aion", "resolved_path": str(Path("~/dev/aion").expanduser().resolve())},
+            {"name": "dev", "path": "~/dev", "resolved_path": str(Path("~/dev").expanduser().resolve())},
+        ]
+        lifeos = Path("~/dev/LifeOS").expanduser().resolve()
+
+        # Generic title allowed; conflicting sibling project blocked; substring false positive ("explanation") ignored
+        self.assertIsNone(native_ax.detect_conflicting_project_in_title("Gemini - 任务文件执行与结果输出", lifeos, auth))
+        self.assertIsNone(native_ax.detect_conflicting_project_in_title("Gemini - Architecture explanation", lifeos, auth))
+        self.assertIsNone(native_ax.detect_conflicting_project_in_title("Gemini - LifeOS V23 review", lifeos, auth))
+        self.assertEqual(native_ax.detect_conflicting_project_in_title("Gemini - Noctis 睡眠监测开发", lifeos, auth), "Noctis")
+
+        # Chip matching
+        self.assertEqual(native_ax.folder_chip_matches_workdir("LifeOS", "LifeOS", True, lifeos, auth), (True, "LifeOS"))
+        self.assertEqual(native_ax.folder_chip_matches_workdir("dev", "dev", True, lifeos, auth), (True, "dev"))
+        self.assertEqual(native_ax.folder_chip_matches_workdir("文件夹", "", False, lifeos, auth), (False, "not_mounted"))
+        self.assertEqual(native_ax.folder_chip_matches_workdir("Noctis", "Noctis", True, lifeos, auth), (False, "mismatch:Noctis"))
+
+        # Native verify_reused_conversation blocks wrong title, wrong folder, missing chip, and busy thread
+        sess = gad._make_native_session(99)
+        sess._win = 20
+
+        def _make_fake_ax(win_title, chip_help, has_stop=False):
+            ax = mock.MagicMock()
+            ax.attr_str.side_effect = lambda el, attr: (
+                win_title if (el == 20 and attr == "AXTitle") else (chip_help if attr == "AXHelp" else "")
+            )
+            ax.release.return_value = None
+            return ax
+
+        sess._ax = _make_fake_ax("Gemini - 任务文件执行与结果输出", "LifeOS")
+        sess.select_conversation = lambda cid: (
+            True,
+            {"conversation_id": "c_ok", "description": "LifeOS 任务", "in_progress": False, "_switched": False},
+            False,
+        )
+        sess.find_folder_chip = lambda: (55, "LifeOS", True)
+        sess._find_button = lambda **kw: None
+        ok_res = sess.verify_reused_conversation(
+            "sidebar.conversation.c_ok", mode="task", target_workdir=lifeos, authorized_folders=auth
+        )
+        self.assertEqual(ok_res["conversation_id"], "c_ok")
+        self.assertEqual(ok_res["matched_chip"], "LifeOS")
+
+        # Wrong project title
+        sess._ax = _make_fake_ax("Gemini - Noctis 录音加固", "LifeOS")
+        with self.assertRaises(RuntimeError) as ctx_t:
+            sess.verify_reused_conversation("c_ok", mode="task", target_workdir=lifeos, authorized_folders=auth)
+        self.assertTrue(str(ctx_t.exception).startswith("REUSE_TITLE_PROJECT_MISMATCH:c_ok:Noctis:"))
+
+        # Wrong folder chip
+        sess._ax = _make_fake_ax("Gemini - LifeOS 任务", "Noctis")
+        sess.find_folder_chip = lambda: (55, "Noctis", True)
+        with self.assertRaises(RuntimeError) as ctx_f:
+            sess.verify_reused_conversation("c_ok", mode="task", target_workdir=lifeos, authorized_folders=auth)
+        self.assertEqual(str(ctx_f.exception), "REUSE_FOLDER_MISMATCH:c_ok:mismatch:Noctis")
+
+        # No folder chip mounted
+        sess.find_folder_chip = lambda: (55, "文件夹", False)
+        with self.assertRaises(RuntimeError) as ctx_nm:
+            sess.verify_reused_conversation("c_ok", mode="task", target_workdir=lifeos, authorized_folders=auth)
+        self.assertEqual(str(ctx_nm.exception), "REUSE_FOLDER_NOT_MOUNTED:c_ok")
+
+        # Busy thread (stop_button visible)
+        sess.find_folder_chip = lambda: (55, "LifeOS", True)
+        sess._find_button = lambda **kw: 77
+        with self.assertRaises(RuntimeError) as ctx_b:
+            sess.verify_reused_conversation("c_ok", mode="task", target_workdir=lifeos, authorized_folders=auth)
+        self.assertEqual(str(ctx_b.exception), "CONVERSATION_BUSY:c_ok")
+
+    def test_concurrency_limit_preflight_blocks_before_filling_composer(self):
+        cua = gad.CuaClient(binary="/usr/bin/true")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td).resolve()
+            orig_cache, orig_cfg = gad.CACHE_DIR, gad.ACCOUNTS_CONFIG_FILE
+            try:
+                gad.CACHE_DIR = td_path / "cache"
+                gad.ACCOUNTS_CONFIG_FILE = td_path / "config" / "accounts.json"
+
+                busy_rows = [
+                    {"conversation_id": f"c_run{i}", "description": f"任务 {i}，进行中", "selected": i == 0, "in_progress": True}
+                    for i in range(15)
+                ]
+
+                class FullNativeSession:
+                    def __init__(self):
+                        self.prep_called = False
+                        self.submit_called = False
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        pass
+
+                    def _find_account_menu_button(self):
+                        return None
+
+                    def ensure_sidebar_open(self):
+                        return True
+
+                    def list_sidebar_conversations(self):
+                        return busy_rows
+
+                    def prepare_new_view(self, mode="task"):
+                        self.prep_called = True
+                        return False
+
+                    def insert_prompt_and_submit(self, prompt):
+                        self.submit_called = True
+                        return ("Gemini", True)
+
+                    def dismiss_open_popover_if_any(self):
+                        return False
+
+                    def dismiss_open_menu_if_any(self):
+                        return False
+
+                    def restore_sidebar(self, we_opened):
+                        self.restored_sidebar = we_opened
+
+                fake_nax = FullNativeSession()
+                with mock.patch.object(cua, "find_gemini_window", return_value=(123, 456, {"on_current_space": True})), \
+                     mock.patch("gemini_app_delegate.cli._can_use_native_ax", return_value=True), \
+                     mock.patch("gemini_app_delegate.cli._make_native_session", return_value=fake_nax):
+                    with self.assertRaises(gad.DelegateError) as ctx:
+                        gad.dispatch_task(
+                            cua,
+                            prompt="Should fail fast",
+                            workdir=td_path,
+                            extra_folders=[],
+                            context_files=[],
+                            result_file=None,
+                            direct_edit=False,
+                            allow_home=False,
+                            caller="test",
+                            mode="task",
+                        )
+
+                self.assertEqual(gad.DEFAULT_MAX_CONCURRENT_TASKS, 15)
+                self.assertEqual(ctx.exception.code, "CONCURRENCY_LIMIT_REACHED")
+                self.assertEqual(ctx.exception.details["active_count"], 15)
+                self.assertEqual(ctx.exception.details["max_concurrent"], 15)
+                self.assertEqual(ctx.exception.details["stage"], "preflight")
+                self.assertIn("15 concurrent running tasks", str(ctx.exception))
+                self.assertFalse(fake_nax.prep_called)
+                self.assertFalse(fake_nax.submit_called)
+                self.assertTrue(fake_nax.restored_sidebar)
+                self.assertEqual(gad._load_active_in_flight_jobs(), [])
+
+                # 5 active tasks must pass the default limit (15), while accounts.json override=4 still blocks.
+                five_rows = busy_rows[:5]
+                gad._raise_if_concurrency_limit_reached(
+                    five_rows,
+                    max_concurrent=gad._resolve_max_concurrent(None, gad.load_accounts_config()),
+                    account=None,
+                    mode="task",
+                )
+                gad.ACCOUNTS_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+                gad.ACCOUNTS_CONFIG_FILE.write_text(json.dumps({"max_concurrent_tasks": 4}), encoding="utf-8")
+                self.assertEqual(gad._resolve_max_concurrent(None, gad.load_accounts_config()), 4)
+                with self.assertRaises(gad.DelegateError) as ctx_override:
+                    gad._raise_if_concurrency_limit_reached(
+                        five_rows,
+                        max_concurrent=gad._resolve_max_concurrent(None, gad.load_accounts_config()),
+                        account=None,
+                        mode="task",
+                    )
+                self.assertEqual(ctx_override.exception.code, "CONCURRENCY_LIMIT_REACHED")
+                self.assertEqual(ctx_override.exception.details["max_concurrent"], 4)
+                # Explicit --max-concurrent 0 bypasses even when active >= configured cap
+                gad._raise_if_concurrency_limit_reached(
+                    busy_rows,
+                    max_concurrent=gad._resolve_max_concurrent(0, gad.load_accounts_config()),
+                    account=None,
+                    mode="task",
+                )
+            finally:
+                gad.CACHE_DIR, gad.ACCOUNTS_CONFIG_FILE = orig_cache, orig_cfg
+
+    def test_cross_space_folder_menu_empty_falls_back_to_safe_idle_reuse_and_cli_mcp_flags(self):
+        cua = gad.CuaClient(binary="/usr/bin/true")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td).resolve()
+            proj_dir = td_path / "LifeOS"
+            proj_dir.mkdir(parents=True)
+            orig_cache, orig_cfg = gad.CACHE_DIR, gad.ACCOUNTS_CONFIG_FILE
+            try:
+                gad.CACHE_DIR = td_path / "cache"
+                gad.ACCOUNTS_CONFIG_FILE = td_path / "config" / "accounts.json"
+                gad._write_cached_folders(
+                    [{"name": "LifeOS", "path": str(proj_dir), "resolved_path": str(proj_dir)}]
+                )
+
+                sb_els = [
+                    {
+                        "role": "AXButton",
+                        "identifier": "sidebar.conversation.c_idle_lifeos",
+                        "description": "LifeOS 之前的任务",
+                        "selected": True,
+                        "element_token": "s1:10",
+                    },
+                    {"role": "AXButton", "identifier": "new_chat", "label": "发起新对话", "element_token": "s1:11"},
+                ]
+                reused_els = [
+                    {"role": "AXWindow", "title": "Gemini - LifeOS 任务"},
+                    {
+                        "role": "AXButton",
+                        "identifier": "sidebar.conversation.c_idle_lifeos",
+                        "description": "LifeOS 之前的任务",
+                        "selected": True,
+                        "element_token": "s1:10",
+                    },
+                    {"role": "AXButton", "identifier": "new_chat", "label": "发起新对话", "element_token": "s1:11"},
+                    {"role": "AXButton", "label": "移除", "element_token": "s2:1"},
+                    {"role": "AXButton", "label": "LifeOS", "help": "LifeOS", "element_token": "s2:2"},
+                    {"role": "AXTextArea", "description": "分配任务", "element_token": "s2:3"},
+                ]
+                send_els = list(reused_els) + [
+                    {"role": "AXButton", "identifier": "send_button", "label": "提交", "enabled": True, "element_token": "s2:4"}
+                ]
+                after_els = [
+                    {"role": "AXWindow", "title": "Gemini - LifeOS 任务"},
+                    {"role": "AXButton", "identifier": "stop_button", "label": "停止回答", "element_token": "s3:1"},
+                ]
+
+                get_seq = iter([sb_els, reused_els, send_els, after_els])
+
+                def fake_get_elements(pid, wid, **kwargs):
+                    try:
+                        return {"elements": next(get_seq)}
+                    except StopIteration:
+                        return {"elements": after_els}
+
+                # Off-Space: native_ax skipped; CUA _cua_mount_folders raises FOLDER_MENU_EMPTY ->
+                # falls back safely to idle verified same-directory thread `c_idle_lifeos`!
+                with mock.patch.object(
+                    cua, "find_gemini_window", return_value=(100, 200, {"on_current_space": False, "is_on_screen": False})
+                ), mock.patch.object(cua, "get_elements", side_effect=fake_get_elements), mock.patch.object(
+                    cua, "type_into"
+                ) as m_type, mock.patch.object(cua, "click_token") as m_click, mock.patch(
+                    "gemini_app_delegate.cli._prepare_new_view", return_value=(True, reused_els)
+                ), mock.patch(
+                    "gemini_app_delegate.cli._cua_mount_folders",
+                    side_effect=gad.DelegateError("empty menu", code="FOLDER_MENU_EMPTY"),
+                ), mock.patch("gemini_app_delegate.cli._dismiss_open_menu_if_any"), mock.patch(
+                    "gemini_app_delegate.cli._dismiss_open_popover_if_any"
+                ), mock.patch("gemini_app_delegate.cli._restore_sidebar"):
+                    meta = gad.dispatch_task(
+                        cua,
+                        prompt="Continue LifeOS fix",
+                        workdir=proj_dir,
+                        extra_folders=[],
+                        context_files=[],
+                        result_file=None,
+                        direct_edit=False,
+                        allow_home=False,
+                        caller="antigravity",
+                        mode="task",
+                    )
+
+                self.assertEqual(meta["backend"], "cua_driver")
+                self.assertTrue(meta["reused_conversation"])
+                self.assertEqual(meta["reuse_reason"], "folder_menu_empty_fallback")
+                self.assertEqual(meta["conversation_id"], "c_idle_lifeos")
+                self.assertEqual(meta["mounted_folders"][0]["name"], "LifeOS")
+                m_type.assert_called_once()
+                m_click.assert_called_once()
+                gad._prune_in_flight_job(meta["job_id"])
+
+                # CLI & MCP flags wiring
+                parser = gad.build_parser()
+                args = parser.parse_args(
+                    ["run", "--reuse-conversation", "c_idle_lifeos", "--max-concurrent", "0", "--prompt", "Hi"]
+                )
+                self.assertEqual(args.reuse_conversation, "c_idle_lifeos")
+                self.assertEqual(args.max_concurrent, 0)
+
+                fake_cua = gad.CuaClient(binary="/usr/bin/true")
+                with mock.patch("gemini_app_delegate.cli.CuaClient", return_value=fake_cua), mock.patch(
+                    "gemini_app_delegate.cli.dispatch_task",
+                    return_value={"job_id": "gem-reuse-mcp", "status": "running"},
+                ) as m_disp:
+                    out_mcp = gad._handle_mcp_tool(
+                        "gemini_app_delegate",
+                        {"prompt": "Hi", "reuse_conversation": "auto", "max_concurrent": 0, "wait": False},
+                    )
+                self.assertEqual(out_mcp["job_id"], "gem-reuse-mcp")
+                self.assertEqual(m_disp.call_args[1]["reuse_conversation"], "auto")
+                self.assertEqual(m_disp.call_args[1]["max_concurrent"], 0)
+            finally:
+                gad.CACHE_DIR, gad.ACCOUNTS_CONFIG_FILE = orig_cache, orig_cfg
+
+    def test_native_folder_menu_empty_degrades_to_cua_and_submit_missing_maps_concurrency(self):
+        cua = gad.CuaClient(binary="/usr/bin/true")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td).resolve()
+            orig_cache, orig_cfg = gad.CACHE_DIR, gad.ACCOUNTS_CONFIG_FILE
+            try:
+                gad.CACHE_DIR = td_path / "cache"
+                gad.ACCOUNTS_CONFIG_FILE = td_path / "config" / "accounts.json"
+
+                class MenuEmptyNative:
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        pass
+
+                    def _find_account_menu_button(self):
+                        return None
+
+                    def ensure_sidebar_open(self):
+                        return False
+
+                    def list_sidebar_conversations(self):
+                        return [{"conversation_id": "c_1", "description": "Idle", "in_progress": False}]
+
+                    def prepare_new_view(self, mode="task"):
+                        return False
+
+                    def check_composer_quota_banner(self):
+                        return None
+
+                    def mount_folders(self, *args):
+                        raise RuntimeError("FOLDER_MENU_EMPTY")
+
+                    def dismiss_open_popover_if_any(self):
+                        return False
+
+                    def dismiss_open_menu_if_any(self):
+                        return False
+
+                    def restore_sidebar(self, we_opened):
+                        pass
+
+                sb_els = [{"role": "AXButton", "identifier": "new_chat", "label": "发起新对话", "element_token": "s1:1"}]
+                comp_els = [{"role": "AXTextArea", "description": "分配任务", "element_token": "s2:1"}]
+                send_els = comp_els + [
+                    {"role": "AXButton", "identifier": "send_button", "label": "提交", "enabled": True, "element_token": "s2:2"}
+                ]
+                after_els = [
+                    {"role": "AXWindow", "title": "Gemini"},
+                    {"role": "AXButton", "identifier": "stop_button", "label": "停止回答", "element_token": "s3:1"},
+                ]
+                seq = iter([sb_els, send_els, after_els, sb_els])
+                with mock.patch("gemini_app_delegate.cli._can_use_native_ax", return_value=True), \
+                     mock.patch("gemini_app_delegate.cli._make_native_session", return_value=MenuEmptyNative()), \
+                     mock.patch.object(cua, "get_elements", side_effect=lambda *a, **k: {"elements": next(seq, after_els)}), \
+                     mock.patch.object(cua, "type_into"), \
+                     mock.patch.object(cua, "click_token"), \
+                     mock.patch("gemini_app_delegate.cli._prepare_new_view", return_value=(True, comp_els)), \
+                     mock.patch(
+                         "gemini_app_delegate.cli._cua_mount_folders",
+                         return_value=([{"name": "proj", "path": str(td_path), "resolved_path": str(td_path)}], [{"name": "proj", "path": str(td_path), "resolved_path": str(td_path)}], comp_els),
+                     ), \
+                     mock.patch("gemini_app_delegate.cli._dismiss_open_menu_if_any"), \
+                     mock.patch("gemini_app_delegate.cli._dismiss_open_popover_if_any"), \
+                     mock.patch("gemini_app_delegate.cli._restore_sidebar"):
+                    res = gad._attempt_single_account_ui_dispatch_unlocked(
+                        cua,
+                        100,
+                        200,
+                        {"on_current_space": True},
+                        mode="task",
+                        model=None,
+                        thinking=None,
+                        composer_prompt="Test",
+                        required_paths=[td_path],
+                        allow_home=False,
+                        active_account=None,
+                        guard_silent_downgrade=False,
+                        target_workdir=td_path,
+                    )
+                self.assertEqual(res["backend"], "cua_driver")
+
+                # Race condition: 14 running at preflight, then 15 running when SEND_BTN_MISSING occurs
+                class SubmitRaceNative:
+                    def __init__(self, pre_cnt=14, post_cnt=15):
+                        self.list_calls = 0
+                        self.pre_cnt = pre_cnt
+                        self.post_cnt = post_cnt
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        pass
+
+                    def _find_account_menu_button(self):
+                        return None
+
+                    def ensure_sidebar_open(self):
+                        return False
+
+                    def list_sidebar_conversations(self):
+                        self.list_calls += 1
+                        cnt = self.pre_cnt if self.list_calls == 1 else self.post_cnt
+                        return [
+                            {"conversation_id": f"c_{i}", "description": f"任务 {i}，进行中", "in_progress": True}
+                            for i in range(cnt)
+                        ]
+
+                    def prepare_new_view(self, mode="task"):
+                        return False
+
+                    def check_composer_quota_banner(self):
+                        return None
+
+                    def mount_folders(self, *args):
+                        return [], []
+
+                    def insert_prompt_and_submit(self, prompt):
+                        raise RuntimeError("SEND_BTN_MISSING")
+
+                    def dismiss_open_popover_if_any(self):
+                        return False
+
+                    def dismiss_open_menu_if_any(self):
+                        return False
+
+                    def restore_sidebar(self, we_opened):
+                        pass
+
+                with mock.patch("gemini_app_delegate.cli._can_use_native_ax", return_value=True), \
+                     mock.patch("gemini_app_delegate.cli._make_native_session", return_value=SubmitRaceNative()):
+                    with self.assertRaises(gad.DelegateError) as ctx_race:
+                        gad._attempt_single_account_ui_dispatch_unlocked(
+                            cua,
+                            100,
+                            200,
+                            {"on_current_space": True},
+                            mode="task",
+                            model=None,
+                            thinking=None,
+                            composer_prompt="Test",
+                            required_paths=[td_path],
+                            allow_home=False,
+                            active_account=None,
+                            guard_silent_downgrade=False,
+                            target_workdir=td_path,
+                        )
+                self.assertEqual(ctx_race.exception.code, "CONCURRENCY_LIMIT_REACHED")
+                self.assertEqual(ctx_race.exception.details["active_count"], 15)
+                self.assertEqual(ctx_race.exception.details["max_concurrent"], 15)
+                self.assertEqual(ctx_race.exception.details["stage"], "submit_btn_hidden_or_disabled")
+
+                # When active count is still below 15, SEND_BTN_MISSING must propagate unchanged.
+                with mock.patch("gemini_app_delegate.cli._can_use_native_ax", return_value=True), \
+                     mock.patch("gemini_app_delegate.cli._make_native_session", return_value=SubmitRaceNative(pre_cnt=5, post_cnt=5)):
+                    with self.assertRaises(gad.DelegateError) as ctx_send:
+                        gad._attempt_single_account_ui_dispatch_unlocked(
+                            cua,
+                            100,
+                            200,
+                            {"on_current_space": True},
+                            mode="task",
+                            model=None,
+                            thinking=None,
+                            composer_prompt="Test",
+                            required_paths=[td_path],
+                            allow_home=False,
+                            active_account=None,
+                            guard_silent_downgrade=False,
+                            target_workdir=td_path,
+                        )
+                self.assertEqual(ctx_send.exception.code, "SEND_BTN_MISSING")
+            finally:
+                gad.CACHE_DIR, gad.ACCOUNTS_CONFIG_FILE = orig_cache, orig_cfg
+
+
 if __name__ == "__main__":
     unittest.main()
