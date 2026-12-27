@@ -22,6 +22,7 @@ No OAuth token extraction. No cookie scraping. No private API reverse engineerin
   - **Cross-Process In-Flight Registry (`in_flight.json`)**: Tracks every active delegated job across processes (lazily pruned on completion sentinel or after 2h) and merges with UI sidebar checks to block account switches (`ACCOUNT_SWITCH_BLOCKED_BY_ACTIVE_TASK`) even during the gap before `Gemini.app`'s sidebar renders `"in progress"`.
   - **One-Shot Multi-Account Init (`accounts init --scan`)**: Scans all signed-in accounts, classifies badge-free footer pills as `free` (`vision_ocr_no_badge`), enables `auto_switch: true`, and pins discovered tiers in `~/.config/gemini-app-delegate/accounts.json`.
   - **Optional `peer-bus` Broadcasts**: When `peer-bus` is on `PATH` and active in the workspace, broadcasts non-blocking `[FYI|NO_REPLY]` notices on account switches, quota cooldowns, and failovers.
+  - **Cross-Space Menu Fallback & Safe Thread Reuse (`--reuse-conversation <cid|auto>`)**: Expands `AXMenu` lookup across `AXApplication` windows/children, degrades native `FOLDER_MENU_EMPTY` to `cua-driver`, and falls back to a verified idle same-workdir Task thread (checking idle state, mounted folder chip, and non-conflicting window/row title) to bypass `NSMenu` issues off-Space.
 - **Workdir-Aware Routing, Cooldown-Free Folder Failover & Atomic Dual-Ledger Sync**:
   - Within the same subscription tier, `rank_accounts()` prefers accounts that already authorize `--workdir` (`True > unknown > False`) and prepares handoff artifacts inside `dispatch.lock` using the selected target account's folder cache.
   - When a Task Mode account lacks `--workdir`: `--auto-authorize-folder` authorizes it in place and retries on the highest-tier account; otherwise `dispatch_task` fails over to the next eligible account **without** falsely putting the skipped account into quota cooldown.
@@ -191,7 +192,7 @@ gemini-app-delegate jobs
 - `gemini_app_models` — inspect available models (`enabled`, `quota_reached`) and Thinking level support (`mode`: `"ask"` | `"task"`)
 - `gemini_app_accounts` — `list`, `quota`, `scan`, `init`, `set_tier`, and `config` across signed-in accounts
 - `gemini_app_switch_account` — safely switch active `Gemini.app` account (guarded by `in_flight.json` + UI Active-Task Safety Lock)
-- `gemini_app_delegate` — dispatch `task`, `ask`, or `deep-research` jobs (`mode`, `model`, `thinking`, `account`, `quota_threshold`, `force_switch`, `failover`, `auto_authorize_folder`, `auto_confirm`, `plan_confirm_timeout`)
+- `gemini_app_delegate` — dispatch `task`, `ask`, or `deep-research` jobs (`mode`, `model`, `thinking`, `title`, `account`, `quota_threshold`, `force_switch`, `failover`, `auto_authorize_folder`, `reuse_conversation`, `max_concurrent`, `auto_confirm`, `plan_confirm_timeout`)
 - `gemini_app_status`, `gemini_app_wait`, `gemini_app_read_result`, `gemini_app_jobs`
 
 Add to your MCP config (`claude_desktop_config.json`, `.mcp.json`, `~/.codex/config.toml`, Cursor MCP settings, or Antigravity `mcp_config.json`):

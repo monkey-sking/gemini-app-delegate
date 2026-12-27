@@ -2,14 +2,15 @@
 name: gemini-app-delegate
 description: >-
   Delegate heavy research, native multi-wave Deep Research reports, reasoning
-  with explicit Model & Thinking level selection (Neon / Carbon / Helium / Auto
+  with explicit Model & Thinking level selection (Carbon / Neon / Helium / Auto
   + low / medium / high), long-form docs/copywriting, offline Python/Swift/Node
   batch work, image rendering, and scoped repo drafts from any AI coding agent
   (Claude Code, Codex, Antigravity, Cursor, OpenCode) to macOS native Gemini.app
   (independent Gemini App quota). Supports zero-focus-stealing pure-AX folder
-  authorization (folders add / --auto-authorize-folder), multi-conversation
-  concurrency-safe Ultra > Pro > Plus > Free routing, workdir-aware failover,
-  live Usage Limits quota checks, and silent weak-model downgrade prevention.
+  authorization (folders add / --auto-authorize-folder), cross-Space menu
+  fallback with safe --reuse-conversation, multi-conversation concurrency safety
+  (default 15 concurrent running tasks), Ultra > Pro > Plus > Free workdir-aware
+  routing, live Usage Limits quota checks, and silent weak-model downgrade prevention.
 ---
 
 # Gemini.app Background Delegation (`gemini-app-delegate` v0.4.0)
@@ -24,6 +25,12 @@ Offload suitable work to `/Applications/Gemini.app` (**Task Mode**, **Ask Mode**
 | `ask` | `chat-input-mode-ask` | **No** | `auto`, `helium`, `hydrogen`, `neon`, `carbon`, ... | `low`, `medium`, `high` | No (`DIRECT_EDIT_REQUIRES_TASK_MODE`) | Deep architectural reasoning, second-opinion critiques, copywriting, or questions with bounded `--context-file` inlining (up to 48k chars) |
 | `deep-research` | `chat-input-mode-ask` + `Deep Research` (`⌘U` -> `More tools`) | **No** | Optional (`neon`, `carbon`, ...) | No (`THINKING_LEVEL_UNSUPPORTED`) | No (`DIRECT_EDIT_REQUIRES_TASK_MODE`) | Multi-wave autonomous web research with cited long-form reports & automatic two-stage **Research Plan** confirmation |
 
+**Recommended Model Choice (Field-Tested)**:
+- **Deep web / competitive / market research**: `--mode deep-research --account auto` (optional `--model neon`).
+- **Repo audits, UI/design critiques, UX/architecture decision rulings, and multi-file `--direct` edits**: `--mode task --model carbon --account auto` (prefer `carbon` over `neon` for deep judgment and dense multi-step engineering).
+- **Lighter local analysis or drafts**: `--mode task --model neon --account auto`.
+- **Reasoning without folder mounts**: `--mode ask --model neon --thinking high --account auto` (supports `--thinking low|medium|high` and inlines `--context-file` up to 48k chars).
+
 ## 2. Connected Folder Auto-Authorization & Multi-Account Concurrency (v0.4.0)
 
 - **Zero-Focus-Stealing Folder Authorization (`folders add <path>` & `run --auto-authorize-folder`)**:
@@ -34,9 +41,10 @@ Offload suitable work to `/Applications/Gemini.app` (**Task Mode**, **Ask Mode**
 - **Workdir-Aware Routing & Cooldown-Free Folder Failover**:
   - Within the same tier, `rank_accounts()` prefers accounts where `--workdir` is already authorized (`True > unknown > False`).
   - If an account lacks `--workdir` in `--mode task`: with `--auto-authorize-folder` (or `auto_authorize_folders: true`), authorizes the folder in place and retries on the highest-tier account; otherwise fails over to the next eligible account **without** placing the skipped account into quota cooldown.
-- **Multi-Conversation Concurrency Safety (`switch.lease` + `in_flight.json` + optional `peer-bus`)**:
+- **Multi-Conversation Concurrency Safety (`switch.lease` + `in_flight.json` + `--reuse-conversation` + optional `peer-bus`)**:
   - `switch.lease` (`35s` TTL) ensures concurrent callers wait smoothly across `Gemini.app` account-switch restarts instead of failing with `GEMINI_WINDOW_NOT_FOUND`.
-  - Preflight concurrency guard defaults to `15` in-progress conversations (matching Google Gemini Tasks' official concurrent running limit across plans; override via `--max-concurrent`, `GEMINI_DELEGATE_MAX_CONCURRENT`, or `accounts.json` `max_concurrent_tasks`; `0` disables). Real `SEND_BTN_MISSING` errors remain preserved whenever active count is below the configured limit.
+  - Preflight concurrency guard defaults to `15` in-progress conversations (matching Google Gemini Tasks' official concurrent running limit across plans; override via `--max-concurrent`, `GEMINI_DELEGATE_MAX_CONCURRENT`, or `accounts.json` `max_concurrent_tasks`; `0` disables). Reaching the configured limit raises `CONCURRENCY_LIMIT_REACHED`; real `SEND_BTN_MISSING` errors remain preserved whenever active count is below the configured limit.
+  - **Safe Thread Reuse & Cross-Space Menu Fallback (`--reuse-conversation <cid|auto>`)**: Reusing an idle same-workdir Task thread skips opening the Connected Folders `NSMenu` and enforces three hard checks before typing: idle state (`CONVERSATION_BUSY`), mounted target folder chip (`REUSE_FOLDER_NOT_MOUNTED` / `REUSE_FOLDER_MISMATCH`), and non-conflicting window/row title (`REUSE_TITLE_PROJECT_MISMATCH`). When `Gemini.app` sits on another macOS Space and returns `FOLDER_MENU_EMPTY`, dispatch expands `AXMenu` lookup across `AXApplication` windows/children, degrades to `cua-driver`, and finally falls back to verified idle same-workdir thread reuse (`reuse_reason: "folder_menu_empty_fallback"`).
   - Shared `in_flight.json` tracks all active delegated jobs across processes (auto-pruned on completion sentinel or after `7200s`) and blocks account switches (`ACCOUNT_SWITCH_BLOCKED_BY_ACTIVE_TASK`) even before `Gemini.app`'s sidebar renders `"in progress"`.
   - Best-effort `peer-bus broadcast` (`[FYI|NO_REPLY]`) notifies sibling agents on account switches or failovers when `peer-bus` is installed.
 - **Meaningful Sidebar Conversation Titles (`--title` + Automatic Topic Derivation)**:
@@ -68,16 +76,29 @@ gemini-app-delegate accounts set-tier user-a@example.com ultra --priority 1
 gemini-app-delegate accounts config --quota-threshold 95 --auto-switch on --auto-authorize-folders off --lazy-quota on
 
 # 1. Task Mode + auto multi-account routing + readable sidebar title + on-demand pure-AX folder authorization
+#    For multi-line or code-bearing prompts, prefer --prompt-file or a single-quoted heredoc (--prompt -).
 gemini-app-delegate run \
   --account auto \
   --mode task \
-  --model neon \
+  --model carbon \
   --title "Architecture audit & refactor plan" \
   --workdir ~/projects/my-app \
   --auto-authorize-folder \
   --context-file ~/projects/my-app/README.md \
-  --prompt "Audit the architecture and write concrete refactoring recommendations" \
+  --prompt-file /tmp/audit-prompt.md \
   --no-wait
+
+# 1b. Reuse a verified idle same-workdir Task thread (avoids opening Connected Folders NSMenu; handy off-Space)
+gemini-app-delegate run \
+  --mode task \
+  --model carbon \
+  --workdir ~/projects/my-app \
+  --reuse-conversation auto \
+  --max-concurrent 15 \
+  --prompt - \
+  --no-wait <<'EOF'
+Follow up on the audit and update docs/refactor-plan.md with concrete milestones.
+EOF
 
 # 2. Ask Mode + Model + Thinking level (NO Connected Folder mount required; inlines --context-file)
 gemini-app-delegate run \
@@ -85,6 +106,7 @@ gemini-app-delegate run \
   --mode ask \
   --model neon \
   --thinking high \
+  --check-quota \
   --context-file ~/projects/my-app/docs/spec.md \
   --prompt "Stress-test this state machine design for race conditions and edge cases" \
   --no-wait
@@ -106,7 +128,7 @@ gemini-app-delegate run \
   --no-wait
 
 # Poll / wait / read results (extracts Ask & Deep Research responses losslessly without clobbering clipboard)
-gemini-app-delegate status <job_id>
+gemini-app-delegate status <job_id> --check-ui
 gemini-app-delegate wait <job_id> --timeout 900
 gemini-app-delegate read <job_id>
 gemini-app-delegate jobs
@@ -119,10 +141,25 @@ gemini-app-delegate jobs
 - `gemini_app_models` — inspect live models (`auto`, `helium`, `neon`, `carbon`, ...) with `enabled` & `quota_reached` flags and Thinking level support
 - `gemini_app_accounts` — multi-account `list`, `quota`, `scan`, `init`, `set_tier`, and `config`
 - `gemini_app_switch_account` — safely switch active `Gemini.app` account (guarded by `in_flight.json` + UI Active-Task Safety Lock)
-- `gemini_app_delegate` — dispatch a background `task`, `ask`, or `deep-research` job (`mode`, `model`, `thinking`, `account`, `quota_threshold`, `force_switch`, `failover`, `auto_authorize_folder`, `auto_confirm`, `plan_confirm_timeout`, `wait: false` by default)
+- `gemini_app_delegate` — dispatch a background `task`, `ask`, or `deep-research` job (`mode`, `model`, `thinking`, `title`, `account`, `quota_threshold`, `force_switch`, `failover`, `auto_authorize_folder`, `reuse_conversation`, `max_concurrent`, `auto_confirm`, `plan_confirm_timeout`, `wait: false` by default)
 - `gemini_app_status` / `gemini_app_wait` / `gemini_app_read_result` / `gemini_app_jobs`
 
-## 5. Safety Guardrails
+## 5. Field-Tested Dispatch & Recovery Practices
+
+- **Hybrid Host vs. `Gemini.app` Split**:
+  - Delegate web research, long-form PRDs/docs/copywriting, repo audits, offline `python3`/`swift`/`git`/`node` batch jobs, and scoped `--direct` edits to `Gemini.app`.
+  - Keep logged-in browser automation, full compilers/simulators/signing pipelines, unattended network CLIs (`curl`, `git push`, `pip`/`npm install`), shared manifest merges (`Package.swift`, `project.yml`, localization files), and git commits on the host agent.
+- **Silent Cold-Start**: If `doctor` returns `GEMINI_WINDOW_NOT_FOUND`, start in the background without stealing focus: `open -g -a /Applications/Gemini.app && sleep 4 && gemini-app-delegate doctor` (never foreground `open -a`).
+- **Shell Quoting Safety**: Never put backticks or `$` inside double-quoted `--prompt "..."` (shell substitution silently strips identifiers). Always use `--prompt-file <path>` or `gemini-app-delegate run --prompt - --no-wait <<'EOF' ... EOF`.
+- **Stage External Attachments Inside `--workdir`**: Files outside narrow Connected Folders cannot be read in Task Mode. Copy them into `<workdir>/.gemini-handoff/shared-inputs/` (git-excluded via `.git/info/exclude`) before referencing them via `--context-file`.
+- **Authorized-Folder Worktrees for Parallel `--direct` Edits**: When isolating delegated edits in a `git worktree`, create the worktree inside a pre-authorized Connected Folder (e.g. `~/projects/<repo>-<slug>-wt`), **never** `/tmp` (fails with `FOLDER_NOT_AUTHORIZED`). Partition parallel waves into strictly disjoint `Owned Files`, run read-only jobs (omit `--direct`) during release freezes, and chain `run --wait --timeout 1200` with host build/test gates in one command when conserving host turns.
+- **Don't Downgrade Tiers Over a Missing Folder**: If a healthy `Ultra` account returns `FOLDER_NOT_AUTHORIZED`, authorize the folder via `folders add <path>` or `--auto-authorize-folder` instead of letting work drop onto an `unknown`/`Free`/`Pro` account.
+- **Check Disk & UI Before Retrying After `--wait` Timeout**: VM cold-starts or large multi-file edits can exceed 600–900s while still writing files. Check `gemini-app-delegate status <job_id> --check-ui`, `git diff --stat`, and recent file mtimes before re-dispatching; extend `wait` if files are advancing. If neither active status nor recent mtimes appear, inspect `Gemini.app` read-only for transient unexpected-end abort banners before retrying, and split oversized 10+ file prompts into 2 focused 4–6 file sub-waves.
+- **Deep Research `researching` / `copy-button` Stub Recovery**: If another caller switches the active thread as Deep Research finishes, `wait` may remain at `status: researching` and `copy-button` may return only a short completion banner. Confirm sidebar readiness, reselect the exact `conversation_id`, and fall back to reading the longest non-composer `AXTextArea` (`len > 500`) under `_FocusGuard` when `copy-button` returns `< 1000` chars.
+- **Spot-Check External Claims & Live Deploys on Host**: Independently verify 3–5 load-bearing URLs, prices, or licenses from delegated research. Never trust `google:browse` for live production deploy parity or unindexed routes (it can read stale cache or fail on unindexed paths) — verify directly with host `curl`.
+- **Always Run Post-Handoff Gates & Actual `wait`**: After `--direct` UI edits, run static checks, localization sync, accessibility identifier checks, and unit/UI tests before declaring done. Whenever reporting background monitoring for a `--no-wait` job, actually launch `gemini-app-delegate wait <job_id>` in that turn; if `cua-driver` daemon is down, inspect state read-only instead of blindly re-dispatching.
+
+## 6. Safety Guardrails
 - **100% Backwards-Compatible**: Omitting v0.2.0–v0.4.0 flags runs earlier workflows identically; automatic folder authorization is strictly opt-in (`--auto-authorize-folder` or `auto_authorize_folders: true`).
 - **No Silent Weak-Model Fallback**: If all signed-in accounts are exhausted or in cooldown, raises `ALL_ACCOUNTS_EXHAUSTED` with earliest `next_reset_at` rather than silently running on a downgraded model.
 - **Atomic Dual-Ledger & Per-Account Folder Isolation**: Every folder read/add atomically updates both `folders_cache.json` (`by_account[email]`) and `accounts_state.json` (`authorized_folders_count`, `folders_updated_at`).

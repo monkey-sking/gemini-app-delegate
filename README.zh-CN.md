@@ -22,6 +22,7 @@
   - **跨进程在途任务账本（`in_flight.json`）**：跨会话实时登记已派发任务（检测到完成标记或超过 2 小时自动清理），与侧边栏 `"进行中"` / `stop_button` 联合判定，堵住任务刚提交、侧边栏尚未刷出 `"进行中"` 标签前被另一会话误切号重启的窗口期（`ACCOUNT_SWITCH_BLOCKED_BY_ACTIVE_TASK`）。
   - **一条命令完成多账号固化初始化（`accounts init --scan`）**：空闲时一键扫描所有已登录账号（新增左下角无徽标胶囊自动识别为 `free` / `vision_ocr_no_badge`），自动开启 `auto_switch: true` 并将已识别等级固化写入 `~/.config/gemini-app-delegate/accounts.json`，让多会话共享确定性等级表。
   - **可选 `peer-bus` 协同广播**：当环境安装且工作区启用 `peer-bus` 时，切号、配额冷却与故障转移会自动发送 `[FYI|NO_REPLY]` 非阻塞通知。
+  - **跨 Space 菜单兜底与安全线程复用（`--reuse-conversation <cid|auto>`）**：扩大 `AXMenu` 查找至 `AXApplication` 顶层窗口与子节点，原生 `FOLDER_MENU_EMPTY` 自动降级到 `cua-driver`，并在必要时回退到已校验空闲、已挂载目标目录且标题无冲突的同目录任务线程，彻底绕开非当前 Space 的 `NSMenu` 渲染缺陷。
 - **目录感知路由、免误伤冷却的目录故障转移与双账本原子同步**：
   - 同等级账号间，`rank_accounts()` 自动优先选择已授权当前 `--workdir` 的账号（`True > unknown > False`），并在 `dispatch.lock` 锁内基于最终目标账号生成交接目录。
   - 任务模式下遇到账号未授权 `--workdir` 时：若开启 `--auto-authorize-folder`（或 `auto_authorize_folders: true`），直接在当前高等级账号原地完成纯 AX 授权并重试；否则自动切往下一个已授权账号，且**绝不会把前一个账号误标为配额耗尽冷却**。
@@ -143,7 +144,7 @@ gemini-app-delegate jobs
 - `gemini_app_models` — 查看 `ask` 或 `task` 模式下的可用模型（含 `enabled` / `quota_reached` 状态）与思考等级选项
 - `gemini_app_accounts` — 多账号 `list`、`quota`、`scan`、`init`、`set_tier` 与 `config`
 - `gemini_app_switch_account` — 安全切换 `Gemini.app` 当前登录账号（带 `in_flight.json` + UI 在途任务安全锁）
-- `gemini_app_delegate` — 后台派发 `task` / `ask` / `deep-research` 任务（支持 `account`、`auto_authorize_folder`、`quota_threshold`、`force_switch`、`failover`、`mode`、`model`、`thinking`）
+- `gemini_app_delegate` — 后台派发 `task` / `ask` / `deep-research` 任务（支持 `title`、`account`、`auto_authorize_folder`、`reuse_conversation`、`max_concurrent`、`quota_threshold`、`force_switch`、`failover`、`mode`、`model`、`thinking`）
 - `gemini_app_status`、`gemini_app_wait`、`gemini_app_read_result`、`gemini_app_jobs`
 
 ```json
