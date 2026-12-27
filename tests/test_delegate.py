@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests and public-repo hygiene guardrails for gemini-app-delegate."""
+"""Unit tests and public-repo hygiene guardrails for gemini-app-delegate v0.4.0."""
 
 import json
 import os
@@ -10,14 +10,18 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
 sys.path.insert(0, str(SRC_DIR))
 
-from unittest import mock
+# Prevent offline unit tests from broadcasting mock emails to live peer-bus feeds.
+os.environ.setdefault("GEMINI_DELEGATE_PEER_BUS_SYNC", "0")
 
+from gemini_app_delegate import __version__  # noqa: E402
 from gemini_app_delegate import cli as gad  # noqa: E402
 from gemini_app_delegate import native_ax  # noqa: E402
 
@@ -70,6 +74,9 @@ class TestFolderResolution(unittest.TestCase):
 
 
 class TestGitExcludeSentinelAndLang(unittest.TestCase):
+    def test_version_is_0_4_0(self):
+        self.assertEqual(__version__, "0.4.0")
+
     def test_git_local_exclude_is_idempotent_and_leaves_gitignore_untouched(self):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
@@ -147,8 +154,941 @@ class TestMenuParsingAndLock(unittest.TestCase):
         self.assertEqual(order, ["enter:A", "exit:A", "enter:B", "exit:B"])
 
 
+class TestCliParserAndGuardrails(unittest.TestCase):
+    def test_cli_parser_defaults_preserve_v0_1_0_and_v0_2_0_contract(self):
+        parser = gad.build_parser()
+        args = parser.parse_args(["run", "--prompt", "hello"])
+        self.assertEqual(args.mode, "task")
+        self.assertIsNone(args.model)
+        self.assertIsNone(args.thinking)
+        self.assertIsNone(args.account)
+        self.assertEqual(args.quota_threshold, 95)
+        self.assertFalse(args.force_switch)
+        self.assertTrue(args.failover)
+        self.assertTrue(args.auto_confirm)
+        self.assertEqual(args.plan_confirm_timeout, 45.0)
+        self.assertFalse(args.direct)
+        self.assertTrue(args.wait)
+
+    def test_cli_parser_new_v0_2_0_and_v0_3_0_flags_and_subcommands(self):
+        parser = gad.build_parser()
+        args_ask = parser.parse_args(
+            [
+                "run",
+                "--mode",
+                "ask",
+                "--model",
+                "neon",
+                "--thinking",
+                "high",
+                "--account",
+                "auto",
+                "--quota-threshold",
+                "90",
+                "--force-switch",
+                "--no-failover",
+                "--prompt",
+                "Analyze tradeoff",
+                "--no-wait",
+            ]
+        )
+        self.assertEqual(args_ask.mode, "ask")
+        self.assertEqual(args_ask.model, "neon")
+        self.assertEqual(args_ask.thinking, "high")
+        self.assertEqual(args_ask.account, "auto")
+        self.assertEqual(args_ask.quota_threshold, 90)
+        self.assertTrue(args_ask.force_switch)
+        self.assertFalse(args_ask.failover)
+        self.assertFalse(args_ask.wait)
+
+        args_dr = parser.parse_args(
+            [
+                "run",
+                "--mode",
+                "deep-research",
+                "--model",
+                "carbon",
+                "--no-auto-confirm",
+                "--plan-confirm-timeout",
+                "12.5",
+                "--prompt",
+                "Survey CRDT engines",
+            ]
+        )
+        self.assertEqual(args_dr.mode, "deep-research")
+        self.assertEqual(args_dr.model, "carbon")
+        self.assertFalse(args_dr.auto_confirm)
+        self.assertEqual(args_dr.plan_confirm_timeout, 12.5)
+
+        args_models_default = parser.parse_args(["models"])
+        self.assertEqual(args_models_default.mode, "ask")
+        args_models_task = parser.parse_args(["models", "--mode", "task", "--json"])
+        self.assertEqual(args_models_task.mode, "task")
+        self.assertTrue(args_models_task.json)
+
+        # Accounts subcommands
+        a_ls = parser.parse_args(["accounts", "list", "--refresh", "--json"])
+        self.assertEqual(a_ls.accounts_cmd, "list")
+        self.assertTrue(a_ls.refresh)
+        self.assertTrue(a_ls.json)
+
+        a_qt = parser.parse_args(["accounts", "quota", "--refresh", "--json"])
+        self.assertEqual(a_qt.accounts_cmd, "quota")
+        self.assertTrue(a_qt.refresh)
+
+        a_sw = parser.parse_args(["accounts", "switch", "user-a@example.com", "--force", "--json"])
+        self.assertEqual(a_sw.accounts_cmd, "switch")
+        self.assertEqual(a_sw.email, "user-a@example.com")
+        self.assertTrue(a_sw.force)
+
+        a_sc = parser.parse_args(["accounts", "scan", "--force", "--json"])
+        self.assertEqual(a_sc.accounts_cmd, "scan")
+        self.assertTrue(a_sc.force)
+
+        a_st = parser.parse_args(["accounts", "set-tier", "user-a@example.com", "ultra", "--priority", "1", "--json"])
+        self.assertEqual(a_st.accounts_cmd, "set-tier")
+        self.assertEqual(a_st.email, "user-a@example.com")
+        self.assertEqual(a_st.tier, "ultra")
+        self.assertEqual(a_st.priority, 1)
+
+        a_cf = parser.parse_args(
+            ["accounts", "config", "--quota-threshold", "92", "--auto-switch", "on", "--prefer-highest-tier", "off"]
+        )
+        self.assertEqual(a_cf.accounts_cmd, "config")
+        self.assertEqual(a_cf.quota_threshold, 92)
+        self.assertEqual(a_cf.auto_switch, "on")
+        self.assertEqual(a_cf.prefer_highest_tier, "off")
+
+    def test_validation_rejects_direct_outside_task_mode(self):
+        for bad_mode in ("ask", "deep-research"):
+            with self.assertRaises(gad.DelegateError) as ctx:
+                gad.validate_mode_options(mode=bad_mode, direct_edit=True, thinking=None)
+            self.assertEqual(ctx.exception.code, "DIRECT_EDIT_REQUIRES_TASK_MODE")
+
+    def test_validation_rejects_thinking_in_task_or_deep_research_mode(self):
+        for bad_mode in ("task", "deep-research"):
+            with self.assertRaises(gad.DelegateError) as ctx:
+                gad.validate_mode_options(mode=bad_mode, direct_edit=False, thinking="high")
+            self.assertEqual(ctx.exception.code, "THINKING_LEVEL_UNSUPPORTED")
+
+        gad.validate_mode_options(mode="ask", direct_edit=False, thinking="high")
+
+    def test_validation_rejects_out_of_range_quota_threshold(self):
+        for bad_q in (0, -5, 101):
+            with self.assertRaises(gad.DelegateError) as ctx:
+                gad.validate_mode_options(mode="task", quota_threshold=bad_q)
+            self.assertEqual(ctx.exception.code, "INVALID_QUOTA_THRESHOLD")
+
+
+class TestModelPopoverParsingAndMatching(unittest.TestCase):
+    def test_zh_hans_ask_mode_popover_parsing_and_matching(self):
+        raw_buttons = [
+            {"label": "自动、根据需求调整回答", "enabled": True, "selected": False},
+            {"label": "日常帮助、Helium", "enabled": True, "selected": False},
+            {"label": "更深入的分析、Neon", "enabled": True, "selected": False},
+            {"label": "代码和复杂工作、Carbon", "enabled": True, "selected": True},
+            {"label": "思考等级", "value": "高", "enabled": True, "selected": False},
+        ]
+        parsed = native_ax.parse_model_popover_snapshot(raw_buttons, trigger_description="Carbon 高，选择模型")
+        self.assertEqual([m["key"] for m in parsed["models"]], ["auto", "helium", "neon", "carbon"])
+        self.assertTrue(all(m["enabled"] and not m["quota_reached"] for m in parsed["models"]))
+        self.assertEqual(parsed["selected_model"], "carbon")
+        self.assertTrue(parsed["thinking_supported"])
+        self.assertEqual(parsed["thinking_level"], "high")
+        self.assertEqual(parsed["thinking_options"], ["low", "medium", "high"])
+
+        self.assertEqual(native_ax.match_requested_model(parsed["models"], "auto")["key"], "auto")
+        self.assertEqual(native_ax.match_requested_model(parsed["models"], "自动")["key"], "auto")
+        self.assertEqual(native_ax.match_requested_model(parsed["models"], "NEON")["key"], "neon")
+        self.assertEqual(native_ax.match_requested_model(parsed["models"], "更深入的分析")["key"], "neon")
+        self.assertIsNone(native_ax.match_requested_model(parsed["models"], "nonexistent-model"))
+
+    def test_en_popover_and_task_mode_without_thinking(self):
+        raw_en = [
+            {"label": "Auto, adjusts response to needs", "enabled": True, "selected": True},
+            {"label": "Everyday help, Helium", "enabled": True, "selected": False},
+            {"label": "Hydrogen", "enabled": True, "selected": False},
+            {"label": "Deeper analysis, Neon", "enabled": True, "selected": False},
+            {"label": "Thinking level", "value": "Medium, balanced depth", "enabled": True, "selected": False},
+        ]
+        parsed_en = native_ax.parse_model_popover_snapshot(raw_en, trigger_description="Auto, Choose model")
+        self.assertEqual([m["key"] for m in parsed_en["models"]], ["auto", "helium", "hydrogen", "neon"])
+        self.assertEqual(parsed_en["selected_model"], "auto")
+        self.assertTrue(parsed_en["thinking_supported"])
+        self.assertEqual(parsed_en["thinking_level"], "medium")
+
+        raw_task = [
+            {"label": "日常帮助、Helium", "enabled": True, "selected": False},
+            {"label": "更深入的分析、Neon", "enabled": True, "selected": False},
+            {"label": "代码和复杂工作、Carbon", "enabled": True, "selected": False},
+        ]
+        parsed_task = native_ax.parse_model_popover_snapshot(raw_task, trigger_description="Neon，选择模型")
+        self.assertFalse(parsed_task["thinking_supported"])
+        self.assertEqual(parsed_task["thinking_options"], [])
+        self.assertEqual(parsed_task["selected_model"], "neon")
+
+    def test_thinking_option_matching_bilingual(self):
+        self.assertTrue(native_ax.match_thinking_option("低、快速、高效", "low"))
+        self.assertTrue(native_ax.match_thinking_option("中、深度适中", "medium"))
+        self.assertTrue(native_ax.match_thinking_option("高、超级详尽", "high"))
+        self.assertTrue(native_ax.match_thinking_option("Low, fast and efficient", "low"))
+        self.assertTrue(native_ax.match_thinking_option("Medium", "medium"))
+        self.assertTrue(native_ax.match_thinking_option("High, comprehensive", "high"))
+        self.assertFalse(native_ax.match_thinking_option("高、超级详尽", "low"))
+
+    def test_unknown_model_maps_to_model_not_available_with_available_list(self):
+        err = gad._map_native_runtime_error(
+            RuntimeError("MODEL_NOT_AVAILABLE:auto,helium,neon,carbon"),
+            requested_model="ultra-99",
+        )
+        self.assertEqual(err.code, "MODEL_NOT_AVAILABLE")
+        self.assertEqual(err.details["requested_model"], "ultra-99")
+        self.assertEqual(err.details["available_models"], ["auto", "helium", "neon", "carbon"])
+
+
+class TestWave2UsageLimitsTierAndRouter(unittest.TestCase):
+    def test_usage_limits_parser_zh_hans_and_en(self):
+        ref_dt = datetime(2026, 12, 27, 14, 20, 0, tzinfo=timezone.utc)
+
+        zh_texts = [
+            "用量限额",
+            "更新时间：3 分钟前",
+            "当前用量",
+            "已使用 30%",
+            "重置时间：17:52",
+            "每周限额",
+            "已使用 65%",
+            "重置时间：12月29日15:52",
+            "使用 AI 点数",
+            "剩余点数：0",
+        ]
+        zh_parsed = native_ax.parse_usage_limits_texts(zh_texts, now_dt=ref_dt)
+        self.assertEqual(zh_parsed["current_used_pct"], 30)
+        self.assertEqual(zh_parsed["current_resets_at"], "重置时间：17:52")
+        self.assertEqual(zh_parsed["current_resets_at_iso"], "2026-12-27T17:52:00+00:00")
+        self.assertEqual(zh_parsed["weekly_used_pct"], 65)
+        self.assertEqual(zh_parsed["weekly_resets_at"], "重置时间：12月29日15:52")
+        self.assertEqual(zh_parsed["weekly_resets_at_iso"], "2026-12-29T15:52:00+00:00")
+        self.assertEqual(zh_parsed["credits_remaining"], 0)
+        self.assertEqual(zh_parsed["updated_label"], "更新时间：3 分钟前")
+        self.assertFalse(gad.is_quota_exhausted(zh_parsed, threshold=95))
+
+        en_texts = [
+            "Usage limits",
+            "Updated just now",
+            "Current usage",
+            "85% used",
+            "Resets at 5:52 PM",
+            "Weekly limit",
+            "100% used",
+            "Resets Dec 29 at 3:52 PM",
+            "Use AI credits",
+            "0 credits remaining",
+        ]
+        en_parsed = native_ax.parse_usage_limits_texts(en_texts, now_dt=ref_dt)
+        self.assertEqual(en_parsed["current_used_pct"], 85)
+        self.assertEqual(en_parsed["current_resets_at"], "Resets at 5:52 PM")
+        self.assertEqual(en_parsed["current_resets_at_iso"], "2026-12-27T17:52:00+00:00")
+        self.assertEqual(en_parsed["weekly_used_pct"], 100)
+        self.assertEqual(en_parsed["weekly_resets_at"], "Resets Dec 29 at 3:52 PM")
+        self.assertEqual(en_parsed["weekly_resets_at_iso"], "2026-12-29T15:52:00+00:00")
+        self.assertEqual(en_parsed["credits_remaining"], 0)
+        self.assertEqual(en_parsed["updated_label"], "Updated just now")
+        self.assertTrue(gad.is_quota_exhausted(en_parsed, threshold=95))
+
+        # Non-zero AI credits prevent quota_exhausted even at 100% base usage
+        en_with_credits = dict(en_parsed, credits_remaining=250)
+        self.assertFalse(gad.is_quota_exhausted(en_with_credits, threshold=95))
+
+    def test_tier_detection_cascade_ax_ocr_banner_and_override(self):
+        # 1. Pure AX strings
+        self.assertEqual(
+            native_ax.detect_tier_from_signals(ax_texts=["常规", "Google AI Ultra"]),
+            ("ultra", "ax"),
+        )
+        self.assertEqual(
+            native_ax.detect_tier_from_signals(ax_texts=["Subscription", "Google AI Pro"]),
+            ("pro", "ax"),
+        )
+        self.assertEqual(
+            native_ax.detect_tier_from_signals(ax_texts=["Plan", "Google AI Plus"]),
+            ("plus", "ax"),
+        )
+        self.assertEqual(
+            native_ax.detect_tier_from_signals(ax_texts=["Plan", "Free"]),
+            ("free", "ax"),
+        )
+
+        # 2. Vision OCR bottom-left pill
+        self.assertEqual(
+            native_ax.detect_tier_from_signals(ocr_text="Some Name | Ultra | + • dev"),
+            ("ultra", "vision_ocr"),
+        )
+        self.assertEqual(
+            native_ax.detect_tier_from_signals(ocr_text="Name | Pro"),
+            ("pro", "vision_ocr"),
+        )
+        self.assertEqual(
+            native_ax.detect_tier_from_signals(ocr_text="Studio User | Plus | Settings"),
+            ("plus", "vision_ocr"),
+        )
+
+        # 3. Free upgrade banner heuristic
+        self.assertEqual(
+            native_ax.detect_tier_from_signals(ax_texts=["升级即可为 Gemini 分配任务"]),
+            ("free", "upgrade_banner"),
+        )
+        self.assertEqual(
+            native_ax.detect_tier_from_signals(has_upgrade_banner=True),
+            ("free", "upgrade_banner"),
+        )
+
+        # 4. User override takes highest precedence over conflicting OCR/AX
+        self.assertEqual(
+            native_ax.detect_tier_from_signals(
+                user_override="ultra",
+                ax_texts=["Google AI Pro"],
+                ocr_text="Name | Pro",
+            ),
+            ("ultra", "override"),
+        )
+
+    def test_account_router_ranking_tie_breakers_cooldown_idle_upgrade_and_all_exhausted(self):
+        now_ts = 1_800_000_000.0
+        emails = [
+            "free-1@example.com",
+            "pro-heavy@example.com",
+            "pro-light@example.com",
+            "pro-vip@example.com",
+            "ultra-main@example.com",
+            "plus-1@example.com",
+            "unknown-1@example.com",
+        ]
+        state = {
+            "active_account": "pro-light@example.com",
+            "accounts": {
+                "ultra-main@example.com": {
+                    "tier": "ultra",
+                    "quota": {"current_used_pct": 40, "weekly_used_pct": 55, "credits_remaining": 0},
+                },
+                "pro-vip@example.com": {
+                    "tier": "pro",
+                    "quota": {"current_used_pct": 70, "weekly_used_pct": 70, "credits_remaining": 0},
+                },
+                "pro-light@example.com": {
+                    "tier": "pro",
+                    "quota": {"current_used_pct": 10, "weekly_used_pct": 25, "credits_remaining": 0},
+                },
+                "pro-heavy@example.com": {
+                    "tier": "pro",
+                    "quota": {"current_used_pct": 80, "weekly_used_pct": 60, "credits_remaining": 0},
+                },
+                "plus-1@example.com": {
+                    "tier": "plus",
+                    "quota": {"current_used_pct": 15, "weekly_used_pct": 20, "credits_remaining": 0},
+                },
+                "free-1@example.com": {"tier": "free"},
+                "unknown-1@example.com": {"tier": "unknown"},
+            },
+        }
+        config = {
+            "accounts": {
+                # Priority tie-breaker within Pro tier: pro-vip (priority=1) beats pro-light (default 100)
+                "pro-vip@example.com": {"tier": "pro", "priority": 1},
+            }
+        }
+
+        ranked = gad.rank_accounts(emails, state=state, config=config, quota_threshold=95, now_ts=now_ts)
+        self.assertEqual(
+            [r["email"] for r in ranked],
+            [
+                "ultra-main@example.com",
+                "pro-vip@example.com",
+                "pro-light@example.com",
+                "pro-heavy@example.com",
+                "plus-1@example.com",
+                "free-1@example.com",
+                "unknown-1@example.com",
+            ],
+        )
+
+        # Policy: prefer_highest_tier_when_idle=True switches Pro -> Ultra automatically when idle!
+        idle_choice = gad.choose_account_for_dispatch(
+            ranked,
+            active_account="pro-light@example.com",
+            requested_account="auto",
+            has_active_tasks=False,
+            prefer_highest_tier_when_idle=True,
+        )
+        self.assertEqual(idle_choice["target_account"], "ultra-main@example.com")
+        self.assertTrue(idle_choice["requires_switch"])
+
+        # When another task is actively running on current eligible Pro account, keep dispatching on Pro safely!
+        busy_choice = gad.choose_account_for_dispatch(
+            ranked,
+            active_account="pro-light@example.com",
+            requested_account="auto",
+            has_active_tasks=True,
+            prefer_highest_tier_when_idle=True,
+        )
+        self.assertEqual(busy_choice["target_account"], "pro-light@example.com")
+        self.assertFalse(busy_choice["requires_switch"])
+
+        # Put Ultra in active cooldown -> router automatically skips Ultra and picks pro-vip!
+        state["accounts"]["ultra-main@example.com"]["cooldown_until"] = now_ts + 1800
+        ranked_cd = gad.rank_accounts(emails, state=state, config=config, quota_threshold=95, now_ts=now_ts)
+        cd_choice = gad.choose_account_for_dispatch(
+            ranked_cd,
+            active_account="ultra-main@example.com",
+            requested_account="auto",
+            has_active_tasks=False,
+            prefer_highest_tier_when_idle=True,
+        )
+        self.assertEqual(cd_choice["target_account"], "pro-vip@example.com")
+        self.assertTrue(cd_choice["requires_switch"])
+
+        # ALL_ACCOUNTS_EXHAUSTED: never silently fall back to an exhausted/downgraded weak account!
+        exhausted_state = {
+            "active_account": "user-a@example.com",
+            "accounts": {
+                "user-a@example.com": {
+                    "tier": "ultra",
+                    "cooldown_until": now_ts + 900,
+                    "quota": {
+                        "current_used_pct": 100,
+                        "current_resets_at_ts": now_ts + 900,
+                        "weekly_used_pct": 80,
+                        "credits_remaining": 0,
+                    },
+                },
+                "user-b@example.com": {
+                    "tier": "pro",
+                    "quota": {
+                        "current_used_pct": 96,
+                        "current_resets_at_ts": now_ts + 600,
+                        "weekly_used_pct": 50,
+                        "credits_remaining": 0,
+                    },
+                },
+            },
+        }
+        ranked_ex = gad.rank_accounts(
+            ["user-a@example.com", "user-b@example.com"],
+            state=exhausted_state,
+            config={},
+            quota_threshold=95,
+            now_ts=now_ts,
+        )
+        with self.assertRaises(gad.DelegateError) as ctx:
+            gad.choose_account_for_dispatch(
+                ranked_ex,
+                active_account="user-a@example.com",
+                requested_account="auto",
+                has_active_tasks=False,
+            )
+        self.assertEqual(ctx.exception.code, "ALL_ACCOUNTS_EXHAUSTED")
+        self.assertEqual(ctx.exception.details["next_reset_at_ts"], now_ts + 600)
+        self.assertEqual(ctx.exception.details["next_reset_account"], "user-b@example.com")
+
+
+class TestWave2SilentDowngradeSafetyLockAndFailover(unittest.TestCase):
+    def test_silent_downgrade_popover_and_composer_banner_detection(self):
+        raw_buttons = [
+            {"label": "日常帮助、Helium", "enabled": True, "selected": True},
+            {"label": "更深入的分析、Neon，已达到上限", "enabled": True, "selected": False},
+            {"label": "代码和复杂工作、Carbon", "enabled": False, "selected": False},
+            {"label": "Hydrogen — Limit reached", "enabled": True, "selected": False},
+        ]
+        parsed = native_ax.parse_model_popover_snapshot(raw_buttons, trigger_description="Helium，选择模型")
+        by_key = {m["key"]: m for m in parsed["models"]}
+        self.assertEqual(set(by_key.keys()), {"helium", "neon", "carbon", "hydrogen"})
+        self.assertFalse(by_key["helium"]["quota_reached"])
+        self.assertTrue(by_key["neon"]["quota_reached"])
+        self.assertTrue(by_key["carbon"]["quota_reached"])
+        self.assertFalse(by_key["carbon"]["enabled"])
+        self.assertTrue(by_key["hydrogen"]["quota_reached"])
+
+        # Native error mapping preserves MODEL_QUOTA_EXHAUSTED
+        mapped = gad._map_native_runtime_error(
+            RuntimeError("MODEL_QUOTA_EXHAUSTED:carbon:代码和复杂工作、Carbon，已达到上限"),
+            requested_model="carbon",
+        )
+        self.assertEqual(mapped.code, "MODEL_QUOTA_EXHAUSTED")
+        self.assertEqual(mapped.details["model"], "carbon")
+
+        # Composer quota banner detection (Layer 3)
+        self.assertIsNotNone(native_ax.detect_composer_quota_banner(["您已达到 Carbon 模型上限，直到 17:52"]))
+        self.assertIsNotNone(native_ax.detect_composer_quota_banner(["Responses use Helium until 5:52 PM"]))
+        self.assertIsNotNone(native_ax.detect_composer_quota_banner(["You've reached your usage limit"]))
+        # Normal UI chrome does NOT false-positive
+        self.assertIsNone(native_ax.detect_composer_quota_banner(["问问 Gemini", "Carbon，选择模型", "文件夹"]))
+
+    def test_active_task_safety_lock_blocks_switch_unless_forced(self):
+        cua = gad.CuaClient(binary="/usr/bin/true")
+        with tempfile.TemporaryDirectory() as td:
+            orig_cache, orig_state, orig_lock = gad.CACHE_DIR, gad.ACCOUNTS_STATE_FILE, gad.LOCK_FILE
+            try:
+                gad.CACHE_DIR = Path(td)
+                gad.ACCOUNTS_STATE_FILE = Path(td) / "accounts_state.json"
+                gad.LOCK_FILE = Path(td) / "dispatch.lock"
+
+                disc_sequence = [
+                    {"active_account": "user-a@example.com", "accounts": ["user-a@example.com", "user-b@example.com"]},
+                ]
+                busy_tasks = {
+                    "has_active_task": True,
+                    "has_stop_button": True,
+                    "active_conversations": [
+                        {"conversation_id": "c_busy1", "description": "Refactoring auth，进行中", "selected": True}
+                    ],
+                    "total_visible_conversations": 3,
+                }
+
+                with mock.patch.object(cua, "find_gemini_window", return_value=(111, 222, {"on_current_space": True})), \
+                     mock.patch("gemini_app_delegate.cli._discover_accounts_unlocked", side_effect=disc_sequence), \
+                     mock.patch("gemini_app_delegate.cli._inspect_active_tasks_unlocked", return_value=busy_tasks):
+                    with self.assertRaises(gad.DelegateError) as ctx:
+                        gad._switch_account_unlocked(cua, "user-b@example.com", force=False)
+
+                self.assertEqual(ctx.exception.code, "ACCOUNT_SWITCH_BLOCKED_BY_ACTIVE_TASK")
+                self.assertEqual(
+                    ctx.exception.details["active_conversations"][0]["conversation_id"],
+                    "c_busy1",
+                )
+
+                # With force=True (or when idle), switch proceeds, re-discovers new PID after restart, and verifies active email!
+                class FakeSwitchNative:
+                    def __enter__(self):
+                        return self
+                    def __exit__(self, *args):
+                        pass
+                    def trigger_account_switch(self, want):
+                        return {"already_active": False, "previous_account": "user-a@example.com"}
+
+                with mock.patch.object(
+                    cua,
+                    "find_gemini_window",
+                    side_effect=[(111, 222, {"on_current_space": True}), (333, 444, {"on_current_space": True})],
+                ), mock.patch(
+                    "gemini_app_delegate.cli._discover_accounts_unlocked",
+                    side_effect=[
+                        {"active_account": "user-a@example.com", "accounts": ["user-a@example.com", "user-b@example.com"]},
+                        {"active_account": "user-b@example.com", "accounts": ["user-a@example.com", "user-b@example.com"]},
+                    ],
+                ), mock.patch(
+                    "gemini_app_delegate.cli._inspect_active_tasks_unlocked", return_value=busy_tasks
+                ), mock.patch(
+                    "gemini_app_delegate.cli._can_use_native_ax", return_value=True
+                ), mock.patch(
+                    "gemini_app_delegate.cli._make_native_session", return_value=FakeSwitchNative()
+                ), mock.patch(
+                    "gemini_app_delegate.native_ax.confirm_switch_dialog_if_present", return_value=True
+                ), mock.patch(
+                    "gemini_app_delegate.native_ax.is_account_switch_loading_native", return_value=False
+                ), mock.patch("gemini_app_delegate.cli.time.sleep"):
+                    new_pid, new_wid, _, summary = gad._switch_account_unlocked(
+                        cua, "user-b@example.com", force=True
+                    )
+
+                self.assertEqual(new_pid, 333)
+                self.assertEqual(new_wid, 444)
+                self.assertTrue(summary["switched"])
+                self.assertEqual(summary["active_account"], "user-b@example.com")
+            finally:
+                gad.CACHE_DIR, gad.ACCOUNTS_STATE_FILE, gad.LOCK_FILE = orig_cache, orig_state, orig_lock
+
+    def test_per_account_folders_cache_isolation_and_legacy_backwards_compatibility(self):
+        with tempfile.TemporaryDirectory() as td:
+            orig_cache, orig_fc, orig_st = gad.CACHE_DIR, gad.FOLDERS_CACHE_FILE, gad.ACCOUNTS_STATE_FILE
+            try:
+                gad.CACHE_DIR = Path(td)
+                gad.FOLDERS_CACHE_FILE = Path(td) / "folders_cache.json"
+                gad.ACCOUNTS_STATE_FILE = Path(td) / "accounts_state.json"
+
+                # 1. Legacy v0.1.0/v0.2.0 flat cache format works seamlessly
+                legacy_folders = [{"name": "legacy-dev", "path": "~/dev", "resolved_path": "/tmp/dev"}]
+                gad.FOLDERS_CACHE_FILE.write_text(
+                    json.dumps({"updated_at": time.time(), "folders": legacy_folders}),
+                    encoding="utf-8",
+                )
+                self.assertEqual(gad._read_cached_folders(), legacy_folders)
+                self.assertEqual(gad._read_cached_folders(account="user-a@example.com"), legacy_folders)
+
+                # 2. Writing per-account caches isolates user-a and user-b cleanly
+                folders_a = [{"name": "proj-a", "path": "~/dev/proj-a", "resolved_path": "/tmp/proj-a"}]
+                folders_b = [{"name": "proj-b", "path": "~/Downloads", "resolved_path": "/tmp/Downloads"}]
+                gad._write_cached_folders(folders_a, account="user-a@example.com")
+                gad._write_cached_folders(folders_b, account="user-b@example.com")
+
+                self.assertEqual(gad._read_cached_folders(account="user-a@example.com"), folders_a)
+                self.assertEqual(gad._read_cached_folders(account="user-b@example.com"), folders_b)
+                # Unknown account C does not leak B's folders once by_account is populated
+                self.assertEqual(gad._read_cached_folders(account="user-c@example.com"), [])
+            finally:
+                gad.CACHE_DIR, gad.FOLDERS_CACHE_FILE, gad.ACCOUNTS_STATE_FILE = orig_cache, orig_fc, orig_st
+
+    def test_dispatch_auto_failover_when_primary_account_hits_model_quota_exhausted(self):
+        cua = gad.CuaClient(binary="/usr/bin/true")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            orig_cache = gad.CACHE_DIR
+            orig_jobs = gad.JOBS_DIR
+            orig_lock = gad.LOCK_FILE
+            orig_state = gad.ACCOUNTS_STATE_FILE
+            orig_cfg = gad.ACCOUNTS_CONFIG_FILE
+            try:
+                gad.CACHE_DIR = td_path / "cache"
+                gad.JOBS_DIR = gad.CACHE_DIR / "jobs"
+                gad.LOCK_FILE = gad.CACHE_DIR / "dispatch.lock"
+                gad.ACCOUNTS_STATE_FILE = gad.CACHE_DIR / "accounts_state.json"
+                gad.ACCOUNTS_CONFIG_FILE = td_path / "config" / "accounts.json"
+
+                now_ts = time.time()
+                gad.save_accounts_state(
+                    {
+                        "active_account": "ultra-user@example.com",
+                        "known_accounts": ["ultra-user@example.com", "pro-user@example.com"],
+                        "accounts": {
+                            "ultra-user@example.com": {
+                                "email": "ultra-user@example.com",
+                                "tier": "ultra",
+                                "tier_source": "vision_ocr",
+                                "quota": {
+                                    "current_used_pct": 50,
+                                    "weekly_used_pct": 60,
+                                    "credits_remaining": 0,
+                                    "fetched_at": now_ts,
+                                },
+                            },
+                            "pro-user@example.com": {
+                                "email": "pro-user@example.com",
+                                "tier": "pro",
+                                "tier_source": "vision_ocr",
+                                "quota": {
+                                    "current_used_pct": 20,
+                                    "weekly_used_pct": 30,
+                                    "credits_remaining": 0,
+                                    "fetched_at": now_ts,
+                                },
+                            },
+                        },
+                    }
+                )
+
+                attempted_accounts = []
+
+                def fake_single_dispatch(cua_arg, pid, wid, win_info, **kwargs):
+                    acct = kwargs["active_account"]
+                    attempted_accounts.append(acct)
+                    if acct == "ultra-user@example.com":
+                        raise gad.DelegateError(
+                            "Carbon limit reached in popover",
+                            code="MODEL_QUOTA_EXHAUSTED",
+                            details={"model": "carbon"},
+                        )
+                    return {
+                        "backend": "native_ax",
+                        "mounted_folders": [],
+                        "model_selection_info": {"selected_model": "carbon", "thinking_level": "high"},
+                        "window_title": "Gemini",
+                        "started": True,
+                        "conversation_id": "c_failover_ok",
+                        "active_account": acct,
+                    }
+
+                with mock.patch.object(cua, "find_gemini_window", return_value=(101, 202, {"on_current_space": True})), \
+                     mock.patch(
+                         "gemini_app_delegate.cli._discover_accounts_unlocked",
+                         return_value={
+                             "active_account": "ultra-user@example.com",
+                             "accounts": ["ultra-user@example.com", "pro-user@example.com"],
+                         },
+                     ), \
+                     mock.patch(
+                         "gemini_app_delegate.cli._inspect_active_tasks_unlocked",
+                         return_value={"has_active_task": False, "has_stop_button": False, "active_conversations": []},
+                     ), \
+                     mock.patch(
+                         "gemini_app_delegate.cli._switch_account_unlocked",
+                         return_value=(
+                             303,
+                             404,
+                             {"on_current_space": True},
+                             {
+                                 "switched": True,
+                                 "active_account": "pro-user@example.com",
+                                 "accounts": ["ultra-user@example.com", "pro-user@example.com"],
+                             },
+                         ),
+                     ) as m_switch, \
+                     mock.patch(
+                         "gemini_app_delegate.cli._attempt_single_account_ui_dispatch_unlocked",
+                         side_effect=fake_single_dispatch,
+                     ):
+                    meta = gad.dispatch_task(
+                        cua,
+                        prompt="Analyze kernel memory ordering",
+                        workdir=td_path,
+                        extra_folders=[],
+                        context_files=[],
+                        result_file=None,
+                        direct_edit=False,
+                        allow_home=False,
+                        caller="codex",
+                        mode="ask",
+                        model="carbon",
+                        thinking="high",
+                        account="auto",
+                    )
+
+                self.assertEqual(attempted_accounts, ["ultra-user@example.com", "pro-user@example.com"])
+                m_switch.assert_called_once()
+                self.assertEqual(meta["account"], "pro-user@example.com")
+                self.assertEqual(meta["account_tier"], "pro")
+                self.assertEqual(meta["conversation_id"], "c_failover_ok")
+                self.assertEqual(len(meta["failover_history"]), 1)
+                self.assertEqual(meta["failover_history"][0]["account"], "ultra-user@example.com")
+                self.assertEqual(meta["failover_history"][0]["code"], "MODEL_QUOTA_EXHAUSTED")
+
+                # Verify ultra-user was placed into cooldown in accounts_state.json
+                saved_st = gad.load_accounts_state()
+                self.assertGreater(
+                    saved_st["accounts"]["ultra-user@example.com"]["cooldown_until"],
+                    now_ts,
+                )
+            finally:
+                gad.CACHE_DIR = orig_cache
+                gad.JOBS_DIR = orig_jobs
+                gad.LOCK_FILE = orig_lock
+                gad.ACCOUNTS_STATE_FILE = orig_state
+                gad.ACCOUNTS_CONFIG_FILE = orig_cfg
+
+
+class TestDeepResearchMenuAndInlineContext(unittest.TestCase):
+    def test_deep_research_menu_finder_and_composer_verification(self):
+        menu_elements = [
+            {"role": "AXMenu", "element_token": "s1:10"},
+            {"role": "AXMenuItem", "title": "文件", "enabled": True, "element_token": "s1:11"},
+            {"role": "AXMenuItem", "title": "更多工具", "enabled": True, "element_token": "s1:12"},
+            {"role": "AXMenu", "element_token": "s1:13"},
+            {"role": "AXMenuItem", "id": "didSelect", "title": "Deep Research", "enabled": True, "element_token": "s1:14"},
+            {"role": "AXMenuItem", "id": "didSelect", "title": "学习辅导", "enabled": True, "element_token": "s1:15"},
+        ]
+        found = gad.find_deep_research_menu_item(menu_elements)
+        self.assertIsNotNone(found)
+        self.assertEqual(found["element_token"], "s1:14")
+
+        els_zh_placeholder = [{"role": "AXTextArea", "description": "你想研究什么？", "element_token": "s2:1"}]
+        els_en_placeholder = [{"role": "AXTextArea", "description": "What do you want to research?", "element_token": "s2:2"}]
+        els_remove_chip = [
+            {"role": "AXButton", "description": "移除工具", "element_token": "s2:3"},
+            {"role": "AXTextArea", "description": "问问 Gemini", "element_token": "s2:4"},
+        ]
+        els_plain_ask = [{"role": "AXTextArea", "description": "问问 Gemini", "element_token": "s2:5"}]
+
+        self.assertTrue(gad.is_cua_deep_research_active(els_zh_placeholder))
+        self.assertTrue(gad.is_cua_deep_research_active(els_en_placeholder))
+        self.assertTrue(gad.is_cua_deep_research_active(els_remove_chip))
+        self.assertFalse(gad.is_cua_deep_research_active(els_plain_ask))
+
+    def test_context_file_inlining_truncation_and_missing_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td)
+            f1 = wd / "spec.md"
+            f2 = wd / "big.txt"
+            f1.write_text("Spec summary line", encoding="utf-8")
+            f2.write_text("A" * 500, encoding="utf-8")
+
+            prompt, info = gad.build_inline_prompt_with_context(
+                "Compare against spec",
+                [str(f1), str(f2)],
+                workdir=wd,
+                budget_chars=120,
+                lang="en",
+            )
+            self.assertIn("### Context File: `spec.md`", prompt)
+            self.assertIn("Spec summary line", prompt)
+            self.assertIn("### Context File: `big.txt`", prompt)
+            self.assertIn("TRUNCATED", prompt)
+            self.assertTrue(info["truncated"])
+            self.assertLessEqual(info["context_chars"], 120)
+
+            with self.assertRaises(gad.DelegateError) as ctx:
+                gad.build_inline_prompt_with_context("Hello", [str(wd / "missing.md")], workdir=wd)
+            self.assertEqual(ctx.exception.code, "CONTEXT_FILE_NOT_FOUND")
+
+
+class TestDeepResearchLifecycleAndPasteboardPreservation(unittest.TestCase):
+    def test_pasteboard_guard_snapshots_and_restores_all_items_losslessly(self):
+        class FakePasteboard:
+            def __init__(self):
+                self._cc = 7
+                self._items = [
+                    [
+                        ("public.utf8-plain-text", b"user secret clipboard"),
+                        ("public.png", b"\x89PNG\r\n\x1a\nBINARYIMAGE"),
+                    ]
+                ]
+                self._current_text = "user secret clipboard"
+                self.restored_payload = None
+
+            def change_count(self):
+                return self._cc
+
+            def snapshot(self):
+                return self._cc, [list(it) for it in self._items]
+
+            def simulate_copy_click(self, new_markdown: str):
+                self._cc += 1
+                self._current_text = new_markdown
+                self._items = [[("public.utf8-plain-text", new_markdown.encode("utf-8"))]]
+
+            def read_utf8(self):
+                return self._current_text
+
+            def restore(self, saved):
+                self._cc += 1
+                self._items = saved
+                self.restored_payload = saved
+                for uti, raw in saved[0]:
+                    if uti == "public.utf8-plain-text":
+                        self._current_text = raw.decode("utf-8")
+
+        fake_pb = FakePasteboard()
+        with native_ax.PasteboardGuard(pb=fake_pb) as guard:
+            prev = guard.current_change_count()
+            fake_pb.simulate_copy_click("# Deep Research Final Report\n\nSection 1...")
+            captured = guard.wait_and_read_after(prev, timeout_sec=0.5)
+
+        self.assertEqual(captured, "# Deep Research Final Report\n\nSection 1...")
+        self.assertEqual(fake_pb.read_utf8(), "user secret clipboard")
+        self.assertIsNotNone(fake_pb.restored_payload)
+        self.assertEqual(
+            fake_pb.restored_payload[0][1],
+            ("public.png", b"\x89PNG\r\n\x1a\nBINARYIMAGE"),
+        )
+
+    def test_deep_research_two_stage_state_machine_lazy_cid_capture_and_result_extraction(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            orig_cache, orig_jobs, orig_lock = gad.CACHE_DIR, gad.JOBS_DIR, gad.LOCK_FILE
+            try:
+                gad.CACHE_DIR = td_path
+                gad.JOBS_DIR = td_path / "jobs"
+                gad.LOCK_FILE = td_path / "dispatch.lock"
+
+                job_id = "gem-20261227-000001-drtest"
+                res_file = td_path / "result.md"
+                task_file = td_path / "task.md"
+                task_file.write_text("# Audit", encoding="utf-8")
+
+                # Start with conversation_id=None to verify v0.3.0 lazy conversation_id persistence!
+                meta_manual = {
+                    "job_id": job_id,
+                    "mode": "deep-research",
+                    "status": "awaiting_plan",
+                    "caller": "codex",
+                    "created_ts": time.time(),
+                    "workdir": str(td_path),
+                    "task_file": str(task_file),
+                    "result_file": str(res_file),
+                    "conversation_id": None,
+                    "auto_confirm": False,
+                    "plan_confirmed": False,
+                }
+                gad.save_job(meta_manual)
+
+                with mock.patch(
+                    "gemini_app_delegate.cli._sync_single_ui_step",
+                    return_value={
+                        "action": "awaiting_confirmation",
+                        "status": "awaiting_plan_confirmation",
+                        "ui_hint": "Research Plan ready",
+                        "captured_conversation_id": "c_lazy_captured_777",
+                    },
+                ):
+                    st_manual = gad.inspect_job_status(job_id)
+                self.assertEqual(st_manual["status"], "awaiting_plan_confirmation")
+                self.assertFalse(st_manual["plan_confirmed"])
+                self.assertEqual(st_manual["conversation_id"], "c_lazy_captured_777")
+                self.assertEqual(gad.load_job(job_id)["conversation_id"], "c_lazy_captured_777")
+
+                meta_auto = dict(meta_manual, auto_confirm=True, status="awaiting_plan", conversation_id="c_dr123")
+                gad.save_job(meta_auto)
+
+                step_sequence = [
+                    {"action": "confirmed_plan", "status": "researching", "ui_hint": "Start research clicked"},
+                    {
+                        "action": "generating",
+                        "is_generating": True,
+                        "progress_phase": "正在研究网站…",
+                        "ui_hint": "正在研究网站…",
+                    },
+                    {
+                        "action": "extracted",
+                        "markdown": "# Deep Research Synthesis\n\nVerified findings with citations.",
+                        "extracted_via": "canvas_copy_button",
+                    },
+                ]
+                with mock.patch("gemini_app_delegate.cli._sync_single_ui_step", side_effect=step_sequence):
+                    s1 = gad.inspect_job_status(job_id)
+                    self.assertEqual(s1["status"], "researching")
+                    self.assertTrue(s1["plan_confirmed"])
+
+                    s2 = gad.inspect_job_status(job_id)
+                    self.assertEqual(s2["status"], "researching")
+                    self.assertEqual(s2["ui_hint"], "正在研究网站…")
+
+                    s3 = gad.inspect_job_status(job_id)
+                    self.assertEqual(s3["status"], "completed")
+                    self.assertTrue(s3["sentinel_found"])
+                    self.assertEqual(s3["extracted_via"], "canvas_copy_button")
+
+                disk_raw = res_file.read_text(encoding="utf-8")
+                self.assertTrue(gad.has_sentinel(disk_raw, job_id))
+                read_out = gad.read_job_result(job_id)
+                self.assertEqual(
+                    read_out["content"],
+                    "# Deep Research Synthesis\n\nVerified findings with citations.\n",
+                )
+                self.assertNotIn("GEMINI_DELEGATE_DONE", read_out["content"])
+            finally:
+                gad.CACHE_DIR, gad.JOBS_DIR, gad.LOCK_FILE = orig_cache, orig_jobs, orig_lock
+
+    def test_task_mode_inspect_job_status_remains_lock_free(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            orig_cache, orig_jobs, orig_lock = gad.CACHE_DIR, gad.JOBS_DIR, gad.LOCK_FILE
+            try:
+                gad.CACHE_DIR = td_path
+                gad.JOBS_DIR = td_path / "jobs"
+                gad.LOCK_FILE = td_path / "dispatch.lock"
+
+                jid = "gem-20261227-000002-task"
+                res_file = td_path / "result.md"
+                res_file.write_text(f"# Done\n\n{gad.make_sentinel(jid)}\n", encoding="utf-8")
+                gad.save_job(
+                    {
+                        "job_id": jid,
+                        "mode": "task",
+                        "status": "running",
+                        "created_ts": time.time(),
+                        "workdir": str(td_path),
+                        "task_file": str(td_path / "task.md"),
+                        "result_file": str(res_file),
+                    }
+                )
+                with mock.patch("gemini_app_delegate.cli._sync_single_ui_step") as m_sync:
+                    info = gad.inspect_job_status(jid, check_ui=False)
+                m_sync.assert_not_called()
+                self.assertEqual(info["status"], "completed")
+                self.assertTrue(info["sentinel_found"])
+            finally:
+                gad.CACHE_DIR, gad.JOBS_DIR, gad.LOCK_FILE = orig_cache, orig_jobs, orig_lock
+
+
 class TestMcpProtocolAndRepoHygiene(unittest.TestCase):
-    def test_mcp_initialize_and_tools_list(self):
+    def test_mcp_initialize_and_tools_list_includes_v0_3_0_accounts_and_schema(self):
         reqs = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
@@ -167,21 +1107,86 @@ class TestMcpProtocolAndRepoHygiene(unittest.TestCase):
         lines = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
         self.assertEqual(len(lines), 2)
         self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "gemini-app-delegate")
-        tool_names = [t["name"] for t in lines[1]["result"]["tools"]]
-        self.assertIn("gemini_app_delegate", tool_names)
-        self.assertIn("gemini_app_folders", tool_names)
+        self.assertEqual(lines[0]["result"]["serverInfo"]["version"], "0.4.0")
+
+        tools_by_name = {t["name"]: t for t in lines[1]["result"]["tools"]}
+        expected_tools = {
+            "gemini_app_folders",
+            "gemini_app_add_folder",
+            "gemini_app_models",
+            "gemini_app_accounts",
+            "gemini_app_switch_account",
+            "gemini_app_delegate",
+            "gemini_app_status",
+            "gemini_app_wait",
+            "gemini_app_read_result",
+            "gemini_app_jobs",
+            "gemini_app_doctor",
+        }
+        self.assertEqual(set(tools_by_name.keys()), expected_tools)
+
+        add_folder_schema = tools_by_name["gemini_app_add_folder"]["inputSchema"]
+        self.assertEqual(add_folder_schema["required"], ["path"])
+        self.assertEqual(add_folder_schema["properties"]["allow_home"]["default"], False)
+
+        acct_props = tools_by_name["gemini_app_accounts"]["inputSchema"]["properties"]
+        self.assertEqual(
+            acct_props["action"]["enum"],
+            ["list", "quota", "scan", "init", "set_tier", "config"],
+        )
+        sw_schema = tools_by_name["gemini_app_switch_account"]["inputSchema"]
+        self.assertEqual(sw_schema["required"], ["email"])
+        self.assertEqual(sw_schema["properties"]["force"]["default"], False)
+
+        delegate_props = tools_by_name["gemini_app_delegate"]["inputSchema"]["properties"]
+        self.assertEqual(delegate_props["mode"]["enum"], ["task", "ask", "deep-research"])
+        self.assertEqual(delegate_props["mode"]["default"], "task")
+        self.assertIn("model", delegate_props)
+        self.assertEqual(delegate_props["thinking"]["enum"], ["low", "medium", "high"])
+        self.assertIn("account", delegate_props)
+        self.assertEqual(delegate_props["quota_threshold"]["default"], 95)
+        self.assertEqual(delegate_props["force_switch"]["default"], False)
+        self.assertEqual(delegate_props["failover"]["default"], True)
+        self.assertEqual(delegate_props["auto_authorize_folder"]["default"], False)
+        self.assertEqual(delegate_props["auto_confirm"]["default"], True)
+        self.assertEqual(delegate_props["plan_confirm_timeout"]["default"], 45)
 
     def test_no_hardcoded_personal_paths_in_repo(self):
         user_path_re = re.compile(r"/Users/[a-zA-Z0-9._-]+/")
-        email_re = re.compile(r"[a-zA-Z0-9._%+-]+@(?!users\.noreply\.github\.com|example\.com)[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
-        for path in REPO_ROOT.rglob("*"):
-            if not path.is_file() or ".git" in path.parts or "__pycache__" in path.parts:
+        email_re = re.compile(
+            r"[a-zA-Z0-9._%+-]+@(?!users\.noreply\.github\.com|example\.com)[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}"
+        )
+        skip_dir_names = {".git", "__pycache__", ".gemini-handoff", ".venv", "venv", "build", "dist"}
+
+        candidate_files = []
+        git_proc = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "ls-files", "--cached", "--others", "--exclude-standard"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if git_proc.returncode == 0 and git_proc.stdout.strip():
+            for rel in git_proc.stdout.splitlines():
+                if rel.strip():
+                    candidate_files.append((REPO_ROOT / rel.strip()).resolve())
+        else:
+            candidate_files = [p.resolve() for p in REPO_ROOT.rglob("*") if p.is_file()]
+
+        checked_count = 0
+        for path in candidate_files:
+            if not path.is_file():
+                continue
+            rel_parts = path.relative_to(REPO_ROOT).parts
+            if any(part in skip_dir_names or part.endswith(".egg-info") for part in rel_parts):
                 continue
             if path == Path(__file__).resolve():
                 continue
+            checked_count += 1
             text = path.read_text(encoding="utf-8", errors="ignore")
             self.assertIsNone(user_path_re.search(text), f"Hardcoded macOS user path found in {path}")
             self.assertIsNone(email_re.search(text), f"Personal email found in {path}")
+
+        self.assertGreaterEqual(checked_count, 6)
 
 
 class TestFolderOptimizationAndRouting(unittest.TestCase):
@@ -286,17 +1291,30 @@ class TestFolderOptimizationAndRouting(unittest.TestCase):
     def test_map_native_runtime_error_preserves_machine_codes(self):
         self.assertEqual(gad._map_native_runtime_error(RuntimeError("FOLDER_MENU_EMPTY")).code, "FOLDER_MENU_EMPTY")
         self.assertEqual(gad._map_native_runtime_error(RuntimeError("TASK_MODE_BTN_MISSING")).code, "TASK_MODE_BTN_MISSING")
+        self.assertEqual(gad._map_native_runtime_error(RuntimeError("ASK_MODE_BTN_MISSING")).code, "ASK_MODE_BTN_MISSING")
+        self.assertEqual(gad._map_native_runtime_error(RuntimeError("DEEP_RESEARCH_TOOL_MISSING")).code, "DEEP_RESEARCH_TOOL_MISSING")
+        self.assertEqual(gad._map_native_runtime_error(RuntimeError("THINKING_LEVEL_UNSUPPORTED")).code, "THINKING_LEVEL_UNSUPPORTED")
         self.assertEqual(gad._map_native_runtime_error(RuntimeError("FOLDER_MOUNT_UNVERIFIED:~/dev")).code, "FOLDER_MOUNT_UNVERIFIED")
         self.assertEqual(gad._map_native_runtime_error(RuntimeError("EXTRA_FOLDER_MISSING:~/Downloads")).code, "EXTRA_FOLDER_MISSING")
+        self.assertEqual(
+            gad._map_native_runtime_error(RuntimeError("MODEL_QUOTA_EXHAUSTED:neon:limit")).code,
+            "MODEL_QUOTA_EXHAUSTED",
+        )
 
     def test_read_authorized_folders_falls_back_when_native_ax_unavailable(self):
         cua = gad.CuaClient(binary="/usr/bin/true")
         with tempfile.TemporaryDirectory() as td:
-            orig_cache, orig_lock, orig_folders = gad.CACHE_DIR, gad.LOCK_FILE, gad.FOLDERS_CACHE_FILE
+            orig_cache, orig_lock, orig_folders, orig_state = (
+                gad.CACHE_DIR,
+                gad.LOCK_FILE,
+                gad.FOLDERS_CACHE_FILE,
+                gad.ACCOUNTS_STATE_FILE,
+            )
             try:
                 gad.CACHE_DIR = Path(td)
                 gad.LOCK_FILE = Path(td) / "dispatch.lock"
                 gad.FOLDERS_CACHE_FILE = Path(td) / "folders_cache.json"
+                gad.ACCOUNTS_STATE_FILE = Path(td) / "accounts_state.json"
 
                 class FailingNative:
                     def __enter__(self):
@@ -319,7 +1337,127 @@ class TestFolderOptimizationAndRouting(unittest.TestCase):
                 self.assertEqual(folders[0]["name"], "dev")
                 m_end.assert_called_once()
             finally:
-                gad.CACHE_DIR, gad.LOCK_FILE, gad.FOLDERS_CACHE_FILE = orig_cache, orig_lock, orig_folders
+                gad.CACHE_DIR, gad.LOCK_FILE, gad.FOLDERS_CACHE_FILE, gad.ACCOUNTS_STATE_FILE = (
+                    orig_cache,
+                    orig_lock,
+                    orig_folders,
+                    orig_state,
+                )
+
+    def test_dispatch_ask_mode_skips_connected_folder_mount_and_records_conversation_id(self):
+        cua = gad.CuaClient(binary="/usr/bin/true")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            orig_cache, orig_jobs, orig_lock, orig_state, orig_cfg = (
+                gad.CACHE_DIR,
+                gad.JOBS_DIR,
+                gad.LOCK_FILE,
+                gad.ACCOUNTS_STATE_FILE,
+                gad.ACCOUNTS_CONFIG_FILE,
+            )
+            try:
+                gad.CACHE_DIR = td_path / "cache"
+                gad.JOBS_DIR = gad.CACHE_DIR / "jobs"
+                gad.LOCK_FILE = gad.CACHE_DIR / "dispatch.lock"
+                gad.ACCOUNTS_STATE_FILE = gad.CACHE_DIR / "accounts_state.json"
+                gad.ACCOUNTS_CONFIG_FILE = td_path / "config" / "accounts.json"
+
+                ctx_file = td_path / "notes.md"
+                ctx_file.write_text("Key constraint: zero third-party deps.", encoding="utf-8")
+
+                class FakeNativeAskSession:
+                    def __init__(self):
+                        self.mount_called = False
+                        self.selected_args = None
+                        self.submitted_prompt = None
+                        self.capture_timeout = None
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        pass
+
+                    def _find_account_menu_button(self):
+                        return None
+
+                    def ensure_sidebar_open(self):
+                        return True
+
+                    def list_sidebar_conversations(self):
+                        return [{"conversation_id": "c_old001", "selected": False, "in_progress": False}]
+
+                    def prepare_new_view(self, mode="task"):
+                        self.prepared_mode = mode
+                        return False
+
+                    def check_composer_quota_banner(self):
+                        return None
+
+                    def mount_folders(self, *args):
+                        self.mount_called = True
+                        return [], []
+
+                    def select_model(self, model, thinking=None, **kwargs):
+                        self.selected_args = (model, thinking)
+                        return {"selected_model": "neon", "thinking_level": "high", "selector_description": "Neon 高"}
+
+                    def insert_prompt_and_submit(self, prompt):
+                        self.submitted_prompt = prompt
+                        return ("Gemini", True)
+
+                    def capture_new_conversation_id(self, before_ids, timeout_sec=5.0):
+                        self.before_ids = list(before_ids)
+                        self.capture_timeout = timeout_sec
+                        return ("c_new999", False)
+
+                    def dismiss_open_popover_if_any(self):
+                        return False
+
+                    def dismiss_open_menu_if_any(self):
+                        return False
+
+                    def restore_sidebar(self, we_opened):
+                        self.restored_sidebar = we_opened
+
+                fake_nax = FakeNativeAskSession()
+                with mock.patch.object(cua, "find_gemini_window", return_value=(123, 456, {"on_current_space": True})), \
+                     mock.patch("gemini_app_delegate.cli._can_use_native_ax", return_value=True), \
+                     mock.patch("gemini_app_delegate.cli._make_native_session", return_value=fake_nax):
+                    meta = gad.dispatch_task(
+                        cua,
+                        prompt="Review constraints and suggest edge cases",
+                        workdir=td_path,
+                        extra_folders=[],
+                        context_files=[str(ctx_file)],
+                        result_file=None,
+                        direct_edit=False,
+                        allow_home=False,
+                        caller="claude-code",
+                        mode="ask",
+                        model="neon",
+                        thinking="high",
+                    )
+
+                self.assertFalse(fake_nax.mount_called)
+                self.assertEqual(fake_nax.prepared_mode, "ask")
+                self.assertEqual(fake_nax.selected_args, ("neon", "high"))
+                self.assertEqual(fake_nax.before_ids, ["c_old001"])
+                self.assertEqual(fake_nax.capture_timeout, 5.0)
+                self.assertIn("zero third-party deps", fake_nax.submitted_prompt)
+                self.assertEqual(meta["mode"], "ask")
+                self.assertEqual(meta["model"], "neon")
+                self.assertEqual(meta["thinking"], "high")
+                self.assertEqual(meta["conversation_id"], "c_new999")
+                self.assertEqual(meta["mounted_folders"], [])
+            finally:
+                (
+                    gad.CACHE_DIR,
+                    gad.JOBS_DIR,
+                    gad.LOCK_FILE,
+                    gad.ACCOUNTS_STATE_FILE,
+                    gad.ACCOUNTS_CONFIG_FILE,
+                ) = (orig_cache, orig_jobs, orig_lock, orig_state, orig_cfg)
 
     def test_focus_guard_restores_stack_bottom_to_top_and_releases_refs(self):
         actions = []
@@ -365,17 +1503,14 @@ class TestFolderOptimizationAndRouting(unittest.TestCase):
         fake_ax = FakeAX()
         with native_ax._FocusGuard(fake_ax, gemini_pid=99) as guard:
             self.assertEqual(guard.prior_front_pid, 10)
-            # Simulate Gemini temporarily jumping to frontmost
             fake_ax.front_pid = 99
             fake_ax.windows = [(4, 99), (1, 10), (2, 20), (3, 30)]
             self.assertTrue(guard.restore(only_if_gemini_raised=False))
 
-        # Bottom-to-top non-frontmost windows (30, then 20), then frontmost window (10) + activate(10)
         self.assertEqual(
             actions,
             [("AXRaise", 3001), ("AXRaise", 2001), ("AXRaise", 1001), ("ACTIVATE", 10)],
         )
-        # All retained app & window refs released on context exit
         self.assertEqual(set(released), {1000, 1001, 2000, 2001, 3000, 3001})
 
     def test_focus_guard_noop_when_gemini_already_frontmost_or_user_switched_apps(self):
@@ -417,20 +1552,2108 @@ class TestFolderOptimizationAndRouting(unittest.TestCase):
             def release(self, ref):
                 pass
 
-        # Case 1: Gemini itself is already frontmost -> guard does nothing
         ax1 = FakeAX(front_pid=99, windows=[(4, 99), (1, 10)])
         with native_ax._FocusGuard(ax1, gemini_pid=99) as g1:
             self.assertEqual(g1.prior_front_pid, -1)
             self.assertFalse(g1.restore())
         self.assertEqual(actions, [])
 
-        # Case 2: User switched to a 3rd app (pid=55) while menu was open -> do NOT yank back to pid=10!
         ax2 = FakeAX(front_pid=10, windows=[(1, 10), (4, 99)])
         with native_ax._FocusGuard(ax2, gemini_pid=99) as g2:
             ax2.front_pid = 55
             ax2.windows = [(5, 55), (1, 10), (4, 99)]
             self.assertFalse(g2.restore(only_if_gemini_raised=False))
         self.assertEqual(actions, [])
+
+
+class TestPopoverAndCuaAutomationIdRegressions(unittest.TestCase):
+    def test_cua_automation_id_and_depth_bounded_popover_extraction(self):
+        elements = [
+            {"role": "AXButton", "depth": 2, "label": "Carbon，选择模型", "element_token": "s2:178"},
+            {"role": "AXPopover", "depth": 3, "element_token": "s2:180"},
+            {"role": "AXButton", "depth": 4, "description": "日常帮助、Helium", "element_token": "s2:181"},
+            {"role": "AXButton", "depth": 4, "description": "更深入的分析、Neon", "element_token": "s2:182"},
+            {"role": "AXButton", "depth": 4, "description": "代码和复杂工作、Carbon", "selected": True, "element_token": "s2:183"},
+            {"role": "AXButton", "depth": 4, "description": "思考等级", "value": "高", "element_token": "s2:184"},
+            {"role": "AXPopover", "depth": 5, "element_token": "s2:185"},
+            {"role": "AXButton", "depth": 6, "description": "低、快速、高效", "element_token": "s2:186"},
+            # Sibling composer controls outside the popover (depth <= 3) must NOT bleed in
+            {"role": "AXButton", "depth": 2, "automation_id": "mic_button", "description": "使用麦克风 (⌘D)", "element_token": "s2:187"},
+            {"role": "AXButton", "depth": 2, "automation_id": "chat-input-mode-ask", "description": "对话", "element_token": "s2:188"},
+        ]
+        msel = gad.find_model_selector_button(elements)
+        self.assertIsNotNone(msel)
+        self.assertEqual(msel["element_token"], "s2:178")
+        ask_btn = gad.find_element(elements, roles=("AXButton",), ids=gad.ASK_MODE_IDS)
+        self.assertIsNotNone(ask_btn)
+        self.assertEqual(ask_btn["element_token"], "s2:188")
+
+        btns = gad.extract_cua_popover_buttons(elements)
+        labels = [b["label"] for b in btns]
+        self.assertEqual(labels, ["低、快速、高效"])
+
+        top_only = [el for el in elements if el["element_token"] not in ("s2:185", "s2:186")]
+        top_btns = gad.extract_cua_popover_buttons(top_only)
+        self.assertEqual(
+            [b["label"] for b in top_btns],
+            ["日常帮助、Helium", "更深入的分析、Neon", "代码和复杂工作、Carbon", "思考等级"],
+        )
+
+    def test_native_collect_direct_popover_buttons_enters_popover_root(self):
+        tree = {
+            1: ("AXPopover", "", "", "", False, True, [2]),
+            2: ("AXGroup", "", "", "", False, True, [3, 4, 5]),
+            3: ("AXButton", "更深入的分析、Neon", "", "", False, True, []),
+            4: ("AXButton", "代码和复杂工作、Carbon", "", "", True, True, []),
+            5: ("AXButton", "思考等级", "", "高", False, True, [6]),
+            6: ("AXPopover", "", "", "", False, True, [7]),
+            7: ("AXButton", "低、快速、高效", "", "", False, True, []),
+        }
+
+        class FakeAX:
+            def attr_str(self, el, name):
+                role, desc, title, val, _, _, _ = tree[el]
+                return {"AXRole": role, "AXDescription": desc, "AXTitle": title, "AXValue": val}.get(name, "")
+
+            def attr_bool(self, el, name):
+                _, _, _, _, sel, en, _ = tree[el]
+                return {"AXSelected": sel, "AXEnabled": en}.get(name)
+
+            def attr_children(self, el, name="AXChildren"):
+                return list(tree[el][6])
+
+            def retain(self, el):
+                pass
+
+            def release(self, el):
+                pass
+
+        sess = gad._make_native_session(123)
+        sess._ax = FakeAX()
+        recs = sess._collect_direct_popover_buttons(1)
+        self.assertEqual([r["label"] for r in recs], ["更深入的分析、Neon", "代码和复杂工作、Carbon", "思考等级"])
+
+
+class TestIdleUnknownAccountAutoProbe(unittest.TestCase):
+    def test_auto_account_probes_unknown_accounts_when_idle_on_non_ultra_and_stops_on_first_ultra(self):
+        cua = gad.CuaClient(binary="/usr/bin/true")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            orig_cache, orig_lock = gad.CACHE_DIR, gad.LOCK_FILE
+            orig_jobs, orig_state, orig_cfg = gad.JOBS_DIR, gad.ACCOUNTS_STATE_FILE, gad.ACCOUNTS_CONFIG_FILE
+            orig_folders = gad.FOLDERS_CACHE_FILE
+            try:
+                gad.CACHE_DIR = td_path
+                gad.LOCK_FILE = td_path / "dispatch.lock"
+                gad.JOBS_DIR = td_path / "jobs"
+                gad.ACCOUNTS_STATE_FILE = td_path / "accounts_state.json"
+                gad.ACCOUNTS_CONFIG_FILE = td_path / "accounts_config.json"
+                gad.FOLDERS_CACHE_FILE = td_path / "folders_cache.json"
+
+                # Start idle on a Pro account while two sibling accounts are unscanned ("unknown"):
+                # user-b is a healthy Ultra, user-c is Pro (should NOT even be probed due to early-stop!)
+                gad.update_accounts_state_observation(
+                    active_account="pro-a@example.com",
+                    discovered_accounts=["pro-a@example.com", "ultra-b@example.com", "pro-c@example.com"],
+                    tier="pro",
+                    tier_source="vision_ocr",
+                )
+
+                switched_to = []
+
+                def fake_switch(_cua, target_email, *, force=False):
+                    switched_to.append(target_email)
+                    return 200, 300, {"on_current_space": True}, {"active_account": target_email}
+
+                def fake_quota(_cua, _pid, _wid, _win, *, force_refresh=False):
+                    return {"current_used_pct": 20, "weekly_used_pct": 15, "credits_remaining": 0, "fetched_at": time.time()}
+
+                def fake_tier(_cua, _pid, _wid, _win, *, active_email=None, **kw):
+                    if active_email == "ultra-b@example.com":
+                        return "ultra", "vision_ocr", []
+                    return "pro", "vision_ocr", []
+
+                dispatched_on = []
+
+                def fake_attempt(_cua, _pid, _wid, _win, **kw):
+                    dispatched_on.append(kw.get("active_account"))
+                    return {
+                        "backend": "native_ax",
+                        "mounted_folders": [],
+                        "window_title": "Gemini",
+                        "started": True,
+                        "conversation_id": "c_auto_ultra",
+                        "model_selection_info": {"selected_model": "neon"},
+                        "active_account": kw.get("active_account"),
+                    }
+
+                with mock.patch.object(cua, "find_gemini_window", return_value=(100, 200, {"on_current_space": True})), \
+                     mock.patch.object(cua, "end_session"), \
+                     mock.patch("gemini_app_delegate.cli._discover_accounts_unlocked", return_value={"active_account": "pro-a@example.com", "accounts": ["pro-a@example.com", "ultra-b@example.com", "pro-c@example.com"]}), \
+                     mock.patch("gemini_app_delegate.cli._inspect_active_tasks_unlocked", return_value={"has_active_task": False, "has_stop_button": False, "active_conversations": []}), \
+                     mock.patch("gemini_app_delegate.cli._switch_account_unlocked", side_effect=fake_switch), \
+                     mock.patch("gemini_app_delegate.cli._read_usage_limits_unlocked", side_effect=fake_quota), \
+                     mock.patch("gemini_app_delegate.cli._detect_active_account_tier_unlocked", side_effect=fake_tier), \
+                     mock.patch("gemini_app_delegate.cli._attempt_single_account_ui_dispatch_unlocked", side_effect=fake_attempt):
+                    meta = gad.dispatch_task(
+                        cua,
+                        prompt="Hello",
+                        workdir=td_path,
+                        extra_folders=[],
+                        context_files=[],
+                        result_file=None,
+                        direct_edit=False,
+                        allow_home=False,
+                        caller="test",
+                        mode="ask",
+                        account="auto",
+                    )
+
+                self.assertEqual(switched_to, ["ultra-b@example.com"])
+                self.assertEqual(dispatched_on, ["ultra-b@example.com"])
+                self.assertEqual(meta["account"], "ultra-b@example.com")
+                self.assertEqual(meta["account_tier"], "ultra")
+            finally:
+                gad.CACHE_DIR, gad.LOCK_FILE = orig_cache, orig_lock
+                gad.JOBS_DIR, gad.ACCOUNTS_STATE_FILE, gad.ACCOUNTS_CONFIG_FILE = orig_jobs, orig_state, orig_cfg
+                gad.FOLDERS_CACHE_FILE = orig_folders
+
+    def test_auto_account_skips_idle_probe_when_already_on_ultra_or_active_tasks_running(self):
+        cua = gad.CuaClient(binary="/usr/bin/true")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            orig_state, orig_cfg = gad.ACCOUNTS_STATE_FILE, gad.ACCOUNTS_CONFIG_FILE
+            try:
+                gad.ACCOUNTS_STATE_FILE = td_path / "accounts_state.json"
+                gad.ACCOUNTS_CONFIG_FILE = td_path / "accounts_config.json"
+                state = gad.update_accounts_state_observation(
+                    active_account="ultra-a@example.com",
+                    discovered_accounts=["ultra-a@example.com", "unknown-b@example.com"],
+                    tier="ultra",
+                    tier_source="vision_ocr",
+                )
+                with mock.patch("gemini_app_delegate.cli._switch_account_unlocked") as m_sw:
+                    pid, wid, win, email, _ = gad._probe_unknown_accounts_when_idle_unlocked(
+                        cua,
+                        100,
+                        200,
+                        {"on_current_space": True},
+                        cur_active="ultra-a@example.com",
+                        signed_in=["ultra-a@example.com", "unknown-b@example.com"],
+                        state=state,
+                        config=gad._default_accounts_config(),
+                        quota_threshold=95,
+                    )
+                m_sw.assert_not_called()
+                self.assertEqual(email, "ultra-a@example.com")
+            finally:
+                gad.ACCOUNTS_STATE_FILE, gad.ACCOUNTS_CONFIG_FILE = orig_state, orig_cfg
+
+
+class TestWave3FoldersAddConcurrencyAndWorkdirRouting(unittest.TestCase):
+    def test_cli_folders_add_accounts_init_and_path_validation_guardrails(self):
+        parser = gad.build_parser()
+
+        # Backwards-compatible `folders --workdir ... --refresh --json`
+        f_list = parser.parse_args(["folders", "--workdir", "~/dev/app", "--refresh", "--json"])
+        self.assertEqual(f_list.folders_action, "list")
+        self.assertIsNone(f_list.folder_path)
+        self.assertEqual(f_list.workdir, "~/dev/app")
+        self.assertTrue(f_list.refresh)
+        self.assertTrue(f_list.json)
+
+        # New `folders add <path> [--allow-home] [--account ...]`
+        f_add = parser.parse_args(
+            ["folders", "add", "~/dev/app", "--allow-home", "--account", "user-a@example.com", "--json"]
+        )
+        self.assertEqual(f_add.folders_action, "add")
+        self.assertEqual(f_add.folder_path, "~/dev/app")
+        self.assertTrue(f_add.allow_home)
+        self.assertEqual(f_add.account, "user-a@example.com")
+
+        # `accounts init` defaults and flags
+        a_init_def = parser.parse_args(["accounts", "init"])
+        self.assertEqual(a_init_def.accounts_cmd, "init")
+        self.assertFalse(a_init_def.scan)
+        self.assertTrue(a_init_def.pin_tiers)
+        self.assertIsNone(a_init_def.auto_switch)
+
+        a_init_flags = parser.parse_args(
+            [
+                "accounts",
+                "init",
+                "--scan",
+                "--no-pin-tiers",
+                "--auto-switch",
+                "on",
+                "--auto-authorize-folders",
+                "on",
+                "--quota-threshold",
+                "90",
+                "--force",
+                "--json",
+            ]
+        )
+        self.assertTrue(a_init_flags.scan)
+        self.assertFalse(a_init_flags.pin_tiers)
+        self.assertEqual(a_init_flags.auto_switch, "on")
+        self.assertEqual(a_init_flags.auto_authorize_folders, "on")
+        self.assertEqual(a_init_flags.quota_threshold, 90)
+        self.assertTrue(a_init_flags.force)
+
+        # `accounts config --auto-authorize-folders` & `run --auto-authorize-folder`
+        a_cfg = parser.parse_args(["accounts", "config", "--auto-authorize-folders", "on"])
+        self.assertEqual(a_cfg.auto_authorize_folders, "on")
+        r_def = parser.parse_args(["run", "--prompt", "hi"])
+        self.assertFalse(r_def.auto_authorize_folder)
+        r_auto = parser.parse_args(["run", "--auto-authorize-folder", "--prompt", "hi"])
+        self.assertTrue(r_auto.auto_authorize_folder)
+
+        # Path validation errors
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            missing_dir = td_path / "does-not-exist"
+            reg_file = td_path / "notes.txt"
+            reg_file.write_text("hello", encoding="utf-8")
+            valid_dir = td_path / "project-alpha"
+            valid_dir.mkdir()
+
+            with self.assertRaises(gad.DelegateError) as c1:
+                gad.validate_authorizable_folder_path(missing_dir)
+            self.assertEqual(c1.exception.code, "FOLDER_PATH_NOT_FOUND")
+
+            with self.assertRaises(gad.DelegateError) as c2:
+                gad.validate_authorizable_folder_path(reg_file)
+            self.assertEqual(c2.exception.code, "FOLDER_PATH_NOT_DIR")
+
+            with self.assertRaises(gad.DelegateError) as c3:
+                gad.validate_authorizable_folder_path(Path("/"))
+            self.assertEqual(c3.exception.code, "ROOT_MOUNT_REFUSED")
+
+            with self.assertRaises(gad.DelegateError) as c4:
+                gad.validate_authorizable_folder_path(Path.home(), allow_home=False)
+            self.assertEqual(c4.exception.code, "HOME_MOUNT_REFUSED")
+
+            self.assertEqual(
+                gad.validate_authorizable_folder_path(Path.home(), allow_home=True),
+                Path.home().resolve(),
+            )
+            self.assertEqual(
+                gad.validate_authorizable_folder_path(valid_dir),
+                valid_dir.resolve(),
+            )
+
+            # Off-Space guardrails in `add_authorized_folder`
+            cua = gad.CuaClient(binary="/usr/bin/true")
+            orig_cache = gad.CACHE_DIR
+            try:
+                gad.CACHE_DIR = td_path / "cache"
+                existing_entry = {
+                    "name": "project-alpha",
+                    "path": str(valid_dir.resolve()),
+                    "resolved_path": str(valid_dir.resolve()),
+                }
+                # Off-Space + already authorized -> succeeds idempotently without open-panel
+                with mock.patch.object(
+                    cua, "find_gemini_window", return_value=(100, 200, {"on_current_space": False})
+                ), mock.patch(
+                    "gemini_app_delegate.cli._discover_accounts_unlocked",
+                    return_value={"active_account": "user-a@example.com", "accounts": ["user-a@example.com"]},
+                ), mock.patch(
+                    "gemini_app_delegate.cli._read_folders_for_current_account_unlocked",
+                    return_value=[existing_entry],
+                ):
+                    res_idem = gad.add_authorized_folder(cua, valid_dir)
+                self.assertTrue(res_idem["already_authorized"])
+                self.assertFalse(res_idem["added"])
+
+                # Off-Space + NOT yet authorized -> raises OPEN_PANEL_REQUIRES_CURRENT_SPACE
+                other_dir = td_path / "project-beta"
+                other_dir.mkdir()
+                with mock.patch.object(
+                    cua, "find_gemini_window", return_value=(100, 200, {"on_current_space": False})
+                ), mock.patch(
+                    "gemini_app_delegate.cli._discover_accounts_unlocked",
+                    return_value={"active_account": "user-a@example.com", "accounts": ["user-a@example.com"]},
+                ), mock.patch(
+                    "gemini_app_delegate.cli._read_folders_for_current_account_unlocked",
+                    return_value=[existing_entry],
+                ):
+                    with self.assertRaises(gad.DelegateError) as c_space:
+                        gad.add_authorized_folder(cua, other_dir)
+                self.assertEqual(c_space.exception.code, "OPEN_PANEL_REQUIRES_CURRENT_SPACE")
+            finally:
+                gad.CACHE_DIR = orig_cache
+
+    def test_open_panel_pure_ax_navigation_happy_path_idempotency_and_error_cancel_cleanup(self):
+        with tempfile.TemporaryDirectory() as td:
+            root_dir = Path(td).resolve()
+            target_dir = root_dir / "workspace" / "subproj"
+            target_dir.mkdir(parents=True)
+            hidden_dir = root_dir / "workspace" / ".secret-dir"
+            hidden_dir.mkdir(parents=True)
+
+            class FakeOpenPanelHarness:
+                def __init__(self, *, pre_authorized=False, listview_entries=None):
+                    self.pre_authorized = pre_authorized
+                    self.listview_entries = listview_entries or {
+                        "TempRoot": ["workspace"],
+                        "workspace": ["subproj"],
+                    }
+                    self.panel_open = False
+                    self.where_val = "Other"
+                    self.selected_leaf = None
+                    self.ok_pressed = False
+                    self.cancel_pressed = False
+                    self.authorized_after_ok = False
+                    self._build_tree()
+
+                def _build_tree(self):
+                    self.app_svc = mock.MagicMock()
+                    self.app_svc.AXUIElementCreateApplication.side_effect = lambda p: p * 10
+
+                def layer0_windows(self, *, limit=20):
+                    return [(1, 99)]
+
+                def get_frontmost_pid(self, windows=None):
+                    return 99
+
+                def is_pid_frontmost(self, pid):
+                    return True
+
+                def set_timeout(self, el, seconds):
+                    return 0
+
+                def retain(self, el):
+                    return el
+
+                def release(self, el):
+                    return None
+
+                def activate_pid(self, pid):
+                    return True
+
+                def _current_lv_names(self):
+                    return list(self.listview_entries.get(self.where_val, []))
+
+                def attr_str(self, el, name):
+                    if el == 100:
+                        return {"AXRole": "AXWindow", "AXIdentifier": "open-panel"}.get(name, "")
+                    if el == 40:
+                        return {"AXRole": "AXMenu"}.get(name, "")
+                    if el == 41:
+                        p = str(target_dir)
+                        return {"AXRole": "AXMenuItem", "AXTitle": target_dir.name, "AXValue": p}.get(name, "")
+                    if el == 42:
+                        return {"AXRole": "AXMenuItem", "AXTitle": "添加新文件夹…", "AXIdentifier": "onTap:"}.get(name, "")
+                    if el == 110:
+                        return {
+                            "AXRole": "AXPopUpButton",
+                            "AXIdentifier": "where popup",
+                            "AXValue": self.where_val,
+                        }.get(name, "")
+                    if el == 120:
+                        return {"AXRole": "AXOutline", "AXIdentifier": "Sidebar"}.get(name, "")
+                    if el == 121:
+                        return {"AXRole": "AXRow"}.get(name, "")
+                    if el == 122:
+                        return {"AXRole": "AXTextField", "AXValue": "TempRoot"}.get(name, "")
+                    if el == 130:
+                        return {"AXRole": "AXOutline", "AXIdentifier": "ListView"}.get(name, "")
+                    if el == 140:
+                        return {"AXRole": "AXButton", "AXIdentifier": "OKButton", "AXTitle": "打开"}.get(name, "")
+                    if el == 141:
+                        return {"AXRole": "AXButton", "AXIdentifier": "CancelButton", "AXTitle": "取消"}.get(name, "")
+                    if 200 <= el < 300:
+                        return {"AXRole": "AXRow"}.get(name, "")
+                    if 300 <= el < 400:
+                        return {"AXRole": "AXCell"}.get(name, "")
+                    if 400 <= el < 500:
+                        idx = el - 400
+                        names = self._current_lv_names()
+                        val = names[idx] if 0 <= idx < len(names) else ""
+                        return {"AXRole": "AXTextField", "AXValue": val}.get(name, "")
+                    return ""
+
+                def attr_bool(self, el, name):
+                    if name == "AXEnabled":
+                        return True
+                    return False
+
+                def attr_children(self, el, name="AXChildren"):
+                    if el == 10 and name == "AXWindows":
+                        return [20, 100] if self.panel_open else [20]
+                    if el == 40:
+                        items = [42]
+                        if self.pre_authorized or self.authorized_after_ok:
+                            items.insert(0, 41)
+                        return items
+                    if el == 100:
+                        return [110, 120, 130, 140, 141]
+                    if el == 120 and name in ("AXRows", "AXChildren"):
+                        return [121]
+                    if el == 121:
+                        return [122]
+                    if el == 130 and name in ("AXRows", "AXChildren"):
+                        names = self._current_lv_names()
+                        return [200 + i for i in range(len(names))]
+                    if 200 <= el < 300:
+                        return [300 + (el - 200)]
+                    if 300 <= el < 400:
+                        return [400 + (el - 300)]
+                    return []
+
+                def set_bool_attr(self, el, name, val):
+                    if el == 121 and name == "AXSelected" and val:
+                        self.where_val = "TempRoot"
+                        return 0
+                    if 200 <= el < 300 and name == "AXSelected" and val:
+                        idx = el - 200
+                        names = self._current_lv_names()
+                        if 0 <= idx < len(names):
+                            self.selected_leaf = names[idx]
+                            return 0
+                    return 0
+
+                def perform_action(self, el, action):
+                    if el == 42 and action == "AXPress":
+                        self.panel_open = True
+                        return 0
+                    if 400 <= el < 500 and action == "AXOpen":
+                        idx = el - 400
+                        names = self._current_lv_names()
+                        if 0 <= idx < len(names):
+                            self.where_val = names[idx]
+                        return 0
+                    if el == 140 and action == "AXPress":
+                        self.ok_pressed = True
+                        self.panel_open = False
+                        self.authorized_after_ok = True
+                        return 0
+                    if el == 141 and action == "AXPress":
+                        self.cancel_pressed = True
+                        self.panel_open = False
+                        return 0
+                    return 0
+
+            def _bind_session(fake_ax):
+                sess = gad._make_native_session(99)
+                sess._ax = fake_ax
+                sess._app = 10
+                sess._win = 20
+                sess.prepare_new_view = lambda mode="task": False
+                sess.restore_sidebar = lambda we_opened: None
+                sess.dismiss_open_menu_if_any = lambda: False
+                sess.dismiss_open_popover_if_any = lambda: False
+                sess._detach_existing_folders_if_any = lambda: False
+                sess.find_folder_chip = lambda: (30, None, "文件夹")
+
+                def _fake_with_menu(find_btn, missing_code, empty_code, collect_fn, cleanup_fn, on_open_fn, attempts=2):
+                    entries = collect_fn(40)
+                    try:
+                        return on_open_fn(40, entries)
+                    finally:
+                        cleanup_fn(entries)
+
+                sess._with_open_button_menu = _fake_with_menu
+                sess.read_authorized_folders = lambda: (
+                    [{"name": target_dir.name, "path": str(target_dir), "resolved_path": str(target_dir)}]
+                    if (fake_ax.pre_authorized or fake_ax.authorized_after_ok)
+                    else []
+                )
+                return sess
+
+            with mock.patch(
+                "gemini_app_delegate.native_ax._open_panel_candidate_roots",
+                return_value=[(root_dir, ("TempRoot",))],
+            ):
+                # 1. Idempotent short-circuit when already authorized
+                ax_idem = FakeOpenPanelHarness(pre_authorized=True)
+                sess_idem = _bind_session(ax_idem)
+                res_idem = sess_idem.authorize_folder_via_open_panel(target_dir)
+                self.assertTrue(res_idem["already_authorized"])
+                self.assertFalse(res_idem["added"])
+                self.assertFalse(ax_idem.panel_open)
+                self.assertFalse(ax_idem.ok_pressed)
+
+                # 2. Happy-path multi-segment descent -> leaf enter/select -> OKButton -> verified
+                ax_ok = FakeOpenPanelHarness(pre_authorized=False)
+                sess_ok = _bind_session(ax_ok)
+                res_ok = sess_ok.authorize_folder_via_open_panel(target_dir)
+                self.assertFalse(res_ok["already_authorized"])
+                self.assertTrue(res_ok["added"])
+                self.assertEqual(res_ok["target_path"], str(target_dir))
+                self.assertTrue(ax_ok.where_val == "subproj" or ax_ok.selected_leaf == "subproj")
+                self.assertTrue(ax_ok.ok_pressed)
+                self.assertFalse(ax_ok.panel_open)
+
+                # 3. Hidden dot-directory raises FOLDER_HIDDEN_IN_OPEN_PANEL and presses CancelButton!
+                ax_hid = FakeOpenPanelHarness(
+                    pre_authorized=False,
+                    listview_entries={"TempRoot": ["workspace"], "workspace": ["subproj"]},
+                )
+                sess_hid = _bind_session(ax_hid)
+                with mock.patch("gemini_app_delegate.native_ax._poll_until", side_effect=lambda fn, **kw: fn()):
+                    with self.assertRaises(RuntimeError) as ctx_hid:
+                        sess_hid.authorize_folder_via_open_panel(hidden_dir)
+                self.assertTrue(str(ctx_hid.exception).startswith("FOLDER_HIDDEN_IN_OPEN_PANEL:.secret-dir:"))
+                self.assertTrue(ax_hid.cancel_pressed)
+                self.assertFalse(ax_hid.panel_open)
+
+                # 4. Missing normal segment in open-panel raises OPEN_PANEL_SEGMENT_NOT_FOUND and presses CancelButton!
+                ax_miss = FakeOpenPanelHarness(
+                    pre_authorized=False,
+                    listview_entries={"TempRoot": []},
+                )
+                sess_miss = _bind_session(ax_miss)
+                with mock.patch("gemini_app_delegate.native_ax._poll_until", side_effect=lambda fn, **kw: fn()):
+                    with self.assertRaises(RuntimeError) as ctx_miss:
+                        sess_miss.authorize_folder_via_open_panel(target_dir)
+                self.assertTrue(str(ctx_miss.exception).startswith("OPEN_PANEL_SEGMENT_NOT_FOUND:workspace:"))
+                self.assertTrue(ax_miss.cancel_pressed)
+                self.assertFalse(ax_miss.panel_open)
+
+    def test_switch_lease_waits_for_restarting_gemini_window_and_fails_fast_without_lease(self):
+        cua = gad.CuaClient(binary="/usr/bin/true")
+        with tempfile.TemporaryDirectory() as td:
+            orig_cache = gad.CACHE_DIR
+            try:
+                gad.CACHE_DIR = Path(td)
+                # Without active switch lease, GEMINI_WINDOW_NOT_FOUND fails immediately
+                with mock.patch.object(
+                    cua,
+                    "find_gemini_window",
+                    side_effect=gad.DelegateError("no window", code="GEMINI_WINDOW_NOT_FOUND"),
+                ) as m_find_no_lease:
+                    with self.assertRaises(gad.DelegateError) as ctx:
+                        gad._find_gemini_window_waiting_lease(cua, timeout_sec=2.0, poll_interval=0.01)
+                self.assertEqual(ctx.exception.code, "GEMINI_WINDOW_NOT_FOUND")
+                self.assertEqual(m_find_no_lease.call_count, 1)
+
+                # With active switch lease, transient GEMINI_WINDOW_NOT_FOUND waits until window reappears
+                now_ts = time.time()
+                lease_path = gad._write_switch_lease(
+                    from_account="user-a@example.com",
+                    target_account="user-b@example.com",
+                    ttl_sec=35.0,
+                    now_ts=now_ts,
+                )
+                self.assertTrue(lease_path.exists())
+                active_lease = gad._read_active_switch_lease(now_ts=now_ts + 5.0)
+                self.assertIsNotNone(active_lease)
+                self.assertEqual(active_lease["target_account"], "user-b@example.com")
+
+                with mock.patch.object(
+                    cua,
+                    "find_gemini_window",
+                    side_effect=[
+                        gad.DelegateError("restarting 1", code="GEMINI_WINDOW_NOT_FOUND"),
+                        gad.DelegateError("restarting 2", code="GEMINI_WINDOW_NOT_FOUND"),
+                        (777, 888, {"on_current_space": True}),
+                    ],
+                ) as m_find_leased:
+                    pid, wid, _ = gad._find_gemini_window_waiting_lease(
+                        cua, timeout_sec=2.0, poll_interval=0.01
+                    )
+                self.assertEqual((pid, wid), (777, 888))
+                self.assertEqual(m_find_leased.call_count, 3)
+
+                # Expired lease auto-cleans and returns None
+                self.assertIsNone(gad._read_active_switch_lease(now_ts=now_ts + 40.0))
+                self.assertFalse(lease_path.exists())
+            finally:
+                gad.CACHE_DIR = orig_cache
+
+    def test_in_flight_registry_blocks_concurrent_account_switch_and_prunes_on_sentinel_or_stale(self):
+        cua = gad.CuaClient(binary="/usr/bin/true")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            orig_cache = gad.CACHE_DIR
+            try:
+                gad.CACHE_DIR = td_path / "cache"
+                res_active = td_path / "active_result.md"
+                res_done = td_path / "done_result.md"
+                res_stale = td_path / "stale_result.md"
+
+                now_ts = time.time()
+                jid_active = "gem-20261227-100001-active"
+                jid_done = "gem-20261227-100002-done"
+                jid_stale = "gem-20261227-100003-stale"
+
+                res_done.write_text(f"Finished\n{gad.make_sentinel(jid_done)}\n", encoding="utf-8")
+
+                gad._register_in_flight_job(
+                    job_id=jid_active,
+                    account="user-a@example.com",
+                    mode="task",
+                    caller="claude-code",
+                    workdir=str(td_path),
+                    result_file=str(res_active),
+                    sentinel=gad.make_sentinel(jid_active),
+                    started_at=now_ts - 15,
+                )
+                gad._register_in_flight_job(
+                    job_id=jid_done,
+                    account="user-a@example.com",
+                    mode="task",
+                    caller="codex",
+                    workdir=str(td_path),
+                    result_file=str(res_done),
+                    sentinel=gad.make_sentinel(jid_done),
+                    started_at=now_ts - 30,
+                )
+                gad._register_in_flight_job(
+                    job_id=jid_stale,
+                    account="user-a@example.com",
+                    mode="task",
+                    caller="antigravity",
+                    workdir=str(td_path),
+                    result_file=str(res_stale),
+                    sentinel=gad.make_sentinel(jid_stale),
+                    started_at=now_ts - (gad.IN_FLIGHT_STALE_SEC + 100),
+                )
+
+                # Lazy pruning removes sentinel-complete and >7200s stale jobs, leaving only jid_active!
+                live_jobs = gad._load_active_in_flight_jobs(account="user-a@example.com", now_ts=now_ts)
+                self.assertEqual([j["job_id"] for j in live_jobs], [jid_active])
+
+                # Even if UI reports 0 active sidebar rows and no stop_button, in_flight.json blocks switching!
+                class IdleUINative:
+                    def __enter__(self):
+                        return self
+                    def __exit__(self, *args):
+                        pass
+                    def inspect_active_tasks(self):
+                        return {
+                            "has_active_task": False,
+                            "has_stop_button": False,
+                            "active_conversations": [],
+                            "total_visible_conversations": 4,
+                        }
+
+                with mock.patch.object(cua, "find_gemini_window", return_value=(111, 222, {"on_current_space": True})), \
+                     mock.patch(
+                         "gemini_app_delegate.cli._discover_accounts_unlocked",
+                         return_value={
+                             "active_account": "user-a@example.com",
+                             "accounts": ["user-a@example.com", "user-b@example.com"],
+                         },
+                     ), \
+                     mock.patch("gemini_app_delegate.cli._can_use_native_ax", return_value=True), \
+                     mock.patch("gemini_app_delegate.cli._make_native_session", return_value=IdleUINative()):
+                    with self.assertRaises(gad.DelegateError) as ctx_blk:
+                        gad._switch_account_unlocked(cua, "user-b@example.com", force=False)
+
+                self.assertEqual(ctx_blk.exception.code, "ACCOUNT_SWITCH_BLOCKED_BY_ACTIVE_TASK")
+                self.assertEqual(
+                    [j["job_id"] for j in ctx_blk.exception.details["in_flight_jobs"]],
+                    [jid_active],
+                )
+
+                # Once jid_active completes via inspect_job_status, it is pruned cleanly
+                res_active.write_text(f"# Report\n{gad.make_sentinel(jid_active)}\n", encoding="utf-8")
+                gad.save_job(
+                    {
+                        "job_id": jid_active,
+                        "mode": "task",
+                        "status": "running",
+                        "created_ts": now_ts - 15,
+                        "workdir": str(td_path),
+                        "task_file": str(td_path / "task.md"),
+                        "result_file": str(res_active),
+                    }
+                )
+                st_done = gad.inspect_job_status(jid_active, check_ui=False)
+                self.assertEqual(st_done["status"], "completed")
+                self.assertEqual(gad._load_active_in_flight_jobs(account="user-a@example.com"), [])
+            finally:
+                gad.CACHE_DIR = orig_cache
+
+    def test_accounts_init_vision_ocr_no_badge_free_tier_and_peer_bus_sync(self):
+        # 1. Vision OCR no-badge Free tier detection
+        self.assertEqual(
+            native_ax.detect_tier_from_signals(ocr_text="Studio Member | + • Settings"),
+            ("free", "vision_ocr_no_badge"),
+        )
+        self.assertEqual(
+            native_ax.detect_tier_from_signals(ocr_text=" | • + "),
+            ("unknown", "unknown"),
+        )
+
+        # 2. `init_accounts_config` pins discovered non-unknown tiers and enables auto_switch
+        cua = gad.CuaClient(binary="/usr/bin/true")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            orig_cache, orig_cfg = gad.CACHE_DIR, gad.ACCOUNTS_CONFIG_FILE
+            try:
+                gad.CACHE_DIR = td_path / "cache"
+                gad.ACCOUNTS_CONFIG_FILE = td_path / "config" / "accounts.json"
+                gad.save_accounts_state(
+                    {
+                        "active_account": "ultra-1@example.com",
+                        "known_accounts": [
+                            "ultra-1@example.com",
+                            "free-1@example.com",
+                            "unscanned@example.com",
+                        ],
+                        "accounts": {
+                            "ultra-1@example.com": {"tier": "ultra", "tier_source": "vision_ocr"},
+                            "free-1@example.com": {"tier": "free", "tier_source": "vision_ocr_no_badge"},
+                            "unscanned@example.com": {"tier": "unknown", "tier_source": "unknown"},
+                        },
+                    }
+                )
+
+                init_out = gad.init_accounts_config(
+                    cua,
+                    scan=False,
+                    pin_tiers=True,
+                    auto_authorize_folders=True,
+                    quota_threshold=92,
+                )
+                self.assertTrue(init_out["ok"])
+                self.assertEqual(
+                    init_out["pinned_tiers"],
+                    {"ultra-1@example.com": "ultra", "free-1@example.com": "free"},
+                )
+                saved_cfg = gad.load_accounts_config()
+                self.assertTrue(saved_cfg["auto_switch"])
+                self.assertTrue(saved_cfg["auto_authorize_folders"])
+                self.assertEqual(saved_cfg["quota_threshold"], 92)
+                self.assertEqual(saved_cfg["accounts"]["ultra-1@example.com"]["tier"], "ultra")
+                self.assertEqual(saved_cfg["accounts"]["free-1@example.com"]["tier"], "free")
+                self.assertNotIn("unscanned@example.com", saved_cfg["accounts"])
+
+                # 3. Optional best-effort `peer-bus` event emission
+                with mock.patch("gemini_app_delegate.cli.shutil.which", return_value=None):
+                    self.assertFalse(gad._maybe_emit_peer_bus_event("Switched account", workdir=td_path))
+
+                with mock.patch.dict(os.environ, {"GEMINI_DELEGATE_PEER_BUS_SYNC": "0"}), \
+                     mock.patch("gemini_app_delegate.cli.shutil.which", return_value="/usr/local/bin/peer-bus"):
+                    self.assertFalse(gad._maybe_emit_peer_bus_event("Disabled sync", workdir=td_path))
+
+                with mock.patch.dict(os.environ, {"GEMINI_DELEGATE_PEER_BUS_SYNC": "1"}), \
+                     mock.patch("gemini_app_delegate.cli.shutil.which", return_value="/usr/local/bin/peer-bus"), \
+                     mock.patch(
+                         "gemini_app_delegate.cli.subprocess.run",
+                         return_value=mock.MagicMock(returncode=0),
+                     ) as m_run:
+                    emitted = gad._maybe_emit_peer_bus_event("Failover to pro", workdir=td_path)
+                self.assertTrue(emitted)
+                m_run.assert_called_once()
+                cmd_sent = m_run.call_args[0][0]
+                self.assertEqual(cmd_sent[:2], ["/usr/local/bin/peer-bus", "broadcast"])
+                self.assertEqual(cmd_sent[2], "[FYI|NO_REPLY] gemini-app-delegate: Failover to pro")
+                self.assertEqual(m_run.call_args[1]["cwd"], str(td_path))
+            finally:
+                gad.CACHE_DIR, gad.ACCOUNTS_CONFIG_FILE = orig_cache, orig_cfg
+
+    def test_atomic_dual_ledger_workdir_aware_ranking_cooldown_free_failover_and_auto_authorize(self):
+        cua = gad.CuaClient(binary="/usr/bin/true")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td).resolve()
+            proj_dir = td_path / "team-repo"
+            proj_dir.mkdir()
+            other_dir = td_path / "other-repo"
+            other_dir.mkdir()
+
+            orig_cache, orig_cfg = gad.CACHE_DIR, gad.ACCOUNTS_CONFIG_FILE
+            try:
+                gad.CACHE_DIR = td_path / "cache"
+                gad.ACCOUNTS_CONFIG_FILE = td_path / "config" / "accounts.json"
+
+                # 1. Atomic dual-ledger consistency: writing 6 cached folders immediately syncs accounts_state.json
+                six_folders = [
+                    {
+                        "name": f"dir-{i}",
+                        "path": str(td_path / f"dir-{i}"),
+                        "resolved_path": str((td_path / f"dir-{i}").resolve()),
+                    }
+                    for i in range(5)
+                ] + [
+                    {
+                        "name": "team-repo",
+                        "path": str(proj_dir),
+                        "resolved_path": str(proj_dir),
+                    }
+                ]
+                gad._write_cached_folders(six_folders, account="ultra-auth@example.com")
+                gad._write_cached_folders(
+                    [{"name": "other-repo", "path": str(other_dir), "resolved_path": str(other_dir)}],
+                    account="ultra-noauth@example.com",
+                )
+
+                st_synced = gad.load_accounts_state()
+                self.assertEqual(
+                    st_synced["accounts"]["ultra-auth@example.com"]["authorized_folders_count"],
+                    6,
+                )
+                self.assertIsNotNone(st_synced["accounts"]["ultra-auth@example.com"].get("folders_updated_at"))
+                self.assertEqual(
+                    len(gad._read_all_cached_folders_by_account()["ultra-auth@example.com"]),
+                    6,
+                )
+
+                # 2. Workdir-aware ranking among equal-tier accounts: True > None > False
+                now_ts = time.time()
+                for em in ("ultra-noauth@example.com", "ultra-unscanned@example.com", "ultra-auth@example.com"):
+                    gad.update_accounts_state_observation(
+                        active_account=em,
+                        discovered_accounts=[
+                            "ultra-noauth@example.com",
+                            "ultra-unscanned@example.com",
+                            "ultra-auth@example.com",
+                        ],
+                        tier="ultra",
+                        tier_source="vision_ocr",
+                        quota={"current_used_pct": 25, "weekly_used_pct": 30, "credits_remaining": 0, "fetched_at": now_ts},
+                    )
+                ranked_wd = gad.rank_accounts(
+                    ["ultra-noauth@example.com", "ultra-unscanned@example.com", "ultra-auth@example.com"],
+                    state=gad.load_accounts_state(),
+                    config=gad.load_accounts_config(),
+                    quota_threshold=95,
+                    now_ts=now_ts,
+                    required_paths=[proj_dir],
+                )
+                self.assertEqual(
+                    [(r["email"], r["workdir_authorized"]) for r in ranked_wd],
+                    [
+                        ("ultra-auth@example.com", True),
+                        ("ultra-unscanned@example.com", None),
+                        ("ultra-noauth@example.com", False),
+                    ],
+                )
+
+                # 3. Cooldown-free FOLDER_NOT_AUTHORIZED failover (Ultra lacks folder -> fails over to Pro WITHOUT cooldown)
+                gad.save_accounts_state(
+                    {
+                        "active_account": "ultra-1@example.com",
+                        "known_accounts": ["ultra-1@example.com", "pro-1@example.com"],
+                        "accounts": {
+                            "ultra-1@example.com": {
+                                "email": "ultra-1@example.com",
+                                "tier": "ultra",
+                                "tier_source": "vision_ocr",
+                                "quota": {"current_used_pct": 10, "weekly_used_pct": 20, "credits_remaining": 0, "fetched_at": now_ts},
+                            },
+                            "pro-1@example.com": {
+                                "email": "pro-1@example.com",
+                                "tier": "pro",
+                                "tier_source": "vision_ocr",
+                                "quota": {"current_used_pct": 15, "weekly_used_pct": 25, "credits_remaining": 0, "fetched_at": now_ts},
+                            },
+                        },
+                    }
+                )
+                if gad._resolve_folders_cache_file().exists():
+                    gad._resolve_folders_cache_file().unlink()
+
+                attempts_failover = []
+
+                def fake_dispatch_folder_failover(cua_arg, pid, wid, win_info, **kwargs):
+                    acct = kwargs["active_account"]
+                    attempts_failover.append(acct)
+                    if acct == "ultra-1@example.com":
+                        raise gad.DelegateError("Folder missing on ultra-1", code="FOLDER_NOT_AUTHORIZED")
+                    return {
+                        "backend": "native_ax",
+                        "mounted_folders": [{"name": "team-repo", "path": str(proj_dir), "resolved_path": str(proj_dir)}],
+                        "model_selection_info": {"selected_model": "neon"},
+                        "window_title": "Gemini",
+                        "started": True,
+                        "conversation_id": "c_pro_folder_ok",
+                        "active_account": acct,
+                    }
+
+                with mock.patch.object(cua, "find_gemini_window", return_value=(101, 202, {"on_current_space": True})), \
+                     mock.patch(
+                         "gemini_app_delegate.cli._discover_accounts_unlocked",
+                         return_value={
+                             "active_account": "ultra-1@example.com",
+                             "accounts": ["ultra-1@example.com", "pro-1@example.com"],
+                         },
+                     ), \
+                     mock.patch(
+                         "gemini_app_delegate.cli._inspect_active_tasks_unlocked",
+                         return_value={"has_active_task": False, "has_stop_button": False, "active_conversations": []},
+                     ), \
+                     mock.patch(
+                         "gemini_app_delegate.cli._switch_account_unlocked",
+                         return_value=(
+                             303,
+                             404,
+                             {"on_current_space": True},
+                             {
+                                 "switched": True,
+                                 "active_account": "pro-1@example.com",
+                                 "accounts": ["ultra-1@example.com", "pro-1@example.com"],
+                             },
+                         ),
+                     ), \
+                     mock.patch(
+                         "gemini_app_delegate.cli._attempt_single_account_ui_dispatch_unlocked",
+                         side_effect=fake_dispatch_folder_failover,
+                     ):
+                    meta_fo = gad.dispatch_task(
+                        cua,
+                        prompt="Audit repo",
+                        workdir=proj_dir,
+                        extra_folders=[],
+                        context_files=[],
+                        result_file=None,
+                        direct_edit=False,
+                        allow_home=False,
+                        caller="codex",
+                        mode="task",
+                        account="auto",
+                        auto_authorize_folder=False,
+                    )
+
+                self.assertEqual(attempts_failover, ["ultra-1@example.com", "pro-1@example.com"])
+                self.assertEqual(meta_fo["account"], "pro-1@example.com")
+                self.assertEqual(meta_fo["failover_history"][0]["code"], "FOLDER_NOT_AUTHORIZED")
+                st_after_fo = gad.load_accounts_state()
+                self.assertIsNone(st_after_fo["accounts"]["ultra-1@example.com"].get("cooldown_until"))
+                gad._prune_in_flight_job(meta_fo["job_id"])
+
+                # 4. `auto_authorize_folder=True` authorizes on Ultra and succeeds on retry without downgrading to Pro!
+                auth_calls = []
+                dispatch_calls_auto = []
+
+                def fake_dispatch_then_succeed(cua_arg, pid, wid, win_info, **kwargs):
+                    acct = kwargs["active_account"]
+                    dispatch_calls_auto.append(acct)
+                    if len(dispatch_calls_auto) == 1:
+                        raise gad.DelegateError("Folder missing on ultra-1", code="FOLDER_NOT_AUTHORIZED")
+                    return {
+                        "backend": "native_ax",
+                        "mounted_folders": [{"name": "team-repo", "path": str(proj_dir), "resolved_path": str(proj_dir)}],
+                        "model_selection_info": {"selected_model": "carbon"},
+                        "window_title": "Gemini",
+                        "started": True,
+                        "conversation_id": "c_ultra_auto_auth_ok",
+                        "active_account": acct,
+                    }
+
+                def fake_auth_single(cua_arg, pid, wid, win_info, cand_path, *, allow_home, account_email):
+                    auth_calls.append((account_email, str(cand_path)))
+                    new_f = [{"name": cand_path.name, "path": str(cand_path), "resolved_path": str(cand_path)}]
+                    gad._write_cached_folders(new_f, account=account_email)
+                    return {
+                        "added": True,
+                        "already_authorized": False,
+                        "target_path": str(cand_path),
+                        "account": account_email,
+                        "folders": new_f,
+                    }
+
+                with mock.patch.object(cua, "find_gemini_window", return_value=(101, 202, {"on_current_space": True})), \
+                     mock.patch(
+                         "gemini_app_delegate.cli._discover_accounts_unlocked",
+                         return_value={
+                             "active_account": "ultra-1@example.com",
+                             "accounts": ["ultra-1@example.com", "pro-1@example.com"],
+                         },
+                     ), \
+                     mock.patch(
+                         "gemini_app_delegate.cli._inspect_active_tasks_unlocked",
+                         return_value={"has_active_task": False, "has_stop_button": False, "active_conversations": []},
+                     ), \
+                     mock.patch("gemini_app_delegate.cli._switch_account_unlocked") as m_sw_unneeded, \
+                     mock.patch(
+                         "gemini_app_delegate.cli._authorize_single_folder_unlocked",
+                         side_effect=fake_auth_single,
+                     ), \
+                     mock.patch(
+                         "gemini_app_delegate.cli._attempt_single_account_ui_dispatch_unlocked",
+                         side_effect=fake_dispatch_then_succeed,
+                     ):
+                    meta_aa = gad.dispatch_task(
+                        cua,
+                        prompt="Implement wave 3",
+                        workdir=proj_dir,
+                        extra_folders=[],
+                        context_files=[],
+                        result_file=None,
+                        direct_edit=False,
+                        allow_home=False,
+                        caller="antigravity",
+                        mode="task",
+                        model="carbon",
+                        account="auto",
+                        auto_authorize_folder=True,
+                    )
+
+                m_sw_unneeded.assert_not_called()
+                self.assertEqual(auth_calls, [("ultra-1@example.com", str(proj_dir))])
+                self.assertEqual(dispatch_calls_auto, ["ultra-1@example.com", "ultra-1@example.com"])
+                self.assertEqual(meta_aa["account"], "ultra-1@example.com")
+                self.assertEqual(meta_aa["account_tier"], "ultra")
+                self.assertEqual(len(meta_aa["auto_authorized_folders"]), 1)
+                gad._prune_in_flight_job(meta_aa["job_id"])
+            finally:
+                gad.CACHE_DIR, gad.ACCOUNTS_CONFIG_FILE = orig_cache, orig_cfg
+
+    def test_mcp_handle_tool_v0_4_0_add_folder_accounts_init_and_auto_authorize(self):
+        fake_cua = gad.CuaClient(binary="/usr/bin/true")
+        with mock.patch("gemini_app_delegate.cli.CuaClient", return_value=fake_cua), mock.patch(
+            "gemini_app_delegate.cli.add_authorized_folder",
+            return_value={"ok": True, "added": True, "already_authorized": False},
+        ) as m_add, mock.patch(
+            "gemini_app_delegate.cli.init_accounts_config",
+            return_value={"ok": True, "pinned_tiers": {"user-a@example.com": "ultra"}},
+        ) as m_init, mock.patch(
+            "gemini_app_delegate.cli.dispatch_task",
+            return_value={"job_id": "gem-mcp-test", "status": "running"},
+        ) as m_disp:
+            out_add = gad._handle_mcp_tool(
+                "gemini_app_add_folder",
+                {"path": "~/dev/my-app", "allow_home": False, "account": "user-a@example.com"},
+            )
+            self.assertTrue(out_add["added"])
+            m_add.assert_called_once()
+            self.assertEqual(m_add.call_args[0][1], "~/dev/my-app")
+            self.assertEqual(m_add.call_args[1]["account"], "user-a@example.com")
+
+            out_init = gad._handle_mcp_tool(
+                "gemini_app_accounts",
+                {"action": "init", "scan": True, "pin_tiers": True, "auto_switch": True},
+            )
+            self.assertTrue(out_init["ok"])
+            m_init.assert_called_once()
+            self.assertTrue(m_init.call_args[1]["scan"])
+            self.assertTrue(m_init.call_args[1]["auto_switch"])
+
+            out_del = gad._handle_mcp_tool(
+                "gemini_app_delegate",
+                {"prompt": "Test", "auto_authorize_folder": True, "wait": False},
+            )
+            self.assertEqual(out_del["job_id"], "gem-mcp-test")
+            self.assertTrue(m_disp.call_args[1]["auto_authorize_folder"])
+
+
+class TestLazyQuotaSessionFocusGuardAndOpenPanelHardening(unittest.TestCase):
+    def test_lazy_quota_policy_skips_settings_popup_on_normal_dispatch_and_refreshes_only_when_needed(self):
+        cua = gad.CuaClient(binary="/usr/bin/true")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            orig_cache, orig_cfg = gad.CACHE_DIR, gad.ACCOUNTS_CONFIG_FILE
+            try:
+                gad.CACHE_DIR = td_path / "cache"
+                gad.ACCOUNTS_CONFIG_FILE = td_path / "config" / "accounts.json"
+
+                # Default config has lazy_quota_check=True
+                cfg = gad.load_accounts_config()
+                self.assertTrue(cfg["lazy_quota_check"])
+
+                # Adaptive TTL curve: <50% -> 1800s, 50-79% -> 900s, >=80% -> 300s
+                self.assertEqual(gad._quota_cache_ttl_for_pct(14), gad.QUOTA_LOW_WATER_TTL_SEC)
+                self.assertEqual(gad._quota_cache_ttl_for_pct(65), gad.QUOTA_MID_WATER_TTL_SEC)
+                self.assertEqual(gad._quota_cache_ttl_for_pct(85), gad.QUOTA_CACHE_TTL_SEC)
+
+                now = time.time()
+
+                # 1. Lazy mode + stale low-usage cache (14%, 35 min old) -> ZERO Settings popup!
+                st_low = {
+                    "active_account": "ultra@example.com",
+                    "known_accounts": ["ultra@example.com"],
+                    "accounts": {
+                        "ultra@example.com": {
+                            "email": "ultra@example.com",
+                            "tier": "ultra",
+                            "quota": {"current_used_pct": 14, "weekly_used_pct": 0, "credits_remaining": 0, "fetched_at": now - 2100},
+                        }
+                    },
+                }
+                with mock.patch("gemini_app_delegate.cli._read_usage_limits_unlocked") as m_read:
+                    q, _ = gad._ensure_fresh_quota_for_account_unlocked(
+                        cua, 10, 20, {"on_current_space": True},
+                        active_email="ultra@example.com",
+                        state=st_low,
+                        config=cfg,
+                        quota_threshold=95,
+                        force_live=False,
+                        lazy=True,
+                    )
+                m_read.assert_not_called()
+                self.assertEqual(q["current_used_pct"], 14)
+
+                # 2. Lazy mode + no cached quota at all -> ZERO Settings popup (Layers 2/3 guard dispatch)
+                st_empty = {"active_account": "ultra@example.com", "known_accounts": ["ultra@example.com"], "accounts": {}}
+                with mock.patch("gemini_app_delegate.cli._read_usage_limits_unlocked") as m_read_empty:
+                    q_none, _ = gad._ensure_fresh_quota_for_account_unlocked(
+                        cua, 10, 20, {"on_current_space": True},
+                        active_email="ultra@example.com",
+                        state=st_empty,
+                        config=cfg,
+                        quota_threshold=95,
+                        force_live=False,
+                        lazy=True,
+                    )
+                m_read_empty.assert_not_called()
+                self.assertIsNone(q_none)
+
+                # 3. Lazy mode + high-water (>=80%) AND stale (>300s) -> DOES refresh live
+                st_high = {
+                    "active_account": "ultra@example.com",
+                    "known_accounts": ["ultra@example.com"],
+                    "accounts": {
+                        "ultra@example.com": {
+                            "email": "ultra@example.com",
+                            "tier": "ultra",
+                            "quota": {"current_used_pct": 85, "weekly_used_pct": 40, "credits_remaining": 0, "fetched_at": now - 400},
+                        }
+                    },
+                }
+                live_payload = {"current_used_pct": 88, "weekly_used_pct": 42, "credits_remaining": 0, "fetched_at": now}
+                with mock.patch("gemini_app_delegate.cli._read_usage_limits_unlocked", return_value=live_payload) as m_read_hi:
+                    q_hi, _ = gad._ensure_fresh_quota_for_account_unlocked(
+                        cua, 10, 20, {"on_current_space": True},
+                        active_email="ultra@example.com",
+                        state=st_high,
+                        config=cfg,
+                        quota_threshold=95,
+                        force_live=False,
+                        lazy=True,
+                    )
+                m_read_hi.assert_called_once()
+                self.assertEqual(q_hi["current_used_pct"], 88)
+
+                # 4. Lazy mode + previously exhausted whose cooldown has expired -> DOES refresh live to confirm reset
+                st_recovered = {
+                    "active_account": "ultra@example.com",
+                    "known_accounts": ["ultra@example.com"],
+                    "accounts": {
+                        "ultra@example.com": {
+                            "email": "ultra@example.com",
+                            "tier": "ultra",
+                            "cooldown_until": now - 60,
+                            "quota": {"current_used_pct": 100, "weekly_used_pct": 50, "credits_remaining": 0, "fetched_at": now - 100},
+                        }
+                    },
+                }
+                reset_payload = {"current_used_pct": 0, "weekly_used_pct": 50, "credits_remaining": 0, "fetched_at": now}
+                with mock.patch("gemini_app_delegate.cli._read_usage_limits_unlocked", return_value=reset_payload) as m_read_rec:
+                    q_rec, _ = gad._ensure_fresh_quota_for_account_unlocked(
+                        cua, 10, 20, {"on_current_space": True},
+                        active_email="ultra@example.com",
+                        state=st_recovered,
+                        config=cfg,
+                        quota_threshold=95,
+                        force_live=False,
+                        lazy=True,
+                    )
+                m_read_rec.assert_called_once()
+                self.assertTrue(m_read_rec.call_args[1]["force_refresh"])
+                self.assertEqual(q_rec["current_used_pct"], 0)
+
+                # 5. Non-lazy (`lazy=False, force_live=False`) respects adaptive 30m TTL at low usage,
+                #    whereas explicit `--check-quota` (`force_live=True`) forces a live refresh!
+                st_low_20m = {
+                    "active_account": "ultra@example.com",
+                    "known_accounts": ["ultra@example.com"],
+                    "accounts": {
+                        "ultra@example.com": {
+                            "email": "ultra@example.com",
+                            "tier": "ultra",
+                            "quota": {"current_used_pct": 20, "weekly_used_pct": 10, "credits_remaining": 0, "fetched_at": now - 1200},
+                        }
+                    },
+                }
+                with mock.patch("gemini_app_delegate.cli._read_usage_limits_unlocked") as m_read_ttl:
+                    q_ttl, _ = gad._ensure_fresh_quota_for_account_unlocked(
+                        cua, 10, 20, {"on_current_space": True},
+                        active_email="ultra@example.com",
+                        state=st_low_20m,
+                        config=cfg,
+                        quota_threshold=95,
+                        force_live=False,
+                        lazy=False,
+                    )
+                m_read_ttl.assert_not_called()
+                self.assertEqual(q_ttl["current_used_pct"], 20)
+
+                forced_payload = {"current_used_pct": 22, "weekly_used_pct": 11, "credits_remaining": 0, "fetched_at": now}
+                with mock.patch("gemini_app_delegate.cli._read_usage_limits_unlocked", return_value=forced_payload) as m_forced:
+                    q_forced, _ = gad._ensure_fresh_quota_for_account_unlocked(
+                        cua, 10, 20, {"on_current_space": True},
+                        active_email="ultra@example.com",
+                        state=st_low_20m,
+                        config=cfg,
+                        quota_threshold=95,
+                        force_live=True,
+                        lazy=False,
+                    )
+                m_forced.assert_called_once()
+                self.assertTrue(m_forced.call_args[1]["force_refresh"])
+                self.assertEqual(q_forced["current_used_pct"], 22)
+
+                # 6. CLI `--lazy-quota off` & MCP `lazy_quota_check=False` config roundtrip
+                parser = gad.build_parser()
+                cf_args = parser.parse_args(["accounts", "config", "--lazy-quota", "off"])
+                self.assertEqual(cf_args.lazy_quota, "off")
+                upd = gad.update_or_inspect_accounts_config(lazy_quota_check=False)
+                self.assertFalse(upd["config"]["lazy_quota_check"])
+                self.assertFalse(gad.load_accounts_config()["lazy_quota_check"])
+            finally:
+                gad.CACHE_DIR, gad.ACCOUNTS_CONFIG_FILE = orig_cache, orig_cfg
+
+    def test_dispatch_layer2_exhaustion_with_stale_cache_fetches_exact_reset_ts_and_fails_over(self):
+        cua = gad.CuaClient(binary="/usr/bin/true")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td).resolve()
+            orig_cache, orig_cfg = gad.CACHE_DIR, gad.ACCOUNTS_CONFIG_FILE
+            try:
+                gad.CACHE_DIR = td_path / "cache"
+                gad.ACCOUNTS_CONFIG_FILE = td_path / "config" / "accounts.json"
+                now = time.time()
+                exact_reset = round(now + 2400, 3)
+
+                gad.save_accounts_state(
+                    {
+                        "active_account": "ultra@example.com",
+                        "known_accounts": ["ultra@example.com", "pro@example.com"],
+                        "accounts": {
+                            "ultra@example.com": {
+                                "email": "ultra@example.com",
+                                "tier": "ultra",
+                                "quota": {"current_used_pct": 14, "weekly_used_pct": 0, "credits_remaining": 0, "fetched_at": now - 2000},
+                            },
+                            "pro@example.com": {
+                                "email": "pro@example.com",
+                                "tier": "pro",
+                                "quota": {"current_used_pct": 10, "weekly_used_pct": 5, "credits_remaining": 0, "fetched_at": now - 2000},
+                            },
+                        },
+                    }
+                )
+
+                def fake_dispatch(cua_arg, pid, wid, win_info, **kw):
+                    if kw["active_account"] == "ultra@example.com":
+                        raise gad.DelegateError("Carbon reached limit", code="MODEL_QUOTA_EXHAUSTED")
+                    return {
+                        "backend": "native_ax",
+                        "mounted_folders": [],
+                        "model_selection_info": {"selected_model": "carbon"},
+                        "window_title": "Gemini",
+                        "started": True,
+                        "conversation_id": "c_lazy_failover",
+                        "active_account": kw["active_account"],
+                    }
+
+                exact_live_q = {
+                    "current_used_pct": 100,
+                    "current_resets_at_ts": exact_reset,
+                    "weekly_used_pct": 15,
+                    "credits_remaining": 0,
+                    "fetched_at": now,
+                }
+                with mock.patch.object(cua, "find_gemini_window", return_value=(101, 202, {"on_current_space": True})), \
+                     mock.patch(
+                         "gemini_app_delegate.cli._discover_accounts_unlocked",
+                         return_value={"active_account": "ultra@example.com", "accounts": ["ultra@example.com", "pro@example.com"]},
+                     ), \
+                     mock.patch(
+                         "gemini_app_delegate.cli._inspect_active_tasks_unlocked",
+                         return_value={"has_active_task": False, "has_stop_button": False, "active_conversations": []},
+                     ), \
+                     mock.patch(
+                         "gemini_app_delegate.cli._read_usage_limits_unlocked",
+                         return_value=exact_live_q,
+                     ) as m_live_q, \
+                     mock.patch(
+                         "gemini_app_delegate.cli._switch_account_unlocked",
+                         return_value=(
+                             303,
+                             404,
+                             {"on_current_space": True},
+                             {"switched": True, "active_account": "pro@example.com", "accounts": ["ultra@example.com", "pro@example.com"]},
+                         ),
+                     ), \
+                     mock.patch(
+                         "gemini_app_delegate.cli._attempt_single_account_ui_dispatch_unlocked",
+                         side_effect=fake_dispatch,
+                     ):
+                    meta = gad.dispatch_task(
+                        cua,
+                        prompt="Review state machine",
+                        workdir=td_path,
+                        extra_folders=[],
+                        context_files=[],
+                        result_file=None,
+                        direct_edit=False,
+                        allow_home=False,
+                        caller="antigravity",
+                        mode="ask",
+                        model="carbon",
+                        account="auto",
+                    )
+
+                # Called ONCE ONLY on exhaustion to grab exact reset timestamp (never pre-dispatch on ultra or pro!)
+                m_live_q.assert_called_once()
+                self.assertEqual(meta["account"], "pro@example.com")
+                st_after = gad.load_accounts_state()
+                self.assertEqual(st_after["accounts"]["ultra@example.com"]["cooldown_until"], exact_reset)
+                gad._prune_in_flight_job(meta["job_id"])
+            finally:
+                gad.CACHE_DIR, gad.ACCOUNTS_CONFIG_FILE = orig_cache, orig_cfg
+
+    def test_session_focus_guard_borrows_outer_prior_pid_catches_relative_z_order_and_bounces(self):
+        actions = []
+        released = []
+
+        class FakeAppSvc:
+            def AXUIElementCreateApplication(self, pid):
+                return pid * 100
+
+        class FakeAX:
+            def __init__(self):
+                self.app_svc = FakeAppSvc()
+                self.front_pid = 10
+                # Always-on-top overlay (777) sits at z=0; user app (10) at z=1; Gemini (99) at z=2
+                self.windows = [(900, 777), (1, 10), (4, 99)]
+                self._bounce_once = False
+
+            def is_trusted(self):
+                return True
+
+            def layer0_windows(self, *, limit=20):
+                return self.windows[:limit]
+
+            def get_frontmost_pid(self, windows=None):
+                return self.front_pid
+
+            def is_pid_frontmost(self, pid):
+                return pid == self.front_pid
+
+            def set_timeout(self, el, seconds):
+                return 0
+
+            def attr_raw(self, el, name):
+                return el + 1
+
+            def perform_action(self, el, action):
+                actions.append((action, el))
+                return 0
+
+            def activate_pid(self, pid):
+                actions.append(("ACTIVATE", pid))
+                self.front_pid = pid
+                if pid == 10 and self._bounce_once:
+                    self._bounce_once = False
+                    # Simulate AppKit re-raising Gemini on the next tick after window close
+                    self.front_pid = 99
+                    self.windows = [(900, 777), (4, 99), (1, 10)]
+                elif pid == 10:
+                    self.windows = [(900, 777), (1, 10), (4, 99)]
+                return True
+
+            def release(self, ref):
+                if ref:
+                    released.append(ref)
+
+        fake_ax = FakeAX()
+        with mock.patch("gemini_app_delegate.native_ax._get_ax", return_value=fake_ax):
+            with native_ax.session_focus_guard(99) as outer_fg:
+                self.assertIsNotNone(outer_fg)
+                self.assertEqual(outer_fg.prior_front_pid, 10)
+
+                # Simulate step 1 transiently raising Gemini to frontmost
+                fake_ax.front_pid = 99
+                fake_ax.windows = [(900, 777), (4, 99), (1, 10)]
+
+                # Nested _acquire_focus_guard MUST borrow outer guard (NOT lose prior_front_pid == 10!)
+                with native_ax._acquire_focus_guard(fake_ax, 99) as inner_fg:
+                    self.assertEqual(inner_fg.prior_front_pid, 10)
+                    # Relative z-order check catches Gemini at z=1 (behind overlay 777, above user 10)!
+                    fake_ax.front_pid = 10  # Even if keyboard focus returned, Gemini window is still above user!
+                    self.assertTrue(inner_fg.restore(only_if_gemini_raised=True))
+
+                # Inner exit must NOT release outer guard's AX handles
+                self.assertEqual(released, [])
+
+                # Simulate account switch restarting Gemini with new PID 199
+                native_ax.update_active_focus_guard_pid(199)
+                self.assertEqual(outer_fg.gemini_pid, 199)
+                fake_ax.front_pid = 199
+                fake_ax.windows = [(900, 777), (8, 199), (1, 10)]
+                self.assertTrue(native_ax.restore_active_focus_guard(only_if_gemini_raised=True))
+                self.assertEqual(fake_ax.front_pid, 10)
+
+                # Simulate AppKit bounce-back after window close
+                native_ax.update_active_focus_guard_pid(99)
+                fake_ax.front_pid = 99
+                fake_ax._bounce_once = True
+                self.assertTrue(outer_fg.restore_after_window_close(settle_sec=0.08, interval_sec=0.02))
+                self.assertEqual(fake_ax.front_pid, 10)
+
+        # Outer exit cleanly releases handles
+        self.assertIn(1000, released)
+        self.assertIn(1001, released)
+
+    def test_open_panel_localized_aliases_home_pivot_and_consent_sheet_delayed_detach(self):
+        # 1. Localized macOS folder aliases & bidi stripping
+        self.assertIn("文稿", native_ax._macos_folder_display_aliases("Documents"))
+        self.assertIn("Documents", native_ax._macos_folder_display_aliases("文稿"))
+        self.assertIn("下载", native_ax._macos_folder_display_aliases("Downloads"))
+        self.assertEqual(native_ax._strip_bidi_isolates("\u2068MyFolder\u2069"), "MyFolder")
+
+        # 2. Structured error mappings for consent sheet failures
+        self.assertEqual(
+            gad._map_native_runtime_error(RuntimeError("FOLDER_NOT_ALLOWED_BY_GEMINI:/System")).code,
+            "FOLDER_NOT_ALLOWED_BY_GEMINI",
+        )
+        self.assertEqual(
+            gad._map_native_runtime_error(RuntimeError("FOLDER_AUTHORIZE_PATH_MISMATCH:/tmp/x")).code,
+            "FOLDER_AUTHORIZE_PATH_MISMATCH",
+        )
+        self.assertEqual(
+            gad._map_native_runtime_error(RuntimeError("FOLDER_ALLOW_SHEET_STUCK:/tmp/x")).code,
+            "FOLDER_ALLOW_SHEET_STUCK",
+        )
+
+        # 3. Full NSOpenPanel run exercising:
+        #    - Home-subdir Sidebar pivot (open-panel starts in `/Applications`, Home not in Sidebar)
+        #    - OKButton returning -25204 on synchronous panel teardown
+        #    - Consent AXSheet with "允许" returning -25204
+        #    - Delayed auto-attach chip detached on verification retry
+        home = Path.home().resolve()
+        with tempfile.TemporaryDirectory(dir=str(home)) as td:
+            td_rel = Path(td).resolve()
+            leaf_dir = td_rel / "sub-proj"
+            leaf_dir.mkdir(parents=True)
+            td_name = td_rel.name
+
+            class PivotAndConsentAX:
+                def __init__(self):
+                    self.app_svc = mock.MagicMock()
+                    self.app_svc.AXUIElementCreateApplication.side_effect = lambda p: p * 10
+                    self.panel_open = False
+                    self.sheet_open = False
+                    self.where_val = "应用程序"
+                    self.where_popup_open = False
+                    self.ok_pressed = False
+                    self.allow_pressed = False
+                    self.detach_count = 0
+                    self.read_attempt = 0
+
+                def layer0_windows(self, *, limit=20):
+                    return [(1, 99)]
+
+                def get_frontmost_pid(self, windows=None):
+                    return 99
+
+                def is_pid_frontmost(self, pid):
+                    return True
+
+                def set_timeout(self, el, seconds):
+                    return 0
+
+                def retain(self, el):
+                    return el
+
+                def release(self, el):
+                    return None
+
+                def activate_pid(self, pid):
+                    return True
+
+                def _lv_items(self):
+                    if self.where_val == home.name:
+                        return [td_name]
+                    if self.where_val == td_name:
+                        return ["sub-proj"]
+                    return []
+
+                def attr_str(self, el, name):
+                    if el == 20:
+                        return {"AXRole": "AXWindow"}.get(name, "")
+                    if el == 100:
+                        return {"AXRole": "AXWindow", "AXIdentifier": "open-panel"}.get(name, "")
+                    if el == 40:
+                        return {"AXRole": "AXMenu"}.get(name, "")
+                    if el == 42:
+                        return {"AXRole": "AXMenuItem", "AXTitle": "添加新文件夹…"}.get(name, "")
+                    if el == 110:
+                        return {"AXRole": "AXPopUpButton", "AXIdentifier": "where popup", "AXValue": self.where_val}.get(name, "")
+                    if el == 111:
+                        return {"AXRole": "AXMenu"}.get(name, "")
+                    if el == 112:
+                        return {"AXRole": "AXMenuItem", "AXTitle": "下载"}.get(name, "")
+                    if el == 113:
+                        return {"AXRole": "AXMenuItem", "AXTitle": home.name}.get(name, "")
+                    if el == 114:
+                        return {"AXRole": "AXMenuItem", "AXTitle": "用户"}.get(name, "")
+                    if el == 115:
+                        return {"AXRole": "AXMenuItem", "AXTitle": "Macintosh HD"}.get(name, "")
+                    if el == 120:
+                        return {"AXRole": "AXOutline", "AXIdentifier": "Sidebar"}.get(name, "")
+                    if el == 121:
+                        return {"AXRole": "AXRow"}.get(name, "")
+                    if el == 122:
+                        return {"AXRole": "AXTextField", "AXValue": "下载"}.get(name, "")
+                    if el == 130:
+                        return {"AXRole": "AXOutline", "AXIdentifier": "ListView"}.get(name, "")
+                    if el == 140:
+                        return {"AXRole": "AXButton", "AXIdentifier": "OKButton", "AXTitle": "选择文件夹"}.get(name, "")
+                    if el == 141:
+                        return {"AXRole": "AXButton", "AXIdentifier": "CancelButton", "AXTitle": "取消"}.get(name, "")
+                    if el == 600:
+                        return {"AXRole": "AXSheet"}.get(name, "")
+                    if el == 601:
+                        return {"AXRole": "AXStaticText", "AXValue": f"要允许 Gemini 访问\u2068{leaf_dir}\u2069中的文件吗？"}.get(name, "")
+                    if el == 602:
+                        return {"AXRole": "AXButton", "AXIdentifier": "action-button-1", "AXDescription": "允许"}.get(name, "")
+                    if 200 <= el < 300:
+                        return {"AXRole": "AXRow"}.get(name, "")
+                    if 300 <= el < 400:
+                        return {"AXRole": "AXCell"}.get(name, "")
+                    if 400 <= el < 500:
+                        items = self._lv_items()
+                        idx = el - 400
+                        return {"AXRole": "AXTextField", "AXValue": items[idx] if 0 <= idx < len(items) else ""}.get(name, "")
+                    return ""
+
+                def attr_bool(self, el, name):
+                    if name == "AXEnabled":
+                        return True
+                    return False
+
+                def attr_children(self, el, name="AXChildren"):
+                    if el == 10 and name == "AXWindows":
+                        return [20, 100] if self.panel_open else [20]
+                    if el == 20:
+                        return [600] if self.sheet_open else []
+                    if el == 40:
+                        return [42]
+                    if el == 100:
+                        return [110, 120, 130, 140, 141]
+                    if el == 110:
+                        return [111] if self.where_popup_open else []
+                    if el == 111:
+                        if self.where_val == "下载":
+                            return [112, 113, 114, 115]
+                        return [115]
+                    if el == 120 and name in ("AXRows", "AXChildren"):
+                        return [121]
+                    if el == 121:
+                        return [122]
+                    if el == 130 and name in ("AXRows", "AXChildren"):
+                        return [200 + i for i in range(len(self._lv_items()))]
+                    if 200 <= el < 300:
+                        return [300 + (el - 200)]
+                    if 300 <= el < 400:
+                        return [400 + (el - 300)]
+                    if el == 600:
+                        return [601, 602]
+                    return []
+
+                def set_bool_attr(self, el, name, val):
+                    if el == 121 and name == "AXSelected" and val:
+                        self.where_val = "下载"
+                        return 0
+                    return 0
+
+                def perform_action(self, el, action):
+                    if el == 42 and action == "AXPress":
+                        self.panel_open = True
+                        return 0
+                    if el == 110 and action == "AXPress":
+                        self.where_popup_open = True
+                        return 0
+                    if el == 113 and action == "AXPress":
+                        self.where_val = home.name
+                        self.where_popup_open = False
+                        return 0
+                    if el == 111 and action == "AXCancel":
+                        self.where_popup_open = False
+                        return 0
+                    if 400 <= el < 500 and action == "AXOpen":
+                        items = self._lv_items()
+                        idx = el - 400
+                        if 0 <= idx < len(items):
+                            self.where_val = items[idx]
+                        return 0
+                    if el == 140 and action == "AXPress":
+                        self.ok_pressed = True
+                        self.panel_open = False
+                        self.sheet_open = True
+                        return -25204  # Simulate synchronous XPC teardown code
+                    if el == 602 and action == "AXPress":
+                        self.allow_pressed = True
+                        self.sheet_open = False
+                        return -25204  # Simulate synchronous sheet teardown code
+                    return 0
+
+            fake_ax = PivotAndConsentAX()
+            sess = gad._make_native_session(99)
+            sess._ax = fake_ax
+            sess._app = 10
+            sess._win = 20
+            sess.prepare_new_view = lambda mode="task": False
+            sess.restore_sidebar = lambda we_opened: None
+            sess.dismiss_open_menu_if_any = lambda: False
+            sess.dismiss_open_popover_if_any = lambda: False
+            sess.find_folder_chip = lambda: (30, "文件夹", False)
+
+            def _fake_detach():
+                fake_ax.detach_count += 1
+
+            def _fake_read_folders():
+                fake_ax.read_attempt += 1
+                # Simulate delayed auto-attach hiding item on attempt 1, then appearing on attempt 2 after detach
+                if fake_ax.read_attempt == 1:
+                    return []
+                return [{"name": "sub-proj", "path": str(leaf_dir), "resolved_path": str(leaf_dir)}]
+
+            def _fake_with_menu(find_btn, missing_code, empty_code, collect_fn, cleanup_fn, on_open_fn, attempts=2):
+                entries = collect_fn(40)
+                try:
+                    return on_open_fn(40, entries)
+                finally:
+                    cleanup_fn(entries)
+
+            sess._detach_existing_folders_if_any = _fake_detach
+            sess.read_authorized_folders = _fake_read_folders
+            sess._with_open_button_menu = _fake_with_menu
+
+            res = sess.authorize_folder_via_open_panel(leaf_dir)
+            self.assertTrue(res["added"])
+            self.assertTrue(fake_ax.ok_pressed)
+            self.assertTrue(fake_ax.allow_pressed)
+            self.assertGreaterEqual(fake_ax.detach_count, 2)
+            self.assertEqual(res["target_path"], str(leaf_dir))
+
+    def test_p0_cooldown_expired_account_recovers_end_to_end_and_lazy_off_honors_explicit_account(self):
+        cua = gad.CuaClient(binary="/usr/bin/true")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td).resolve()
+            orig_cache, orig_cfg = gad.CACHE_DIR, gad.ACCOUNTS_CONFIG_FILE
+            try:
+                gad.CACHE_DIR = td_path / "cache"
+                gad.ACCOUNTS_CONFIG_FILE = td_path / "config" / "accounts.json"
+                now = time.time()
+
+                # 1. P0-1: Ultra hit 100% earlier, cooldown_until has NOW EXPIRED while Pro is active.
+                #    rank_accounts() MUST mark Ultra eligible + needs_quota_recheck=True,
+                #    switch idle Pro -> Ultra, and confirm live reset via force_refresh=True!
+                gad.save_accounts_state(
+                    {
+                        "active_account": "pro@example.com",
+                        "known_accounts": ["ultra@example.com", "pro@example.com"],
+                        "accounts": {
+                            "ultra@example.com": {
+                                "email": "ultra@example.com",
+                                "tier": "ultra",
+                                "cooldown_until": now - 120,
+                                "cooldown_reason": "quota_threshold_reached",
+                                "quota": {
+                                    "current_used_pct": 100,
+                                    "current_resets_at_ts": now - 120,
+                                    "weekly_used_pct": 40,
+                                    "credits_remaining": 0,
+                                    "fetched_at": now - 3600,
+                                },
+                            },
+                            "pro@example.com": {
+                                "email": "pro@example.com",
+                                "tier": "pro",
+                                "quota": {"current_used_pct": 10, "weekly_used_pct": 5, "credits_remaining": 0, "fetched_at": now - 300},
+                            },
+                        },
+                    }
+                )
+                ranked_rec = gad.rank_accounts(
+                    ["ultra@example.com", "pro@example.com"],
+                    state=gad.load_accounts_state(),
+                    config=gad.load_accounts_config(),
+                    quota_threshold=95,
+                    now_ts=now,
+                )
+                self.assertEqual(ranked_rec[0]["email"], "ultra@example.com")
+                self.assertTrue(ranked_rec[0]["eligible"])
+                self.assertTrue(ranked_rec[0]["needs_quota_recheck"])
+
+                fresh_reset_q = {
+                    "current_used_pct": 0,
+                    "weekly_used_pct": 40,
+                    "credits_remaining": 0,
+                    "fetched_at": now,
+                }
+                with mock.patch.object(cua, "find_gemini_window", return_value=(101, 202, {"on_current_space": True})), \
+                     mock.patch(
+                         "gemini_app_delegate.cli._discover_accounts_unlocked",
+                         return_value={"active_account": "pro@example.com", "accounts": ["ultra@example.com", "pro@example.com"]},
+                     ), \
+                     mock.patch(
+                         "gemini_app_delegate.cli._inspect_active_tasks_unlocked",
+                         return_value={"has_active_task": False, "has_stop_button": False, "active_conversations": []},
+                     ), \
+                     mock.patch(
+                         "gemini_app_delegate.cli._switch_account_unlocked",
+                         return_value=(
+                             303,
+                             404,
+                             {"on_current_space": True},
+                             {"switched": True, "active_account": "ultra@example.com", "accounts": ["ultra@example.com", "pro@example.com"]},
+                         ),
+                     ) as m_sw_back, \
+                     mock.patch(
+                         "gemini_app_delegate.cli._read_usage_limits_unlocked",
+                         return_value=fresh_reset_q,
+                     ) as m_recheck, \
+                     mock.patch(
+                         "gemini_app_delegate.cli._attempt_single_account_ui_dispatch_unlocked",
+                         return_value={
+                             "backend": "native_ax",
+                             "mounted_folders": [],
+                             "model_selection_info": {"selected_model": "neon"},
+                             "window_title": "Gemini",
+                             "started": True,
+                             "conversation_id": "c_ultra_recovered",
+                             "active_account": "ultra@example.com",
+                         },
+                     ):
+                    meta_rec = gad.dispatch_task(
+                        cua,
+                        prompt="Check recovery",
+                        workdir=td_path,
+                        extra_folders=[],
+                        context_files=[],
+                        result_file=None,
+                        direct_edit=False,
+                        allow_home=False,
+                        caller="antigravity",
+                        mode="ask",
+                        model="neon",
+                        account="auto",
+                    )
+                m_sw_back.assert_called_once()
+                m_recheck.assert_called_once()
+                self.assertTrue(m_recheck.call_args[1]["force_refresh"])
+                self.assertEqual(meta_rec["account"], "ultra@example.com")
+                st_rec_after = gad.load_accounts_state()
+                self.assertIsNone(st_rec_after["accounts"]["ultra@example.com"].get("cooldown_until"))
+                self.assertEqual(st_rec_after["accounts"]["ultra@example.com"]["quota"]["current_used_pct"], 0)
+                gad._prune_in_flight_job(meta_rec["job_id"])
+
+                # 2. P1-1: `--lazy-quota off` MUST be honored even when explicit `--account <email>` is passed!
+                gad.update_or_inspect_accounts_config(lazy_quota_check=False)
+                gad.save_accounts_state(
+                    {
+                        "active_account": "ultra@example.com",
+                        "known_accounts": ["ultra@example.com"],
+                        "accounts": {
+                            "ultra@example.com": {
+                                "email": "ultra@example.com",
+                                "tier": "ultra",
+                                "quota": {"current_used_pct": 10, "weekly_used_pct": 5, "credits_remaining": 0, "fetched_at": now - 3600},
+                            }
+                        },
+                    }
+                )
+                with mock.patch.object(cua, "find_gemini_window", return_value=(101, 202, {"on_current_space": True})), \
+                     mock.patch(
+                         "gemini_app_delegate.cli._discover_accounts_unlocked",
+                         return_value={"active_account": "ultra@example.com", "accounts": ["ultra@example.com"]},
+                     ), \
+                     mock.patch(
+                         "gemini_app_delegate.cli._inspect_active_tasks_unlocked",
+                         return_value={"has_active_task": False, "has_stop_button": False, "active_conversations": []},
+                     ), \
+                     mock.patch(
+                         "gemini_app_delegate.cli._read_usage_limits_unlocked",
+                         return_value={"current_used_pct": 12, "weekly_used_pct": 6, "credits_remaining": 0, "fetched_at": now},
+                     ) as m_non_lazy, \
+                     mock.patch(
+                         "gemini_app_delegate.cli._attempt_single_account_ui_dispatch_unlocked",
+                         return_value={
+                             "backend": "native_ax",
+                             "mounted_folders": [],
+                             "model_selection_info": {"selected_model": "neon"},
+                             "window_title": "Gemini",
+                             "started": True,
+                             "conversation_id": "c_explicit_non_lazy",
+                             "active_account": "ultra@example.com",
+                         },
+                     ):
+                    meta_nl = gad.dispatch_task(
+                        cua,
+                        prompt="Check explicit non-lazy",
+                        workdir=td_path,
+                        extra_folders=[],
+                        context_files=[],
+                        result_file=None,
+                        direct_edit=False,
+                        allow_home=False,
+                        caller="antigravity",
+                        mode="ask",
+                        account="ultra@example.com",
+                    )
+                m_non_lazy.assert_called_once()
+                gad._prune_in_flight_job(meta_nl["job_id"])
+            finally:
+                gad.CACHE_DIR, gad.ACCOUNTS_CONFIG_FILE = orig_cache, orig_cfg
+
+    def test_p1_consent_sheet_rejects_same_leaf_different_parent_and_disclosing_stops_at_sibling_level(self):
+        with tempfile.TemporaryDirectory() as td:
+            root_dir = Path(td).resolve()
+            want_dir = root_dir / "dev" / "app"
+            wrong_dir = root_dir / "other" / "app"
+            want_dir.mkdir(parents=True)
+            wrong_dir.mkdir(parents=True)
+
+            # 1. P1-5: Consent AXSheet displaying full path `/.../other/app` while requesting `/.../dev/app`
+            #    MUST reject with FOLDER_AUTHORIZE_PATH_MISMATCH and press Cancel!
+            class MismatchSheetAX:
+                def __init__(self):
+                    self.app_svc = mock.MagicMock()
+                    self.app_svc.AXUIElementCreateApplication.side_effect = lambda p: p * 10
+                    self.panel_open = False
+                    self.sheet_open = False
+                    self.where_val = "TempRoot"
+                    self.cancel_sheet_pressed = False
+                    self.allow_pressed = False
+
+                def layer0_windows(self, *, limit=20):
+                    return [(1, 99)]
+
+                def get_frontmost_pid(self, windows=None):
+                    return 99
+
+                def is_pid_frontmost(self, pid):
+                    return True
+
+                def set_timeout(self, el, seconds):
+                    return 0
+
+                def retain(self, el):
+                    return el
+
+                def release(self, el):
+                    return None
+
+                def activate_pid(self, pid):
+                    return True
+
+                def _lv(self):
+                    if self.where_val == "TempRoot":
+                        return ["dev"]
+                    if self.where_val == "dev":
+                        return ["app"]
+                    return []
+
+                def attr_str(self, el, name):
+                    if el == 20:
+                        return {"AXRole": "AXWindow"}.get(name, "")
+                    if el == 100:
+                        return {"AXRole": "AXWindow", "AXIdentifier": "open-panel"}.get(name, "")
+                    if el == 40:
+                        return {"AXRole": "AXMenu"}.get(name, "")
+                    if el == 42:
+                        return {"AXRole": "AXMenuItem", "AXTitle": "Add new folder..."}.get(name, "")
+                    if el == 110:
+                        return {"AXRole": "AXPopUpButton", "AXIdentifier": "where popup", "AXValue": self.where_val}.get(name, "")
+                    if el == 120:
+                        return {"AXRole": "AXOutline", "AXIdentifier": "Sidebar"}.get(name, "")
+                    if el == 121:
+                        return {"AXRole": "AXRow"}.get(name, "")
+                    if el == 122:
+                        return {"AXRole": "AXTextField", "AXValue": "TempRoot"}.get(name, "")
+                    if el == 130:
+                        return {"AXRole": "AXOutline", "AXIdentifier": "ListView"}.get(name, "")
+                    if el == 140:
+                        return {"AXRole": "AXButton", "AXIdentifier": "OKButton", "AXTitle": "Open"}.get(name, "")
+                    if el == 141:
+                        return {"AXRole": "AXButton", "AXIdentifier": "CancelButton", "AXTitle": "Cancel"}.get(name, "")
+                    if el == 600:
+                        return {"AXRole": "AXSheet"}.get(name, "")
+                    if el == 601:
+                        return {"AXRole": "AXStaticText", "AXValue": f"Allow Gemini to access files in {wrong_dir}?"}.get(name, "")
+                    if el == 602:
+                        return {"AXRole": "AXButton", "AXIdentifier": "action-button-1", "AXDescription": "Allow"}.get(name, "")
+                    if el == 603:
+                        return {"AXRole": "AXButton", "AXIdentifier": "action-button-2", "AXDescription": "Cancel"}.get(name, "")
+                    if 200 <= el < 300:
+                        return {"AXRole": "AXRow"}.get(name, "")
+                    if 300 <= el < 400:
+                        return {"AXRole": "AXCell"}.get(name, "")
+                    if 400 <= el < 500:
+                        items = self._lv()
+                        idx = el - 400
+                        return {"AXRole": "AXTextField", "AXValue": items[idx] if 0 <= idx < len(items) else ""}.get(name, "")
+                    return ""
+
+                def attr_bool(self, el, name):
+                    return True if name == "AXEnabled" else False
+
+                def attr_children(self, el, name="AXChildren"):
+                    if el == 10 and name == "AXWindows":
+                        return [20, 100] if self.panel_open else [20]
+                    if el == 20:
+                        return [600] if self.sheet_open else []
+                    if el == 40:
+                        return [42]
+                    if el == 100:
+                        return [110, 120, 130, 140, 141]
+                    if el == 120 and name in ("AXRows", "AXChildren"):
+                        return [121]
+                    if el == 121:
+                        return [122]
+                    if el == 130 and name in ("AXRows", "AXChildren"):
+                        return [200 + i for i in range(len(self._lv()))]
+                    if 200 <= el < 300:
+                        return [300 + (el - 200)]
+                    if 300 <= el < 400:
+                        return [400 + (el - 300)]
+                    if el == 600:
+                        return [601, 602, 603]
+                    return []
+
+                def set_bool_attr(self, el, name, val):
+                    return 0
+
+                def perform_action(self, el, action):
+                    if el == 42 and action == "AXPress":
+                        self.panel_open = True
+                        return 0
+                    if 400 <= el < 500 and action == "AXOpen":
+                        items = self._lv()
+                        idx = el - 400
+                        if 0 <= idx < len(items):
+                            self.where_val = items[idx]
+                        return 0
+                    if el == 140 and action == "AXPress":
+                        self.panel_open = False
+                        self.sheet_open = True
+                        return 0
+                    if el == 603 and action == "AXPress":
+                        self.cancel_sheet_pressed = True
+                        self.sheet_open = False
+                        return 0
+                    if el == 602 and action == "AXPress":
+                        self.allow_pressed = True
+                        self.sheet_open = False
+                        return 0
+                    return 0
+
+            mm_ax = MismatchSheetAX()
+            sess = gad._make_native_session(99)
+            sess._ax = mm_ax
+            sess._app = 10
+            sess._win = 20
+            sess.prepare_new_view = lambda mode="task": False
+            sess.restore_sidebar = lambda we_opened: None
+            sess.dismiss_open_menu_if_any = lambda: False
+            sess.dismiss_open_popover_if_any = lambda: False
+            sess.find_folder_chip = lambda: (30, "Folders", False)
+            sess._with_open_button_menu = lambda f, m, e, col, rel, on_open, attempts=2: on_open(40, col(40))
+
+            with mock.patch(
+                "gemini_app_delegate.native_ax._open_panel_candidate_roots",
+                return_value=[(root_dir, ("TempRoot",))],
+            ):
+                with self.assertRaises(RuntimeError) as ctx_mm:
+                    sess.authorize_folder_via_open_panel(want_dir)
+            self.assertTrue(str(ctx_mm.exception).startswith("FOLDER_AUTHORIZE_PATH_MISMATCH:"))
+            self.assertTrue(mm_ax.cancel_sheet_pressed)
+            self.assertFalse(mm_ax.allow_pressed)
+
+            # 2. P1-6: `_find_listview_row_by_name` stops scanning when `AXDisclosureLevel <= parent_level`
+            #    so an empty `proj-a` (level 0) never bleeds into sibling `proj-b/docs` (level 0 -> level 1)!
+            class LevelScopedAX:
+                # Rows: 200='proj-a'(lvl=0), 201='proj-b'(lvl=0), 202='docs'(lvl=1)
+                def attr_str(self, el, name):
+                    if el == 130:
+                        return {"AXRole": "AXOutline", "AXIdentifier": "ListView"}.get(name, "")
+                    if el in (200, 201, 202):
+                        return {"AXRole": "AXRow"}.get(name, "")
+                    if el == 300:
+                        return {"AXRole": "AXTextField", "AXValue": "proj-a"}.get(name, "")
+                    if el == 301:
+                        return {"AXRole": "AXTextField", "AXValue": "proj-b"}.get(name, "")
+                    if el == 302:
+                        return {"AXRole": "AXTextField", "AXValue": "docs"}.get(name, "")
+                    return ""
+
+                def attr_int(self, el, name):
+                    if name == "AXDisclosureLevel":
+                        return {200: 0, 201: 0, 202: 1}.get(el)
+                    return None
+
+                def attr_children(self, el, name="AXChildren"):
+                    if el == 100:
+                        return [130]
+                    if el == 130 and name in ("AXRows", "AXChildren"):
+                        return [200, 201, 202]
+                    if el in (200, 201, 202) and name == "AXChildren":
+                        return [el + 100]
+                    return []
+
+                def retain(self, el):
+                    return el
+
+                def release(self, el):
+                    return None
+
+            lvl_sess = gad._make_native_session(99)
+            lvl_sess._ax = LevelScopedAX()
+            # Searching under proj-a (idx=0, level=0) starting at min_row_index=1 must stop at proj-b (level=0)
+            self.assertIsNone(
+                lvl_sess._find_listview_row_by_name(100, "docs", min_row_index=1, parent_disclosure_level=0)
+            )
+            # Searching under proj-b (idx=1, level=0) starting at min_row_index=2 finds docs (level=1)
+            hit_b = lvl_sess._find_listview_row_by_name(100, "docs", min_row_index=2, parent_disclosure_level=0)
+            self.assertIsNotNone(hit_b)
+            self.assertEqual(hit_b[0], 202)
+
+    def test_derive_task_title_and_dispatch_prompt_heading_cli_and_mcp(self):
+        wd = Path("/tmp/my-awesome-repo")
+        # Auto-derived zh prompt strips paths & polite prefixes and prefixes [project]
+        t_zh = gad.derive_task_title(
+            "请对当前 /tmp/my-awesome-repo 未提交工作区代码做一次严格审查。\n第二行详情",
+            workdir=wd,
+        )
+        self.assertTrue(t_zh.startswith("[my-awesome-repo] "))
+        self.assertIn("未提交工作区代码做一次严格审查", t_zh)
+        self.assertNotIn("/tmp/", t_zh)
+
+        # Auto-derived markdown heading prompt
+        t_md = gad.derive_task_title(
+            "# V23 Porcelain Settings Redesign\nPlease update all rows.",
+            workdir=Path("/tmp/LifeOS"),
+        )
+        self.assertEqual(t_md, "[LifeOS] V23 Porcelain Settings Redesign")
+
+        # Explicit title adds project tag once if not already present
+        t_exp = gad.derive_task_title("long prompt body", workdir=wd, explicit_title="Fix FocusGuard race")
+        self.assertEqual(t_exp, "[my-awesome-repo] Fix FocusGuard race")
+        t_exp2 = gad.derive_task_title("long prompt body", workdir=wd, explicit_title="[my-awesome-repo] Already tagged")
+        self.assertEqual(t_exp2, "[my-awesome-repo] Already tagged")
+
+        # build_dispatch_prompt puts title cleanly on line 1 (backwards-compatible when omitted)
+        dp_with = gad.build_dispatch_prompt(Path("/tmp/t.md"), Path("/tmp/r.md"), "zh", title=t_exp)
+        self.assertTrue(dp_with.startswith("[my-awesome-repo] Fix FocusGuard race\n\n请直接读取"))
+        dp_plain = gad.build_dispatch_prompt(Path("/tmp/t.md"), Path("/tmp/r.md"), "en")
+        self.assertTrue(dp_plain.startswith("Read `/tmp/t.md`"))
+
+        # CLI `--title` and MCP `title` wiring
+        parser = gad.build_parser()
+        r_args = parser.parse_args(["run", "--title", "Audit Quota Router", "--prompt", "Inspect code"])
+        self.assertEqual(r_args.title, "Audit Quota Router")
+
+        fake_cua = gad.CuaClient(binary="/usr/bin/true")
+        with mock.patch("gemini_app_delegate.cli.CuaClient", return_value=fake_cua), mock.patch(
+            "gemini_app_delegate.cli.dispatch_task",
+            return_value={"job_id": "gem-title-test", "title": "[app] Audit Quota Router", "status": "running"},
+        ) as m_disp:
+            out_mcp = gad._handle_mcp_tool(
+                "gemini_app_delegate",
+                {"prompt": "Inspect code", "title": "Audit Quota Router", "wait": False},
+            )
+        self.assertEqual(out_mcp["title"], "[app] Audit Quota Router")
+        self.assertEqual(m_disp.call_args[1]["title"], "Audit Quota Router")
 
 
 if __name__ == "__main__":

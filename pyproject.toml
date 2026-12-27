@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gemini-app-delegate"
-version = "0.1.0"
-description = "Zero-focus-stealing CLI & MCP bridge to delegate tasks from any AI coding agent to macOS native Gemini.app (Task Mode)"
+version = "0.4.0"
+description = "Zero-focus-stealing CLI & MCP bridge to delegate Task, Ask, Model-Selected, and Deep Research jobs to macOS native Gemini.app with Programmatic Folder Auth, Multi-Account Concurrency Safety & Workdir-Aware Failover"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.9"
 authors = [{ name = "monkey-sking" }]
-keywords = ["gemini", "macos", "mcp", "cli", "ai-agent", "automation", "accessibility", "claude-code", "codex", "antigravity"]
+keywords = ["gemini", "macos", "mcp", "cli", "ai-agent", "automation", "accessibility", "deep-research", "claude-code", "codex", "antigravity"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: MacOS X",

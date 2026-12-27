@@ -1,19 +1,31 @@
 #!/usr/bin/env python3
 """
-gemini-app-delegate — Universal cross-harness bridge to macOS native Gemini.app (Task Mode).
+gemini-app-delegate — Universal cross-harness bridge to macOS native Gemini.app
+(Task Mode, Ask Mode with Model + Thinking Level Selection, Native Deep Research,
+and Wave 2 Zero-Config Multi-Account Auto-Discovery, Live Quota Check & Safe Auto-Failover).
 
 Works from any AI coding agent or shell (Claude Code, Codex, Antigravity, Cursor,
 OpenCode, shell scripts) via either:
-  1. Standalone CLI:  gemini-app-delegate <doctor|folders|run|status|wait|read|jobs> ...
+  1. Standalone CLI:  gemini-app-delegate <doctor|folders|models|accounts|run|status|wait|read|jobs> ...
   2. Stdio MCP mode:  gemini-app-delegate --mcp
 
 Key guarantees:
-  - Pure background AX via `cua-driver call` (`delivery_mode="background"`, element tokens only).
-    Never calls `bring_to_front`, never moves the cursor, works across macOS Spaces.
-  - Exclusive `flock` lock ONLY around the ~5-8s UI dispatch window; released immediately
-    after clicking submit, allowing concurrent background Gemini.app tasks from multiple agents.
-  - Least-privilege folder resolution: matches the deepest pre-authorized Connected Folder
-    in Gemini.app; refuses mounting `~` unless `--allow-home` is explicitly passed.
+  - Primary pure-stdlib macOS Async-AX fast path (`native_ax`) with `_FocusGuard`
+    zero-focus-stealing restoration + transparent `cua-driver` background AX fallback
+    (`delivery_mode="background"`, works across macOS Spaces).
+  - Zero-config multi-account discovery (`账号和设置` / `Account and settings`), tier
+    auto-detection (`ultra > pro > plus > free > unknown` via AX + background screenshot
+    Vision OCR + upgrade banner + optional `accounts.json` override), live usage quota
+    reading (`Settings → 用量限额` / `Usage limits`), 3-layer silent weak-model downgrade
+    prevention, active-task safety lock before app-restarting account switches, and
+    per-account `folders_cache.json`.
+  - Exclusive `flock` lock ONLY around short UI dispatch / sync windows; released
+    immediately during Deep Research plan waiting and generation, allowing concurrent
+    background Gemini.app jobs across multiple agents.
+  - Lossless clipboard preservation (`NSPasteboard` full multi-type snapshot & restore)
+    when extracting finished Ask / Deep Research responses into `result.md`.
+  - Least-privilege folder resolution in Task Mode: matches the deepest pre-authorized
+    Connected Folder in Gemini.app; refuses mounting `~` unless `--allow-home` is passed.
   - Git hygiene: when placing `.gemini-handoff/` inside a git repo, appends `.gemini-handoff/`
     only to `.git/info/exclude` (never mutates tracked `.gitignore`).
 """
@@ -21,6 +33,7 @@ Key guarantees:
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import fcntl
 import json
@@ -33,20 +46,147 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from . import __version__, native_ax
 
 CACHE_DIR = Path.home() / ".cache" / "gemini-app-delegate"
+CONFIG_DIR = Path(
+    os.environ.get("GEMINI_DELEGATE_CONFIG_DIR", str(Path.home() / ".config" / "gemini-app-delegate"))
+)
+ACCOUNTS_CONFIG_FILE = CONFIG_DIR / "accounts.json"
+ACCOUNTS_STATE_FILE = CACHE_DIR / "accounts_state.json"
 JOBS_DIR = CACHE_DIR / "jobs"
 LOCK_FILE = CACHE_DIR / "dispatch.lock"
 FOLDERS_CACHE_FILE = CACHE_DIR / "folders_cache.json"
+SWITCH_LEASE_FILE = CACHE_DIR / "switch.lease"
+SWITCH_LEASE_TTL_SEC = 35.0
+IN_FLIGHT_FILE = CACHE_DIR / "in_flight.json"
+IN_FLIGHT_STALE_SEC = 7200
 FOLDERS_CACHE_TTL_SEC = 600
+QUOTA_CACHE_TTL_SEC = 300
+QUOTA_MID_WATER_TTL_SEC = 900
+QUOTA_LOW_WATER_TTL_SEC = 1800
+QUOTA_LOW_WATER_PCT = 50
+QUOTA_HIGH_WATER_REFRESH_PCT = 80
+DEFAULT_QUOTA_THRESHOLD = 95
+DEFAULT_COOLDOWN_FALLBACK_SEC = 3600
 MENU_READ_MAX_ELEMENTS = 1500
 MENU_READ_FALLBACK_MAX_ELEMENTS = 2000
+INLINE_CONTEXT_BUDGET_CHARS = 48_000
 GEMINI_APP_BUNDLE = Path("/Applications/Gemini.app")
 SENTINEL_PREFIX = "<!-- GEMINI_DELEGATE_DONE:"
 SENTINEL_SUFFIX = " -->"
+
+_DEFAULT_CACHE_DIR = CACHE_DIR
+_DEFAULT_CONFIG_DIR = CONFIG_DIR
+_DEFAULT_ACCOUNTS_CONFIG_FILE = ACCOUNTS_CONFIG_FILE
+_DEFAULT_ACCOUNTS_STATE_FILE = ACCOUNTS_STATE_FILE
+_DEFAULT_JOBS_DIR = JOBS_DIR
+_DEFAULT_LOCK_FILE = LOCK_FILE
+_DEFAULT_FOLDERS_CACHE_FILE = FOLDERS_CACHE_FILE
+_DEFAULT_SWITCH_LEASE_FILE = SWITCH_LEASE_FILE
+_DEFAULT_IN_FLIGHT_FILE = IN_FLIGHT_FILE
+
+
+def _resolve_accounts_config_file() -> Path:
+    if ACCOUNTS_CONFIG_FILE != _DEFAULT_ACCOUNTS_CONFIG_FILE:
+        return ACCOUNTS_CONFIG_FILE
+    if CONFIG_DIR != _DEFAULT_CONFIG_DIR:
+        return CONFIG_DIR / "accounts.json"
+    return ACCOUNTS_CONFIG_FILE
+
+
+def _resolve_accounts_state_file() -> Path:
+    if ACCOUNTS_STATE_FILE != _DEFAULT_ACCOUNTS_STATE_FILE:
+        return ACCOUNTS_STATE_FILE
+    if CACHE_DIR != _DEFAULT_CACHE_DIR:
+        return CACHE_DIR / "accounts_state.json"
+    return ACCOUNTS_STATE_FILE
+
+
+def _resolve_jobs_dir() -> Path:
+    if JOBS_DIR != _DEFAULT_JOBS_DIR:
+        return JOBS_DIR
+    if CACHE_DIR != _DEFAULT_CACHE_DIR:
+        return CACHE_DIR / "jobs"
+    return JOBS_DIR
+
+
+def _resolve_lock_file() -> Path:
+    if LOCK_FILE != _DEFAULT_LOCK_FILE:
+        return LOCK_FILE
+    if CACHE_DIR != _DEFAULT_CACHE_DIR:
+        return CACHE_DIR / "dispatch.lock"
+    return LOCK_FILE
+
+
+def _resolve_folders_cache_file() -> Path:
+    if FOLDERS_CACHE_FILE != _DEFAULT_FOLDERS_CACHE_FILE:
+        return FOLDERS_CACHE_FILE
+    if CACHE_DIR != _DEFAULT_CACHE_DIR:
+        return CACHE_DIR / "folders_cache.json"
+    return FOLDERS_CACHE_FILE
+
+
+def _resolve_switch_lease_file() -> Path:
+    if SWITCH_LEASE_FILE != _DEFAULT_SWITCH_LEASE_FILE:
+        return SWITCH_LEASE_FILE
+    if CACHE_DIR != _DEFAULT_CACHE_DIR:
+        return CACHE_DIR / "switch.lease"
+    return SWITCH_LEASE_FILE
+
+
+def _resolve_in_flight_file() -> Path:
+    if IN_FLIGHT_FILE != _DEFAULT_IN_FLIGHT_FILE:
+        return IN_FLIGHT_FILE
+    if CACHE_DIR != _DEFAULT_CACHE_DIR:
+        return CACHE_DIR / "in_flight.json"
+    return IN_FLIGHT_FILE
+
+
+def _maybe_emit_peer_bus_event(summary: str, *, workdir: Optional[Path] = None) -> bool:
+    """
+    Best-effort non-waking `peer-bus broadcast` notification for cross-session visibility.
+    Silently degrades to a no-op if `peer-bus` is not installed or disabled via
+    `GEMINI_DELEGATE_PEER_BUS_SYNC=0`.
+    """
+    if os.environ.get("GEMINI_DELEGATE_PEER_BUS_SYNC", "1").strip().lower() in ("0", "false", "no"):
+        return False
+    peer_bus_bin = shutil.which("peer-bus")
+    if not peer_bus_bin:
+        return False
+    msg = f"[FYI|NO_REPLY] gemini-app-delegate: {summary.strip()}"
+    cwd_str: Optional[str] = None
+    if workdir is not None:
+        try:
+            if workdir.is_dir():
+                cwd_str = str(workdir)
+        except Exception:
+            cwd_str = None
+    try:
+        proc = subprocess.run(
+            [peer_bus_bin, "broadcast", msg],
+            cwd=cwd_str,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+VALID_MODES = ("task", "ask", "deep-research")
+VALID_THINKING_LEVELS = ("low", "medium", "high")
+VALID_USER_TIERS = ("ultra", "pro", "plus", "free")
+TIER_RANKS: Dict[str, int] = {
+    "ultra": 0,
+    "pro": 1,
+    "plus": 2,
+    "free": 3,
+    "unknown": 4,
+}
+DEFAULT_USER_PRIORITY = 100
 
 # UI element identifiers and multilingual labels (zh-Hans & en) for macOS Gemini.app
 SIDEBAR_TOGGLE_IDS = ("sidebar_toggle",)
@@ -55,12 +195,31 @@ NEW_CHAT_LABELS = ("发起新对话", "New chat", "New Chat")
 TASK_MODE_IDS = ("chat-input-mode-assign",)
 TASK_MODE_LABELS = ("任务", "Task", "Tasks")
 ASK_MODE_IDS = ("chat-input-mode-ask",)
+ASK_MODE_LABELS = ("对话", "Ask", "Chat")
 FOLDER_BTN_LABELS = ("文件夹", "Folders", "Connected folders", "Folder")
 SEND_BTN_IDS = ("send_button",)
 SEND_BTN_LABELS = ("提交", "发送", "Submit", "Send")
 STOP_BTN_IDS = ("stop_button",)
 STOP_BTN_LABELS = ("停止回答", "Stop", "Stop responding")
 REMOVE_BTN_LABELS = ("移除", "Remove")
+
+MODEL_SELECTOR_IDS = native_ax.MODEL_SELECTOR_IDS
+THINKING_BTN_LABELS = native_ax.THINKING_BTN_LABELS
+ATTACH_BTN_LABELS = native_ax.ATTACH_BTN_LABELS
+MORE_TOOLS_LABELS = native_ax.MORE_TOOLS_LABELS
+DEEP_RESEARCH_MENU_TITLES = native_ax.DEEP_RESEARCH_MENU_TITLES
+REMOVE_TOOL_LABELS = native_ax.REMOVE_TOOL_LABELS
+DEEP_RESEARCH_PLACEHOLDERS = native_ax.DEEP_RESEARCH_PLACEHOLDERS
+START_RESEARCH_LABELS = native_ax.START_RESEARCH_LABELS
+COPY_RESPONSE_IDS = native_ax.COPY_RESPONSE_IDS
+COPY_RESPONSE_LABELS = native_ax.COPY_RESPONSE_LABELS
+ARTIFACT_OPEN_IDS = native_ax.ARTIFACT_OPEN_IDS
+ARTIFACT_OPEN_LABELS = native_ax.ARTIFACT_OPEN_LABELS
+CLOSE_CANVAS_LABELS = native_ax.CLOSE_CANVAS_LABELS
+SIDEBAR_CONV_PREFIX = native_ax.SIDEBAR_CONV_PREFIX
+ACCOUNT_MENU_BTN_LABELS = native_ax.ACCOUNT_MENU_BTN_LABELS
+SETTINGS_MENU_TITLES = native_ax.SETTINGS_MENU_TITLES
+SWITCH_CONFIRM_LABELS = native_ax.SWITCH_CONFIRM_LABELS
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
@@ -75,8 +234,61 @@ class DelegateError(RuntimeError):
 
 
 # ---------------------------------------------------------------------------
-# Environment discovery & pure path/folder helpers
+# Validation, Environment discovery & pure path/folder helpers
 # ---------------------------------------------------------------------------
+
+
+def validate_quota_threshold(quota_threshold: Optional[int]) -> int:
+    if quota_threshold is None:
+        return DEFAULT_QUOTA_THRESHOLD
+    val = int(quota_threshold)
+    if not (1 <= val <= 100):
+        raise DelegateError(
+            f"Invalid --quota-threshold '{quota_threshold}'. Must be an integer between 1 and 100.",
+            code="INVALID_QUOTA_THRESHOLD",
+            details={"quota_threshold": quota_threshold},
+        )
+    return val
+
+
+def validate_mode_options(
+    *,
+    mode: str,
+    direct_edit: bool = False,
+    thinking: Optional[str] = None,
+    quota_threshold: Optional[int] = None,
+) -> None:
+    """Fail fast on unsupported mode/option combinations before touching Gemini.app UI."""
+    if mode not in VALID_MODES:
+        raise DelegateError(
+            f"Invalid mode '{mode}'. Choose from: {', '.join(VALID_MODES)}.",
+            code="INVALID_MODE",
+            details={"mode": mode, "valid_modes": list(VALID_MODES)},
+        )
+    if direct_edit and mode != "task":
+        raise DelegateError(
+            f"--direct requires --mode task (got --mode {mode}). "
+            "Ask and Deep Research modes do not mount Connected Folders for direct file editing.",
+            code="DIRECT_EDIT_REQUIRES_TASK_MODE",
+            details={"mode": mode},
+        )
+    if thinking is not None:
+        norm_t = thinking.strip().lower()
+        if norm_t not in VALID_THINKING_LEVELS:
+            raise DelegateError(
+                f"Invalid thinking level '{thinking}'. Choose from: {', '.join(VALID_THINKING_LEVELS)}.",
+                code="INVALID_THINKING_LEVEL",
+                details={"thinking": thinking, "valid_levels": list(VALID_THINKING_LEVELS)},
+            )
+        if mode in ("task", "deep-research"):
+            raise DelegateError(
+                f"Thinking level ('{norm_t}') is only supported in --mode ask. "
+                f"Gemini.app does not expose Thinking level in '{mode}' mode.",
+                code="THINKING_LEVEL_UNSUPPORTED",
+                details={"mode": mode, "thinking": norm_t},
+            )
+    if quota_threshold is not None:
+        validate_quota_threshold(quota_threshold)
 
 
 def resolve_cua_driver_bin(explicit: Optional[str] = None) -> Optional[str]:
@@ -188,8 +400,8 @@ def resolve_authorized_folder(
 
     raise DelegateError(
         f"Target path '{target}' is not inside any pre-authorized Connected Folder in Gemini.app. "
-        "Add the folder once in Gemini.app (Task -> Folders -> Add new folder...), "
-        "or choose a workdir inside one of the authorized folders.",
+        f"Authorize it via `gemini-app-delegate folders add {target}`, pass `--auto-authorize-folder`, "
+        "or add it in Gemini.app (Task -> Folders -> Add new folder...).",
         code="FOLDER_NOT_AUTHORIZED",
         details={
             "target": str(target),
@@ -251,6 +463,13 @@ def strip_sentinel(text: str, job_id: str) -> str:
     return text.replace(make_sentinel(job_id), "").rstrip() + "\n"
 
 
+def atomic_write_text(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{secrets.token_hex(4)}.tmp")
+    tmp.write_text(content, encoding="utf-8")
+    tmp.replace(target)
+
+
 def detect_caller(explicit: Optional[str] = None) -> str:
     if explicit:
         return explicit
@@ -272,6 +491,107 @@ def detect_prompt_lang(prompt: str, lang: str = "auto") -> str:
     return "zh" if _CJK_RE.search(prompt) else "en"
 
 
+def build_inline_prompt_with_context(
+    prompt: str,
+    context_files: Sequence[str],
+    *,
+    workdir: Optional[Path] = None,
+    budget_chars: int = INLINE_CONTEXT_BUDGET_CHARS,
+    lang: str = "auto",
+) -> Tuple[str, Dict[str, Any]]:
+    """
+    Build a direct composer prompt for `ask` / `deep-research` mode, embedding `--context-file`
+    contents inside fenced blocks up to `budget_chars` total.
+    Raises `DelegateError(code="CONTEXT_FILE_NOT_FOUND")` if any requested file does not exist.
+    """
+    base = prompt.strip()
+    if not context_files:
+        return base, {"inlined_files": [], "truncated": False, "context_chars": 0}
+
+    resolved_paths: List[Tuple[str, Path]] = []
+    for raw in context_files:
+        expanded = Path(os.path.expanduser(raw))
+        if not expanded.is_absolute() and workdir is not None:
+            cand = (workdir / expanded).resolve()
+        else:
+            cand = expanded.resolve()
+        if not cand.is_file():
+            raise DelegateError(
+                f"Context file not found: {raw}",
+                code="CONTEXT_FILE_NOT_FOUND",
+                details={"context_file": raw, "resolved_path": str(cand)},
+            )
+        label = raw
+        if workdir is not None and is_subpath(cand, workdir.resolve()):
+            try:
+                label = str(cand.relative_to(workdir.resolve()))
+            except ValueError:
+                label = cand.name
+        resolved_paths.append((label, cand))
+
+    resolved_lang = detect_prompt_lang(base, lang)
+    remaining = max(0, int(budget_chars))
+    blocks: List[str] = []
+    inlined_meta: List[Dict[str, Any]] = []
+    any_truncated = False
+    used_chars = 0
+
+    for idx, (label, path) in enumerate(resolved_paths):
+        raw_text = path.read_text(encoding="utf-8", errors="replace")
+        orig_len = len(raw_text)
+        files_left = len(resolved_paths) - idx
+        if remaining <= 0:
+            any_truncated = True
+            notice = (
+                f"[已截断：超出内联上下文总预算 {budget_chars} 字符，省略剩余 {orig_len} 字符]"
+                if resolved_lang == "zh"
+                else f"[TRUNCATED: inline context budget of {budget_chars} chars exhausted; {orig_len} chars omitted]"
+            )
+            snippet = notice
+            included_len = 0
+            file_trunc = True
+        else:
+            per_file_cap = remaining if files_left == 1 else max(remaining // files_left, min(orig_len, remaining))
+            cap = min(remaining, per_file_cap)
+            if orig_len > cap:
+                any_truncated = True
+                file_trunc = True
+                omitted = orig_len - cap
+                notice = (
+                    f"\n\n... [已截断：受 {budget_chars} 字符内联预算限制，省略末尾 {omitted} 字符] ..."
+                    if resolved_lang == "zh"
+                    else f"\n\n... [TRUNCATED: {omitted} chars omitted due to {budget_chars}-char inline context budget] ..."
+                )
+                snippet = raw_text[:cap] + notice
+                included_len = cap
+            else:
+                file_trunc = False
+                snippet = raw_text
+                included_len = orig_len
+
+        remaining = max(0, remaining - included_len)
+        used_chars += included_len
+        ext = path.suffix.lstrip(".")
+        blocks.append(f"### Context File: `{label}`\n````{ext}\n{snippet}\n````")
+        inlined_meta.append(
+            {
+                "label": label,
+                "path": str(path),
+                "original_chars": orig_len,
+                "included_chars": included_len,
+                "truncated": file_trunc,
+            }
+        )
+
+    header = "## 附加参考上下文" if resolved_lang == "zh" else "## Attached Context Files"
+    full_prompt = f"{base}\n\n{header}\n\n" + "\n\n".join(blocks)
+    return full_prompt, {
+        "inlined_files": inlined_meta,
+        "truncated": any_truncated,
+        "context_chars": used_chars,
+    }
+
+
 def build_task_markdown(
     *,
     job_id: str,
@@ -282,9 +602,36 @@ def build_task_markdown(
     direct_edit: bool,
     caller: str,
     lang: str = "auto",
+    mode: str = "task",
+    model: Optional[str] = None,
+    thinking: Optional[str] = None,
 ) -> str:
     sentinel = make_sentinel(job_id)
     resolved_lang = detect_prompt_lang(prompt, lang)
+    model_meta = f"\n- **Mode**: `{mode}`"
+    if model:
+        model_meta += f"\n- **Requested Model**: `{model}`"
+    if thinking:
+        model_meta += f"\n- **Requested Thinking Level**: `{thinking}`"
+
+    if mode != "task":
+        ctx_block = ""
+        if context_files:
+            lines = "\n".join(f"- `{p}`" for p in context_files)
+            heading = "## 内联上下文文件" if resolved_lang == "zh" else "## Inline Context Files"
+            ctx_block = f"\n{heading}\n{lines}\n"
+        obj_heading = "## 提问 / 研究主题" if resolved_lang == "zh" else "## Prompt / Research Query"
+        return f"""# Delegated {mode.title()} Job ({job_id})
+
+- **Job ID**: `{job_id}`
+- **Caller**: `{caller}`{model_meta}
+- **Workdir**: `{workdir}`
+- **Result File**: `{result_file}`
+{ctx_block}
+{obj_heading}
+
+{prompt.strip()}
+"""
 
     if resolved_lang == "zh":
         ctx_block = ""
@@ -300,7 +647,7 @@ def build_task_markdown(
         return f"""# Delegated Task ({job_id})
 
 - **Job ID**: `{job_id}`
-- **Caller**: `{caller}`
+- **Caller**: `{caller}`{model_meta}
 - **Workdir**: `{workdir}`
 - **Result File**: `{result_file}`
 {ctx_block}
@@ -333,7 +680,7 @@ def build_task_markdown(
     return f"""# Delegated Task ({job_id})
 
 - **Job ID**: `{job_id}`
-- **Caller**: `{caller}`
+- **Caller**: `{caller}`{model_meta}
 - **Workdir**: `{workdir}`
 - **Result File**: `{result_file}`
 {ctx_block}
@@ -353,17 +700,807 @@ def build_task_markdown(
 """
 
 
-def build_dispatch_prompt(task_file: Path, result_file: Path, lang: str) -> str:
+_GENERIC_WORKDIR_NAMES = frozenset({"gemini-handoff", ".gemini-handoff", "tmp", "temp", "var", "t"})
+_TITLE_ZH_LEAD_RE = re.compile(
+    r"^(?:请帮我|请协助|请直接|请对当前|请你|请先|请|帮我|麻烦帮我|麻烦)\s*"
+)
+_TITLE_EN_LEAD_RE = re.compile(
+    r"^(?:please\s+|can\s+you\s+|could\s+you\s+|help\s+me\s+)",
+    re.IGNORECASE,
+)
+_TITLE_ABS_PATH_RE = re.compile(r"(?:~/|/(?:Users|home|tmp|var|private|opt|Applications)/)[^\s`\"'，。；：、（）()]+")
+
+
+def _clean_title_fragment(raw: str, *, workdir: Optional[Path] = None) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    # Strip markdown heading/list/quote markers & inline code backticks
+    s = re.sub(r"^[#>\-\*\d\.\)\s]+", "", s)
+    s = s.replace("`", "")
+    # Remove explicit workdir path prefix first so project name isn't repeated as a long path
+    if workdir is not None:
+        raw_wd = str(workdir)
+        wd_str = str(workdir.resolve())
+        home_str = str(Path.home().resolve())
+        for variant in {raw_wd, wd_str}:
+            s = s.replace(variant, " ")
+            if variant.startswith(home_str):
+                s = s.replace(variant.replace(home_str, "~", 1), " ")
+    # Collapse remaining long absolute paths to their basename
+    s = _TITLE_ABS_PATH_RE.sub(lambda m: Path(m.group(0)).name, s)
+    s = re.sub(r"\s+", " ", s).strip()
+    s = _TITLE_ZH_LEAD_RE.sub("", s)
+    s = _TITLE_EN_LEAD_RE.sub("", s)
+    s = re.sub(r"^(?:对当前|针对当前|当前|在|把)\s*", "", s)
+    s = re.sub(r"\s+", " ", s).strip(" ：:，,。.;；！!？?—–-")
+    return s
+
+
+def derive_task_title(
+    prompt: str,
+    *,
+    workdir: Optional[Path] = None,
+    explicit_title: Optional[str] = None,
+    max_len: int = 44,
+) -> str:
+    """
+    Build a concise, human-readable conversation title (`[project] summary`) placed on line 1 of
+    the Gemini.app composer dispatch message so Gemini.app's sidebar and window titles identify
+    the real task instead of generic `'任务文件执行与结果输出'` / `'LifeOS 任务自动化处理'`.
+    """
+    proj_tag = ""
+    if workdir is not None:
+        cand_name = workdir.name.strip()
+        low_name = cand_name.lower()
+        if (
+            cand_name
+            and low_name not in _GENERIC_WORKDIR_NAMES
+            and not low_name.startswith("tmp")
+            and not low_name.startswith("gem-")
+        ):
+            proj_tag = cand_name
+
+    def _truncate(text: str, budget: int) -> str:
+        t = re.sub(r"\s+", " ", text).strip()
+        if len(t) <= budget:
+            return t
+        return t[: max(1, budget - 1)].rstrip(" ：:，,。.;；—–-/(") + "…"
+
+    if explicit_title and explicit_title.strip():
+        clean_exp = re.sub(r"\s+", " ", explicit_title).strip()
+        if proj_tag and proj_tag.lower() not in clean_exp.lower():
+            prefix = f"[{proj_tag}] "
+            return prefix + _truncate(clean_exp, max(12, max_len - len(prefix)))
+        return _truncate(clean_exp, max_len)
+
+    # Pick the first meaningful line from `prompt`
+    candidate_line = ""
+    in_fence = False
+    for raw_line in (prompt or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence or line in ("---", "***"):
+            continue
+        if re.match(r"^[-*]\s*\*\*(?:Job ID|Caller|Mode|Workdir|Result File)\*\*", line, re.IGNORECASE):
+            continue
+        cleaned = _clean_title_fragment(line, workdir=workdir)
+        if cleaned:
+            candidate_line = cleaned
+            break
+
+    if not candidate_line:
+        candidate_line = _clean_title_fragment(prompt, workdir=workdir)
+
+    # Prefer first sentence/clause if the opening line is a full paragraph
+    if candidate_line:
+        m_sent = re.split(r"[。！？\n]|(?<=[A-Za-z0-9])\.\s+", candidate_line, maxsplit=1)
+        if m_sent and m_sent[0].strip():
+            first_clause = m_sent[0].strip()
+            # Drop parenthetical instructions at end of first clause if long
+            if len(first_clause) > 24:
+                first_clause = re.sub(r"[（(][^）)]*[）)]\s*$", "", first_clause).strip() or first_clause
+            candidate_line = first_clause
+
+    if proj_tag:
+        if candidate_line and proj_tag.lower() in candidate_line.lower():
+            return _truncate(candidate_line, max_len)
+        prefix = f"[{proj_tag}] "
+        if candidate_line:
+            return prefix + _truncate(candidate_line, max(12, max_len - len(prefix)))
+        return f"[{proj_tag}] Delegated Task"
+
+    return _truncate(candidate_line, max_len) if candidate_line else "Delegated Task"
+
+
+def build_dispatch_prompt(
+    task_file: Path,
+    result_file: Path,
+    lang: str,
+    *,
+    title: Optional[str] = None,
+) -> str:
+    clean_title = re.sub(r"\s+", " ", (title or "")).strip()
     if lang == "zh":
-        return (
+        body = (
             f"请直接读取 `{task_file}` 并严格按其中要求执行，最终将完整结果及结尾完成标记写入 `{result_file}`。"
             "无需反问，直接执行。"
         )
-    return (
+        return f"{clean_title}\n\n{body}" if clean_title else body
+    body = (
         f"Read `{task_file}` and execute all instructions directly. "
         f"Write the complete report ending with the required completion marker to `{result_file}`. "
         "Do not ask clarifying questions; proceed immediately."
     )
+    return f"{clean_title}\n\n{body}" if clean_title else body
+
+
+# ---------------------------------------------------------------------------
+# Multi-Account Config, Runtime State, Per-Account Folder Cache & Priority Router
+# ---------------------------------------------------------------------------
+
+
+def _default_accounts_config() -> Dict[str, Any]:
+    return {
+        "default_account": None,
+        "quota_threshold": DEFAULT_QUOTA_THRESHOLD,
+        "auto_switch": False,
+        "auto_authorize_folders": False,
+        "prefer_highest_tier_when_idle": True,
+        "lazy_quota_check": True,
+        "accounts": {},
+    }
+
+
+def load_accounts_config(path: Optional[Path] = None) -> Dict[str, Any]:
+    cfg_path = path if path is not None else _resolve_accounts_config_file()
+    base = _default_accounts_config()
+    if not cfg_path.exists():
+        return base
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return base
+        for k in (
+            "default_account",
+            "quota_threshold",
+            "auto_switch",
+            "auto_authorize_folders",
+            "prefer_highest_tier_when_idle",
+            "lazy_quota_check",
+        ):
+            if k in raw:
+                base[k] = raw[k]
+        base["auto_authorize_folders"] = bool(base.get("auto_authorize_folders", False))
+        base["lazy_quota_check"] = bool(base.get("lazy_quota_check", True))
+        accts_raw = raw.get("accounts")
+        if isinstance(accts_raw, dict):
+            norm_accts: Dict[str, Dict[str, Any]] = {}
+            for em, info in accts_raw.items():
+                if isinstance(info, dict) and em:
+                    norm_accts[str(em).strip().lower()] = dict(info)
+            base["accounts"] = norm_accts
+    except Exception:
+        return _default_accounts_config()
+    return base
+
+
+def save_accounts_config(cfg: Dict[str, Any], path: Optional[Path] = None) -> Path:
+    cfg_path = path if path is not None else _resolve_accounts_config_file()
+    atomic_write_text(cfg_path, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+    return cfg_path
+
+
+def _default_accounts_state() -> Dict[str, Any]:
+    return {
+        "active_account": None,
+        "known_accounts": [],
+        "accounts": {},
+        "updated_at": 0.0,
+    }
+
+
+def load_accounts_state(path: Optional[Path] = None) -> Dict[str, Any]:
+    st_path = path if path is not None else _resolve_accounts_state_file()
+    base = _default_accounts_state()
+    if not st_path.exists():
+        return base
+    try:
+        raw = json.loads(st_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return base
+        base["active_account"] = (
+            str(raw["active_account"]).strip().lower() if raw.get("active_account") else None
+        )
+        known = raw.get("known_accounts")
+        if isinstance(known, list):
+            base["known_accounts"] = [str(x).strip().lower() for x in known if x]
+        accts = raw.get("accounts")
+        if isinstance(accts, dict):
+            norm_accts: Dict[str, Dict[str, Any]] = {}
+            for em, info in accts.items():
+                if isinstance(info, dict) and em:
+                    norm_accts[str(em).strip().lower()] = dict(info)
+            base["accounts"] = norm_accts
+        base["updated_at"] = float(raw.get("updated_at") or 0.0)
+    except Exception:
+        return _default_accounts_state()
+    return base
+
+
+def save_accounts_state(state: Dict[str, Any], path: Optional[Path] = None) -> Path:
+    st_path = path if path is not None else _resolve_accounts_state_file()
+    payload = dict(state)
+    payload["updated_at"] = round(time.time(), 3)
+    atomic_write_text(st_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    return st_path
+
+
+def update_accounts_state_observation(
+    *,
+    active_account: Optional[str] = None,
+    discovered_accounts: Optional[Sequence[str]] = None,
+    tier: Optional[str] = None,
+    tier_source: Optional[str] = None,
+    quota: Optional[Dict[str, Any]] = None,
+    cooldown_until: Optional[float] = None,
+    clear_cooldown: bool = False,
+    cooldown_reason: Optional[str] = None,
+    authorized_folders_count: Optional[int] = None,
+    folders_updated_at: Optional[float] = None,
+    state_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Passively merge live observations into `accounts_state.json` and persist atomically."""
+    state = load_accounts_state(state_path)
+    known: List[str] = list(state.get("known_accounts") or [])
+    accounts_map: Dict[str, Dict[str, Any]] = dict(state.get("accounts") or {})
+    entered_cooldown_iso: Optional[str] = None
+
+    if discovered_accounts:
+        for raw_em in discovered_accounts:
+            em = str(raw_em).strip().lower()
+            if em and em not in known:
+                known.append(em)
+            if em and em not in accounts_map:
+                accounts_map[em] = {"email": em, "tier": "unknown", "tier_source": "unknown"}
+
+    act_em = str(active_account).strip().lower() if active_account else None
+    if act_em:
+        state["active_account"] = act_em
+        if act_em not in known:
+            known.append(act_em)
+        rec = dict(accounts_map.get(act_em) or {"email": act_em, "tier": "unknown", "tier_source": "unknown"})
+        prev_cd = rec.get("cooldown_until")
+        rec["email"] = act_em
+        rec["last_seen_at"] = round(time.time(), 3)
+        if tier and (tier != "unknown" or not rec.get("tier") or rec.get("tier") == "unknown"):
+            rec["tier"] = tier
+            if tier_source:
+                rec["tier_source"] = tier_source
+        if quota is not None:
+            clean_q = {k: v for k, v in quota.items() if k not in ("active_account", "accounts")}
+            rec["quota"] = clean_q
+        if clear_cooldown:
+            rec.pop("cooldown_until", None)
+            rec.pop("cooldown_until_iso", None)
+            rec.pop("cooldown_reason", None)
+        if cooldown_until is not None:
+            cd_rounded = round(float(cooldown_until), 3)
+            cd_iso = datetime.fromtimestamp(float(cooldown_until), tz=timezone.utc).isoformat()
+            rec["cooldown_until"] = cd_rounded
+            rec["cooldown_until_iso"] = cd_iso
+            if cooldown_reason:
+                rec["cooldown_reason"] = cooldown_reason
+            if prev_cd != cd_rounded:
+                entered_cooldown_iso = cd_iso
+        if authorized_folders_count is not None:
+            rec["authorized_folders_count"] = int(authorized_folders_count)
+        if folders_updated_at is not None:
+            rec["folders_updated_at"] = round(float(folders_updated_at), 3)
+        accounts_map[act_em] = rec
+
+    state["known_accounts"] = known
+    state["accounts"] = accounts_map
+    save_accounts_state(state, state_path)
+    if act_em and entered_cooldown_iso:
+        _maybe_emit_peer_bus_event(
+            f"Account {act_em} entered quota cooldown ({cooldown_reason or 'quota_exhausted'}) "
+            f"until {entered_cooldown_iso}"
+        )
+    return state
+
+
+def _read_cached_folders(
+    account: Optional[str] = None,
+    *,
+    require_fresh: bool = False,
+    ttl_sec: float = FOLDERS_CACHE_TTL_SEC,
+) -> List[Dict[str, str]]:
+    """
+    Read cached Connected Folders from `folders_cache.json`.
+    Supports per-account `by_account[email]` isolation while remaining 100% backwards-compatible
+    with legacy v0.1.0/v0.2.0 flat cache files (`{"updated_at": ..., "folders": [...]}`).
+    """
+    cache_file = _resolve_folders_cache_file()
+    if not cache_file.exists():
+        return []
+    try:
+        cached = json.loads(cache_file.read_text(encoding="utf-8"))
+        if not isinstance(cached, dict):
+            return []
+        now = time.time()
+        by_acct = cached.get("by_account")
+        norm_acct = account.strip().lower() if account else None
+        if not norm_acct and isinstance(cached.get("active_account"), str):
+            norm_acct = cached["active_account"].strip().lower() or None
+
+        if norm_acct and isinstance(by_acct, dict):
+            entry = by_acct.get(norm_acct)
+            if isinstance(entry, dict):
+                if require_fresh and (now - float(entry.get("updated_at") or 0)) >= ttl_sec:
+                    return []
+                return list(entry.get("folders") or [])
+            # Account explicitly queried and not present in multi-account map -> do not leak another account's folders!
+            if account is not None and by_acct:
+                # Only fall back to legacy top-level folders if `by_account` was empty (pre-migration)
+                return []
+
+        # Legacy flat cache fallback (or no active account known yet)
+        if "folders" in cached and isinstance(cached["folders"], list):
+            if require_fresh and (now - float(cached.get("updated_at") or 0)) >= ttl_sec:
+                return []
+            return list(cached["folders"])
+    except Exception:
+        return []
+    return []
+
+
+def _read_all_cached_folders_by_account() -> Dict[str, List[Dict[str, str]]]:
+    """
+    Return a map `{email_lower: [folder_dict, ...]}` across all accounts cached in `folders_cache.json`
+    for O(1) workdir-aware account ranking without extra UI probes.
+    """
+    cache_file = _resolve_folders_cache_file()
+    if not cache_file.exists():
+        return {}
+    try:
+        cached = json.loads(cache_file.read_text(encoding="utf-8"))
+        if not isinstance(cached, dict):
+            return {}
+        out: Dict[str, List[Dict[str, str]]] = {}
+        by_acct = cached.get("by_account")
+        if isinstance(by_acct, dict):
+            for raw_em, entry in by_acct.items():
+                em = str(raw_em).strip().lower()
+                if em and isinstance(entry, dict) and isinstance(entry.get("folders"), list):
+                    out[em] = list(entry["folders"])
+        if not out and isinstance(cached.get("active_account"), str) and isinstance(cached.get("folders"), list):
+            act = cached["active_account"].strip().lower()
+            if act:
+                out[act] = list(cached["folders"])
+        return out
+    except Exception:
+        return {}
+
+
+def _write_cached_folders(clean: List[Dict[str, str]], account: Optional[str] = None) -> None:
+    """
+    Persist Connected Folders into `folders_cache.json` keyed by `by_account[email]`
+    AND atomically sync `authorized_folders_count` + `folders_updated_at` into `accounts_state.json`
+    so the dual ledgers never drift out of sync.
+    """
+    cache_file = _resolve_folders_cache_file()
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    now = round(time.time(), 3)
+    existing: Dict[str, Any] = {}
+    if cache_file.exists():
+        try:
+            loaded = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except Exception:
+            existing = {}
+
+    by_acct: Dict[str, Any] = dict(existing.get("by_account") or {})
+    st = load_accounts_state()
+    norm_acct = account.strip().lower() if account else None
+    if not norm_acct and st.get("active_account"):
+        norm_acct = str(st["active_account"]).strip().lower() or None
+
+    if norm_acct:
+        by_acct[norm_acct] = {
+            "updated_at": now,
+            "folders": clean,
+        }
+        existing["active_account"] = norm_acct
+
+    existing["by_account"] = by_acct
+    existing["updated_at"] = now
+    existing["folders"] = clean
+    atomic_write_text(cache_file, json.dumps(existing, ensure_ascii=False, indent=2) + "\n")
+
+    if norm_acct:
+        known: List[str] = list(st.get("known_accounts") or [])
+        accounts_map: Dict[str, Dict[str, Any]] = dict(st.get("accounts") or {})
+        if norm_acct not in known:
+            known.append(norm_acct)
+        rec = dict(accounts_map.get(norm_acct) or {"email": norm_acct, "tier": "unknown", "tier_source": "unknown"})
+        rec["email"] = norm_acct
+        rec["authorized_folders_count"] = len(clean)
+        rec["folders_updated_at"] = now
+        accounts_map[norm_acct] = rec
+        if not st.get("active_account"):
+            st["active_account"] = norm_acct
+        st["known_accounts"] = known
+        st["accounts"] = accounts_map
+        save_accounts_state(st)
+
+
+def max_quota_usage_pct(quota: Optional[Dict[str, Any]]) -> int:
+    if not isinstance(quota, dict):
+        return 0
+    vals = [
+        int(quota[k])
+        for k in ("current_used_pct", "weekly_used_pct")
+        if quota.get(k) is not None
+    ]
+    return max(vals) if vals else 0
+
+
+def is_quota_exhausted(quota: Optional[Dict[str, Any]], *, threshold: int = DEFAULT_QUOTA_THRESHOLD) -> bool:
+    """
+    Layer-1 silent-downgrade condition:
+    `(current_used_pct >= threshold OR weekly_used_pct >= threshold)`
+    AND `(credits_remaining is None OR credits_remaining == 0)`.
+    """
+    if not isinstance(quota, dict):
+        return False
+    cur = quota.get("current_used_pct")
+    wk = quota.get("weekly_used_pct")
+    hit_cur = cur is not None and int(cur) >= int(threshold)
+    hit_wk = wk is not None and int(wk) >= int(threshold)
+    if not (hit_cur or hit_wk):
+        return False
+    creds = quota.get("credits_remaining")
+    return creds is None or int(creds) <= 0
+
+
+def compute_cooldown_until(
+    quota: Optional[Dict[str, Any]],
+    *,
+    threshold: int = DEFAULT_QUOTA_THRESHOLD,
+    now_ts: Optional[float] = None,
+    fallback_sec: float = DEFAULT_COOLDOWN_FALLBACK_SEC,
+) -> float:
+    """
+    Compute `cooldown_until` epoch timestamp from the exhausted quota window's `resets_at_ts`
+    (falling back to `now + 60 min` when no future parsed timestamp is available).
+    """
+    ref_now = float(now_ts if now_ts is not None else time.time())
+    if isinstance(quota, dict):
+        candidates: List[float] = []
+        cur = quota.get("current_used_pct")
+        wk = quota.get("weekly_used_pct")
+        cur_ts = quota.get("current_resets_at_ts")
+        wk_ts = quota.get("weekly_resets_at_ts")
+        if cur is not None and int(cur) >= int(threshold) and cur_ts and float(cur_ts) > ref_now:
+            candidates.append(float(cur_ts))
+        if wk is not None and int(wk) >= int(threshold) and wk_ts and float(wk_ts) > ref_now:
+            candidates.append(float(wk_ts))
+        if candidates:
+            # If weekly limit hit, cooldown must last until weekly reset; if both hit, wait for the binding (max) reset
+            return max(candidates)
+        for ts_val in (cur_ts, wk_ts):
+            if ts_val and float(ts_val) > ref_now:
+                candidates.append(float(ts_val))
+        if candidates:
+            return min(candidates)
+    return round(ref_now + float(fallback_sec), 3)
+
+
+def resolve_effective_tier(
+    email: str,
+    *,
+    state: Dict[str, Any],
+    config: Dict[str, Any],
+) -> Tuple[str, str]:
+    norm = email.strip().lower()
+    cfg_entry = (config.get("accounts") or {}).get(norm) or {}
+    override_tier = cfg_entry.get("tier")
+    if isinstance(override_tier, str) and override_tier.strip().lower() in VALID_USER_TIERS:
+        return override_tier.strip().lower(), "override"
+    st_entry = (state.get("accounts") or {}).get(norm) or {}
+    st_tier = str(st_entry.get("tier") or "unknown").strip().lower()
+    if st_tier not in TIER_RANKS:
+        st_tier = "unknown"
+    return st_tier, str(st_entry.get("tier_source") or "unknown")
+
+
+def _is_exhausted_quota_reset_expired(
+    quota: Optional[Dict[str, Any]],
+    *,
+    threshold: int = DEFAULT_QUOTA_THRESHOLD,
+    now_ts: Optional[float] = None,
+) -> bool:
+    """
+    Return True when `quota` is exhausted at `threshold` AND all binding exhausted windows
+    have a known `resets_at_ts <= now_ts` (so the account should re-enter candidacy for live recheck).
+    """
+    if not isinstance(quota, dict) or not is_quota_exhausted(quota, threshold=threshold):
+        return False
+    ref_now = float(now_ts if now_ts is not None else time.time())
+    cur = quota.get("current_used_pct")
+    wk = quota.get("weekly_used_pct")
+    hit_cur = cur is not None and int(cur) >= int(threshold)
+    hit_wk = wk is not None and int(wk) >= int(threshold)
+    binding_ts: List[float] = []
+    if hit_cur:
+        cur_ts = quota.get("current_resets_at_ts")
+        if not cur_ts:
+            return False
+        binding_ts.append(float(cur_ts))
+    if hit_wk:
+        wk_ts = quota.get("weekly_resets_at_ts")
+        if not wk_ts:
+            return False
+        binding_ts.append(float(wk_ts))
+    return bool(binding_ts) and max(binding_ts) <= ref_now
+
+
+def rank_accounts(
+    emails: Sequence[str],
+    *,
+    state: Dict[str, Any],
+    config: Dict[str, Any],
+    quota_threshold: int = DEFAULT_QUOTA_THRESHOLD,
+    now_ts: Optional[float] = None,
+    required_paths: Sequence[Path] = (),
+    allow_home: bool = False,
+    folders_by_account: Optional[Dict[str, List[Dict[str, str]]]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Build enriched account records sorted strictly by canonical priority routing policy:
+      1. Tier rank: `ultra (0) > pro (1) > plus (2) > free (3) > unknown (4)`
+      2. Optional user integer `priority` in `accounts.json` (lower wins; default `100`)
+      3. Workdir folder coverage (when `required_paths` is non-empty):
+         `workdir_authorized is True (0) > None/unscanned (1) > False (2)`
+      4. Lower `max(current_used_pct, weekly_used_pct)`
+      5. Email alphabetical
+    Annotates each account with `workdir_authorized`, `in_cooldown`, `quota_exhausted`, `eligible`, and `routing_rank`.
+    """
+    ref_now = float(now_ts if now_ts is not None else time.time())
+    active_em = (state.get("active_account") or "").strip().lower() or None
+    cfg_accts = config.get("accounts") or {}
+    st_accts = state.get("accounts") or {}
+    norm_req_paths = [Path(p).resolve() for p in required_paths] if required_paths else []
+    folders_map: Dict[str, List[Dict[str, str]]] = {}
+    if norm_req_paths:
+        if folders_by_account is not None:
+            folders_map = {str(k).strip().lower(): list(v) for k, v in folders_by_account.items()}
+        else:
+            folders_map = _read_all_cached_folders_by_account()
+
+    unique_emails: List[str] = []
+    for raw in emails:
+        em = str(raw).strip().lower()
+        if em and em not in unique_emails:
+            unique_emails.append(em)
+
+    records: List[Dict[str, Any]] = []
+    for em in unique_emails:
+        tier, tier_src = resolve_effective_tier(em, state=state, config=config)
+        cfg_rec = cfg_accts.get(em) or {}
+        st_rec = st_accts.get(em) or {}
+        prio_raw = cfg_rec.get("priority")
+        priority = int(prio_raw) if prio_raw is not None else DEFAULT_USER_PRIORITY
+        quota = st_rec.get("quota") if isinstance(st_rec.get("quota"), dict) else None
+        usage_max = max_quota_usage_pct(quota)
+        cd_until = float(st_rec["cooldown_until"]) if st_rec.get("cooldown_until") else None
+        in_cd = bool(cd_until is not None and cd_until > ref_now)
+        cd_expired = bool(cd_until is not None and cd_until <= ref_now)
+        q_reset_expired = bool(
+            cd_until is None
+            and _is_exhausted_quota_reset_expired(quota, threshold=quota_threshold, now_ts=ref_now)
+        )
+        raw_q_exhausted = is_quota_exhausted(quota, threshold=quota_threshold)
+        needs_quota_recheck = bool(raw_q_exhausted and (cd_expired or q_reset_expired))
+        q_exhausted = bool(raw_q_exhausted and not needs_quota_recheck)
+        eligible = not in_cd and not q_exhausted
+
+        workdir_authorized: Optional[bool] = None
+        if norm_req_paths and em in folders_map:
+            acct_folders = folders_map[em]
+            try:
+                for rp in norm_req_paths:
+                    resolve_authorized_folder(rp, acct_folders, allow_home=allow_home)
+                workdir_authorized = True
+            except DelegateError:
+                workdir_authorized = False
+
+        # Earliest reset hint for diagnostics / ALL_ACCOUNTS_EXHAUSTED
+        reset_candidates: List[float] = []
+        if cd_until and cd_until > ref_now:
+            reset_candidates.append(cd_until)
+        if isinstance(quota, dict):
+            for tk in ("current_resets_at_ts", "weekly_resets_at_ts"):
+                tv = quota.get(tk)
+                if tv and float(tv) > ref_now:
+                    reset_candidates.append(float(tv))
+        next_reset_ts = min(reset_candidates) if reset_candidates else None
+        next_reset_iso = (
+            datetime.fromtimestamp(next_reset_ts, tz=timezone.utc).isoformat()
+            if next_reset_ts is not None
+            else None
+        )
+
+        records.append(
+            {
+                "email": em,
+                "active": em == active_em,
+                "tier": tier,
+                "tier_rank": TIER_RANKS.get(tier, 4),
+                "tier_source": tier_src,
+                "priority": priority,
+                "workdir_authorized": workdir_authorized,
+                "max_used_pct": usage_max,
+                "quota": quota,
+                "in_cooldown": in_cd,
+                "cooldown_until": cd_until if in_cd else None,
+                "cooldown_until_iso": st_rec.get("cooldown_until_iso") if in_cd else None,
+                "cooldown_reason": st_rec.get("cooldown_reason") if in_cd else None,
+                "quota_exhausted": q_exhausted,
+                "needs_quota_recheck": needs_quota_recheck,
+                "eligible": eligible,
+                "next_reset_at_ts": next_reset_ts,
+                "next_reset_at": next_reset_iso,
+                "authorized_folders_count": st_rec.get("authorized_folders_count"),
+                "folders_updated_at": st_rec.get("folders_updated_at"),
+            }
+        )
+
+    if norm_req_paths:
+        records.sort(
+            key=lambda r: (
+                r["tier_rank"],
+                r["priority"],
+                0 if r["workdir_authorized"] is True else (1 if r["workdir_authorized"] is None else 2),
+                r["max_used_pct"],
+                r["email"],
+            )
+        )
+    else:
+        records.sort(
+            key=lambda r: (
+                r["tier_rank"],
+                r["priority"],
+                r["max_used_pct"],
+                r["email"],
+            )
+        )
+    for idx, rec in enumerate(records, start=1):
+        rec["routing_rank"] = idx
+    return records
+
+
+def choose_account_for_dispatch(
+    ranked_accounts: Sequence[Dict[str, Any]],
+    *,
+    active_account: Optional[str],
+    requested_account: Optional[str],
+    has_active_tasks: bool,
+    prefer_highest_tier_when_idle: bool = True,
+    excluded_accounts: Optional[set[str]] = None,
+) -> Dict[str, Any]:
+    """
+    Pure routing decision function for `dispatch_task` (`--account <email|auto>`):
+      - Explicit `<email>`: validates presence and eligibility; returns target account.
+      - `"auto"`:
+        - Filters to `eligible` accounts not in `excluded_accounts`.
+        - If none remain -> raises `DelegateError(code="ALL_ACCOUNTS_EXHAUSTED")` with earliest `next_reset_at`
+          (NEVER silently falling back to an exhausted/downgraded weak account!).
+        - If `has_active_tasks` is True and `active_account` is among eligible accounts -> stays on `active_account`
+          safely without killing the running task.
+        - If idle (`not has_active_tasks`) and `prefer_highest_tier_when_idle` is True -> selects the highest-ranked
+          eligible account (`Ultra > Pro > Plus > Free`, e.g. switching `Pro -> Ultra` automatically!).
+        - If `prefer_highest_tier_when_idle` is False and `active_account` is eligible -> stays on `active_account`;
+          otherwise picks highest-ranked eligible account.
+    """
+    excluded = {e.strip().lower() for e in (excluded_accounts or set()) if e}
+    act_norm = active_account.strip().lower() if active_account else None
+    by_email = {r["email"]: r for r in ranked_accounts}
+
+    if requested_account and requested_account.strip().lower() != "auto":
+        want = requested_account.strip().lower()
+        if want not in by_email:
+            raise DelegateError(
+                f"Requested account '{want}' is not signed in to Gemini.app. "
+                f"Signed-in accounts: {', '.join(by_email.keys()) or 'none'}.",
+                code="ACCOUNT_NOT_FOUND",
+                details={"requested_account": want, "available_accounts": list(by_email.keys())},
+            )
+        rec = by_email[want]
+        if want in excluded or not rec["eligible"]:
+            raise DelegateError(
+                f"Requested account '{want}' ({rec['tier']}) has exhausted its quota or is in cooldown.",
+                code="QUOTA_EXHAUSTED",
+                details={
+                    "account": want,
+                    "tier": rec["tier"],
+                    "quota": rec.get("quota"),
+                    "cooldown_until": rec.get("cooldown_until"),
+                    "next_reset_at": rec.get("next_reset_at"),
+                },
+            )
+        return {
+            "target_account": want,
+            "requires_switch": bool(act_norm and want != act_norm),
+            "reason": "explicit_account",
+            "account_info": rec,
+        }
+
+    # Auto routing ("auto")
+    eligible_list = [r for r in ranked_accounts if r["eligible"] and r["email"] not in excluded]
+    if not eligible_list:
+        reset_pairs = [
+            (float(r["next_reset_at_ts"]), r["next_reset_at"], r["email"])
+            for r in ranked_accounts
+            if r.get("next_reset_at_ts") is not None
+        ]
+        reset_pairs.sort(key=lambda x: x[0])
+        earliest_iso = reset_pairs[0][1] if reset_pairs else None
+        earliest_ts = reset_pairs[0][0] if reset_pairs else None
+        earliest_acct = reset_pairs[0][2] if reset_pairs else None
+        raise DelegateError(
+            "All signed-in Gemini.app accounts have reached their quota threshold or are in cooldown. "
+            f"Refusing to run on a silently downgraded weak model. Earliest reset: {earliest_iso or 'unknown'}.",
+            code="ALL_ACCOUNTS_EXHAUSTED",
+            details={
+                "accounts": [
+                    {
+                        "email": r["email"],
+                        "tier": r["tier"],
+                        "max_used_pct": r["max_used_pct"],
+                        "in_cooldown": r["in_cooldown"],
+                        "next_reset_at": r["next_reset_at"],
+                    }
+                    for r in ranked_accounts
+                ],
+                "next_reset_at": earliest_iso,
+                "next_reset_at_ts": earliest_ts,
+                "next_reset_account": earliest_acct,
+            },
+        )
+
+    eligible_by_email = {r["email"]: r for r in eligible_list}
+    top = eligible_list[0]
+
+    if act_norm and act_norm in eligible_by_email:
+        cur_rec = eligible_by_email[act_norm]
+        if has_active_tasks:
+            return {
+                "target_account": act_norm,
+                "requires_switch": False,
+                "reason": "stay_on_busy_eligible_account",
+                "account_info": cur_rec,
+            }
+        if not prefer_highest_tier_when_idle:
+            return {
+                "target_account": act_norm,
+                "requires_switch": False,
+                "reason": "stay_on_current_eligible_account",
+                "account_info": cur_rec,
+            }
+
+    return {
+        "target_account": top["email"],
+        "requires_switch": bool(act_norm and top["email"] != act_norm),
+        "reason": "highest_priority_idle" if (act_norm and top["email"] != act_norm) else "already_highest_priority",
+        "account_info": top,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -445,6 +1582,31 @@ class CuaClient:
         win = pool[0]
         return int(win["pid"]), int(win["window_id"]), win
 
+    def get_window_screenshot_png(self, pid: int, window_id: int, *, timeout_ms: int = 5000) -> Optional[bytes]:
+        """Capture a background PNG screenshot of `window_id` via `cua-driver` without stealing focus."""
+        try:
+            res = self.call(
+                "get_window_state",
+                {
+                    "pid": pid,
+                    "window_id": window_id,
+                    "include_accessibility_tree": False,
+                    "include_screenshot": True,
+                    "screenshot_format": "png",
+                    "timeout_ms": timeout_ms,
+                },
+                timeout=max(10.0, timeout_ms / 1000.0 + 6.0),
+            )
+            if not isinstance(res, dict):
+                return None
+            b64 = res.get("screenshot_png_b64") or res.get("screenshot_b64") or res.get("screenshot")
+            if isinstance(b64, str) and b64.strip():
+                raw_b64 = b64.split(",", 1)[-1].strip()
+                return base64.b64decode(raw_b64)
+        except Exception:
+            return None
+        return None
+
     def get_elements(
         self,
         pid: int,
@@ -516,7 +1678,6 @@ class CuaClient:
         try:
             return self._call_with_optional_post_wait("click", args, post_action_wait=post_action_wait)
         except DelegateError as exc:
-            # macOS NSMenu popups frequently return -25204 from AXPress even though the menu opened cleanly.
             if allow_ax_25204 and "-25204" in str(exc):
                 return {"warning": "ax_25204_ignored"}
             raise
@@ -547,7 +1708,7 @@ class CuaClient:
 
 def _el_texts(el: Dict[str, Any]) -> Tuple[str, str, str, str]:
     return (
-        str(el.get("identifier") or ""),
+        str(el.get("identifier") or el.get("automation_id") or ""),
         str(el.get("label") or ""),
         str(el.get("description") or ""),
         str(el.get("title") or ""),
@@ -578,11 +1739,46 @@ def find_element(
     return None
 
 
+def find_all_elements(
+    elements: Iterable[Dict[str, Any]],
+    *,
+    roles: Optional[Tuple[str, ...]] = None,
+    ids: Tuple[str, ...] = (),
+    labels: Tuple[str, ...] = (),
+    help_contains: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    has_filters = bool(ids or labels or help_contains)
+    out: List[Dict[str, Any]] = []
+    for el in elements:
+        if roles and el.get("role") not in roles:
+            continue
+        if not has_filters:
+            out.append(el)
+            continue
+        eid, lbl, desc, title = _el_texts(el)
+        if ids and eid in ids:
+            out.append(el)
+            continue
+        if labels and any(x in labels for x in (lbl, desc, title)):
+            out.append(el)
+            continue
+        if help_contains and help_contains in str(el.get("help") or ""):
+            out.append(el)
+    return out
+
+
+def find_composer_element(elements: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    tas = [el for el in elements if el.get("role") == "AXTextArea"]
+    if not tas:
+        return None
+    for ta in tas:
+        _, lbl, desc, title = _el_texts(ta)
+        if native_ax.is_composer_textarea(desc or lbl, title):
+            return ta
+    return tas[-1]
+
+
 def find_folder_chip_button(elements: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """
-    Find either the initial '文件夹'/'Folders' button or an already-attached folder chip button
-    (which sits immediately after '移除'/'Remove').
-    """
     btn = find_element(elements, roles=("AXButton",), labels=FOLDER_BTN_LABELS)
     if btn:
         return btn
@@ -618,6 +1814,180 @@ def parse_folder_menu_items(elements: List[Dict[str, Any]]) -> List[Dict[str, An
     return items
 
 
+def parse_cua_account_menu_items(elements: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Parse `账号和设置` (`Account and settings`) `AXMenu` from a `cua-driver` element list.
+    First `@` `AXMenuItem` is `active_account`; subsequent `@` `AXMenuItem`s in nested submenu
+    give all signed-in accounts + tokens for switching.
+    """
+    if not find_element(elements, roles=("AXMenu",)):
+        return {"active_account": None, "accounts": [], "switch_tokens": {}, "settings_token": None}
+    active_email: Optional[str] = None
+    accounts: List[str] = []
+    switch_tokens: Dict[str, str] = {}
+    settings_token: Optional[str] = None
+
+    for el in elements:
+        if el.get("role") != "AXMenuItem" or el.get("enabled") is False:
+            continue
+        _, lbl, desc, title = _el_texts(el)
+        raw_t = (title or lbl or desc).strip()
+        tok = str(el.get("element_token") or "")
+        em = native_ax.extract_email_from_menu_title(raw_t)
+        if em:
+            if active_email is None:
+                active_email = em
+                if em not in accounts:
+                    accounts.append(em)
+            else:
+                if em not in accounts:
+                    accounts.append(em)
+                if tok:
+                    switch_tokens[em] = tok
+            continue
+        if raw_t in SETTINGS_MENU_TITLES or any(raw_t.lower() == s.lower() for s in SETTINGS_MENU_TITLES):
+            if tok and not settings_token:
+                settings_token = tok
+
+    return {
+        "active_account": active_email,
+        "accounts": accounts,
+        "switch_tokens": switch_tokens,
+        "settings_token": settings_token,
+    }
+
+
+def find_deep_research_menu_item(elements: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Locate `AXMenuItem(title="Deep Research")` inside an opened Attach (`⌘U`) `AXMenu`."""
+    if not find_element(elements, roles=("AXMenu",)):
+        return None
+    for el in elements:
+        if el.get("role") != "AXMenuItem" or el.get("enabled") is False:
+            continue
+        _, lbl, desc, title = _el_texts(el)
+        for raw in (title, lbl, desc):
+            first = raw.splitlines()[0].strip() if raw else ""
+            if first in DEEP_RESEARCH_MENU_TITLES or any(first.lower() == t.lower() for t in DEEP_RESEARCH_MENU_TITLES):
+                return el
+    return None
+
+
+def find_model_selector_button(elements: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    btn = find_element(elements, roles=("AXButton",), ids=MODEL_SELECTOR_IDS)
+    if btn:
+        return btn
+    for el in elements:
+        if el.get("role") != "AXButton":
+            continue
+        _, lbl, desc, title = _el_texts(el)
+        hlp = str(el.get("help") or "")
+        joined = f"{lbl} {desc} {title}".lower()
+        if "选择模型" in joined or "choose model" in joined or "⇧⌘]" in hlp or "下一个模型" in hlp or "next model" in hlp.lower():
+            return el
+    return None
+
+
+def is_cua_deep_research_active(elements: Sequence[Dict[str, Any]]) -> bool:
+    if find_element(elements, roles=("AXButton",), labels=REMOVE_TOOL_LABELS):
+        return True
+    ta = find_composer_element(elements)
+    if not ta:
+        return False
+    _, lbl, desc, title = _el_texts(ta)
+    ph = str(ta.get("placeholder") or "").strip()
+    return any(x in DEEP_RESEARCH_PLACEHOLDERS for x in (lbl, desc, title, ph))
+
+
+def detect_cua_composer_quota_banner(elements: Sequence[Dict[str, Any]]) -> Optional[str]:
+    texts: List[str] = []
+    for el in elements:
+        role = el.get("role")
+        if role not in ("AXStaticText", "AXButton"):
+            continue
+        eid, lbl, desc, title = _el_texts(el)
+        if eid.startswith(SIDEBAR_CONV_PREFIX):
+            continue
+        for raw in (str(el.get("value") or ""), lbl, desc, title):
+            if raw and raw.strip():
+                texts.append(raw.strip())
+    return native_ax.detect_composer_quota_banner(texts)
+
+
+def extract_cua_popover_buttons(
+    after_elements: Sequence[Dict[str, Any]],
+    *,
+    before_tokens: Optional[set[str]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Extract button records belonging to an opened `AXPopover` in `cua-driver` flat elements list.
+    Uses `depth` when available to stop cleanly at the popover subtree boundary (never bleeding
+    into subsequent toolbar/composer controls), falling back to token/label filtering on synthetic
+    snapshots without `depth`.
+    """
+    pop_indices = [idx for idx, el in enumerate(after_elements) if el.get("role") == "AXPopover"]
+    if not pop_indices:
+        return []
+    pop_idx = pop_indices[-1]
+    pop_el = after_elements[pop_idx]
+    pop_depth = pop_el.get("depth")
+    out: List[Dict[str, Any]] = []
+    skip_until_depth: Optional[int] = None
+    for el in after_elements[pop_idx + 1 :]:
+        el_depth = el.get("depth")
+        if pop_depth is not None and el_depth is not None:
+            if el_depth <= pop_depth:
+                break
+            if skip_until_depth is not None:
+                if el_depth <= skip_until_depth:
+                    skip_until_depth = None
+                else:
+                    continue
+            if el.get("role") == "AXPopover":
+                skip_until_depth = el_depth
+                continue
+        if el.get("role") != "AXButton":
+            continue
+        tok = str(el.get("element_token") or "")
+        if before_tokens and tok in before_tokens:
+            continue
+        eid, lbl, desc, title = _el_texts(el)
+        if eid in (
+            SIDEBAR_TOGGLE_IDS
+            + TASK_MODE_IDS
+            + ASK_MODE_IDS
+            + SEND_BTN_IDS
+            + STOP_BTN_IDS
+            + MODEL_SELECTOR_IDS
+            + COPY_RESPONSE_IDS
+            + ARTIFACT_OPEN_IDS
+        ) or eid.startswith(SIDEBAR_CONV_PREFIX):
+            continue
+        text_label = (desc or lbl or title).strip()
+        if not text_label:
+            continue
+        if text_label in (
+            NEW_CHAT_LABELS
+            + FOLDER_BTN_LABELS
+            + SEND_BTN_LABELS
+            + STOP_BTN_LABELS
+            + REMOVE_BTN_LABELS
+            + ATTACH_BTN_LABELS
+            + REMOVE_TOOL_LABELS
+        ):
+            continue
+        out.append(
+            {
+                "label": text_label,
+                "value": str(el.get("value") or "").strip(),
+                "help": str(el.get("help") or "").strip(),
+                "selected": bool(el.get("selected")),
+                "enabled": el.get("enabled") is not False,
+                "element_token": tok,
+            }
+        )
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Lock & Job ledger persistence
 # ---------------------------------------------------------------------------
@@ -625,8 +1995,9 @@ def parse_folder_menu_items(elements: List[Dict[str, Any]]) -> List[Dict[str, An
 
 @contextlib.contextmanager
 def dispatch_lock(timeout_sec: float = 60.0):
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    fh = LOCK_FILE.open("a+")
+    lock_path = _resolve_lock_file()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = lock_path.open("a+")
     deadline = time.monotonic() + timeout_sec
     acquired = False
     try:
@@ -638,7 +2009,7 @@ def dispatch_lock(timeout_sec: float = 60.0):
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     raise DelegateError(
-                        f"Timed out waiting {timeout_sec}s for Gemini.app dispatch lock ({LOCK_FILE}).",
+                        f"Timed out waiting {timeout_sec}s for Gemini.app dispatch lock ({lock_path}).",
                         code="LOCK_TIMEOUT",
                     )
                 time.sleep(0.25)
@@ -652,26 +2023,226 @@ def dispatch_lock(timeout_sec: float = 60.0):
         fh.close()
 
 
+def _write_switch_lease(
+    *,
+    from_account: Optional[str],
+    target_account: str,
+    ttl_sec: float = SWITCH_LEASE_TTL_SEC,
+    now_ts: Optional[float] = None,
+) -> Path:
+    """Write `switch.lease` atomically before triggering an app-restarting account switch."""
+    lease_path = _resolve_switch_lease_file()
+    ref_now = round(float(now_ts if now_ts is not None else time.time()), 3)
+    payload = {
+        "pid": os.getpid(),
+        "from_account": from_account.strip().lower() if from_account else None,
+        "target_account": target_account.strip().lower(),
+        "started_at": ref_now,
+        "expires_at": round(ref_now + float(ttl_sec), 3),
+    }
+    atomic_write_text(lease_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    return lease_path
+
+
+def _read_active_switch_lease(*, now_ts: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    """Return active unexpired `switch.lease` dict, lazily unlinking expired leases."""
+    lease_path = _resolve_switch_lease_file()
+    if not lease_path.exists():
+        return None
+    ref_now = float(now_ts if now_ts is not None else time.time())
+    try:
+        raw = json.loads(lease_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        exp = float(raw.get("expires_at") or 0.0)
+        if exp <= ref_now:
+            try:
+                lease_path.unlink()
+            except Exception:
+                pass
+            return None
+        return raw
+    except Exception:
+        return None
+
+
+def _clear_switch_lease() -> None:
+    lease_path = _resolve_switch_lease_file()
+    try:
+        if lease_path.exists():
+            lease_path.unlink()
+    except Exception:
+        pass
+
+
+def _find_gemini_window_waiting_lease(
+    cua: CuaClient,
+    *,
+    timeout_sec: float = 25.0,
+    poll_interval: float = 0.4,
+) -> Tuple[int, int, Dict[str, Any]]:
+    """
+    Locate the Gemini.app main window while tolerating concurrent app-restarting account switches.
+    If `switch.lease` is active during a transient `GEMINI_WINDOW_NOT_FOUND`, polls every
+    `poll_interval` until the restarted Gemini.app window re-appears.
+    """
+    deadline = time.monotonic() + max(0.1, float(timeout_sec))
+    saw_active_lease = _read_active_switch_lease() is not None
+    while True:
+        try:
+            return cua.find_gemini_window()
+        except DelegateError as exc:
+            if exc.code != "GEMINI_WINDOW_NOT_FOUND":
+                raise
+            if _read_active_switch_lease() is not None:
+                saw_active_lease = True
+            if saw_active_lease and time.monotonic() < deadline:
+                time.sleep(min(poll_interval, max(0.01, deadline - time.monotonic())))
+                continue
+            raise
+
+
+def _load_raw_in_flight_map() -> Dict[str, Dict[str, Any]]:
+    inf_path = _resolve_in_flight_file()
+    if not inf_path.exists():
+        return {}
+    try:
+        raw = json.loads(inf_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {}
+        jobs = raw.get("jobs")
+        if isinstance(jobs, dict):
+            return {str(k): dict(v) for k, v in jobs.items() if k and isinstance(v, dict)}
+    except Exception:
+        return {}
+    return {}
+
+
+def _save_raw_in_flight_map(jobs_map: Dict[str, Dict[str, Any]]) -> Path:
+    inf_path = _resolve_in_flight_file()
+    payload = {
+        "updated_at": round(time.time(), 3),
+        "jobs": jobs_map,
+    }
+    atomic_write_text(inf_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    return inf_path
+
+
+def _load_active_in_flight_jobs(
+    *,
+    account: Optional[str] = None,
+    now_ts: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Load active in-flight jobs from `in_flight.json`, lazily pruning entries whose
+    `result_file` already contains `sentinel` or whose age exceeds `IN_FLIGHT_STALE_SEC` (7200s).
+    """
+    jobs_map = _load_raw_in_flight_map()
+    if not jobs_map:
+        return []
+    ref_now = float(now_ts if now_ts is not None else time.time())
+    kept: Dict[str, Dict[str, Any]] = {}
+    dirty = False
+
+    for jid, rec in jobs_map.items():
+        started_at = float(rec.get("started_at") or 0.0)
+        if started_at > 0 and (ref_now - started_at) > IN_FLIGHT_STALE_SEC:
+            dirty = True
+            continue
+        res_raw = rec.get("result_file")
+        sentinel = str(rec.get("sentinel") or "")
+        if res_raw and sentinel:
+            res_path = Path(str(res_raw))
+            try:
+                if res_path.is_file():
+                    txt = res_path.read_text(encoding="utf-8", errors="replace")
+                    if sentinel in txt:
+                        dirty = True
+                        continue
+            except Exception:
+                pass
+        kept[jid] = rec
+
+    if dirty:
+        _save_raw_in_flight_map(kept)
+
+    norm_acct = account.strip().lower() if account else None
+    out: List[Dict[str, Any]] = []
+    for rec in kept.values():
+        rec_acct = str(rec.get("account") or "").strip().lower() or None
+        if norm_acct is not None and rec_acct is not None and rec_acct != norm_acct:
+            continue
+        out.append(rec)
+    out.sort(key=lambda r: float(r.get("started_at") or 0.0))
+    return out
+
+
+def _register_in_flight_job(
+    *,
+    job_id: str,
+    account: Optional[str],
+    mode: str,
+    caller: str,
+    workdir: str,
+    result_file: str,
+    sentinel: str,
+    title: Optional[str] = None,
+    started_at: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Atomically register a newly dispatched job in shared `in_flight.json`."""
+    # Trigger lazy pruning first
+    _load_active_in_flight_jobs()
+    jobs_map = _load_raw_in_flight_map()
+    rec: Dict[str, Any] = {
+        "job_id": job_id,
+        "account": account.strip().lower() if account else None,
+        "mode": mode,
+        "caller": caller,
+        "workdir": workdir,
+        "result_file": result_file,
+        "sentinel": sentinel,
+        "started_at": round(float(started_at if started_at is not None else time.time()), 3),
+    }
+    if title:
+        rec["title"] = title
+    jobs_map[job_id] = rec
+    _save_raw_in_flight_map(jobs_map)
+    return rec
+
+
+def _prune_in_flight_job(job_id: str) -> bool:
+    """Remove `job_id` from shared `in_flight.json` upon completion or timeout."""
+    inf_path = _resolve_in_flight_file()
+    if not inf_path.exists():
+        return False
+    jobs_map = _load_raw_in_flight_map()
+    if job_id not in jobs_map:
+        return False
+    jobs_map.pop(job_id, None)
+    _save_raw_in_flight_map(jobs_map)
+    return True
+
+
 def save_job(meta: Dict[str, Any]) -> Path:
-    JOBS_DIR.mkdir(parents=True, exist_ok=True)
-    path = JOBS_DIR / f"{meta['job_id']}.json"
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    jobs_dir = _resolve_jobs_dir()
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    path = jobs_dir / f"{meta['job_id']}.json"
+    atomic_write_text(path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
     return path
 
 
 def load_job(job_id: str) -> Dict[str, Any]:
-    path = JOBS_DIR / f"{job_id}.json"
+    path = _resolve_jobs_dir() / f"{job_id}.json"
     if not path.exists():
         raise DelegateError(f"Unknown job_id: {job_id}", code="JOB_NOT_FOUND")
     return json.loads(path.read_text(encoding="utf-8"))
 
 
 def list_all_jobs(limit: int = 20) -> List[Dict[str, Any]]:
-    if not JOBS_DIR.exists():
+    jobs_dir = _resolve_jobs_dir()
+    if not jobs_dir.exists():
         return []
-    files = sorted(JOBS_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    files = sorted(jobs_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
     out: List[Dict[str, Any]] = []
     for p in files[:limit]:
         try:
@@ -679,24 +2250,6 @@ def list_all_jobs(limit: int = 20) -> List[Dict[str, Any]]:
         except Exception:
             continue
     return out
-
-
-def _read_cached_folders() -> List[Dict[str, str]]:
-    if not FOLDERS_CACHE_FILE.exists():
-        return []
-    try:
-        cached = json.loads(FOLDERS_CACHE_FILE.read_text(encoding="utf-8"))
-        return cached.get("folders", [])
-    except Exception:
-        return []
-
-
-def _write_cached_folders(clean: List[Dict[str, str]]) -> None:
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    FOLDERS_CACHE_FILE.write_text(
-        json.dumps({"updated_at": time.time(), "folders": clean}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -722,6 +2275,8 @@ def _make_native_session(pid: int) -> native_ax.NativeGeminiSession:
         new_chat_labels=NEW_CHAT_LABELS,
         task_mode_ids=TASK_MODE_IDS,
         task_mode_labels=TASK_MODE_LABELS,
+        ask_mode_ids=ASK_MODE_IDS,
+        ask_mode_labels=ASK_MODE_LABELS,
         folder_btn_labels=FOLDER_BTN_LABELS,
         send_btn_ids=SEND_BTN_IDS,
         send_btn_labels=SEND_BTN_LABELS,
@@ -731,13 +2286,25 @@ def _make_native_session(pid: int) -> native_ax.NativeGeminiSession:
     )
 
 
-def _map_native_runtime_error(exc: RuntimeError) -> DelegateError:
+def _map_native_runtime_error(exc: RuntimeError, *, requested_model: Optional[str] = None) -> DelegateError:
     raw = str(exc)
+    if raw == "TASK_MODE_UPGRADE_REQUIRED":
+        return DelegateError(
+            "Current Gemini.app account is on the Free tier ('Upgrade to assign tasks'). "
+            "Switch to a Pro / Ultra / Plus account or use --mode ask.",
+            code="QUOTA_EXHAUSTED",
+            details={"reason": "free_tier_task_mode_upgrade_required"},
+        )
     if raw == "TASK_MODE_BTN_MISSING":
         return DelegateError(
             "Could not find Task Mode button ('任务' / 'Task') on the new conversation screen. "
             "Verify your Google account & region support Gemini Mac app Task Mode.",
             code="TASK_MODE_BTN_MISSING",
+        )
+    if raw == "ASK_MODE_BTN_MISSING":
+        return DelegateError(
+            "Could not find Ask Mode button ('对话' / 'Ask' / 'Chat') on the new conversation screen.",
+            code="ASK_MODE_BTN_MISSING",
         )
     if raw == "FOLDER_BTN_MISSING":
         return DelegateError(
@@ -748,6 +2315,145 @@ def _map_native_runtime_error(exc: RuntimeError) -> DelegateError:
         return DelegateError("Lost folder chip button while attaching folder.", code="FOLDER_CHIP_MISSING")
     if raw == "FOLDER_MENU_EMPTY":
         return DelegateError("Could not read Connected Folders menu items from Gemini.app.", code="FOLDER_MENU_EMPTY")
+    if raw == "ATTACH_BTN_MISSING":
+        return DelegateError("Could not find Attach ('附加' / 'Attach', ⌘U) button.", code="ATTACH_BTN_MISSING")
+    if raw == "DEEP_RESEARCH_TOOL_MISSING":
+        return DelegateError(
+            "Could not activate Deep Research tool from Attach -> More tools -> Deep Research.",
+            code="DEEP_RESEARCH_TOOL_MISSING",
+        )
+    if raw in ("ACCOUNT_MENU_BTN_MISSING", "ACCOUNT_MENU_EMPTY"):
+        return DelegateError(
+            "Could not open '账号和设置' ('Account and settings') menu in Gemini.app sidebar.",
+            code=raw,
+        )
+    if raw.startswith("ACCOUNT_NOT_FOUND:"):
+        avail_str = raw.split(":", 1)[1]
+        avail = [x for x in avail_str.split(",") if x]
+        return DelegateError(
+            f"Target account is not signed in to Gemini.app. Signed-in accounts: {', '.join(avail) or 'none'}.",
+            code="ACCOUNT_NOT_FOUND",
+            details={"available_accounts": avail},
+        )
+    if raw in (
+        "SETTINGS_MENU_ITEM_MISSING",
+        "SETTINGS_WINDOW_MISSING",
+        "SETTINGS_OUTLINE_MISSING",
+        "USAGE_LIMITS_ROW_MISSING",
+    ):
+        return DelegateError(
+            f"Could not navigate Settings -> Usage limits ('用量限额') in Gemini.app ({raw}).",
+            code=raw,
+        )
+    if raw in ("MODEL_SELECTOR_MISSING", "MODEL_POPOVER_MISSING"):
+        return DelegateError(
+            "Could not open model selector ('tab_stop_model_selector') popover in Gemini.app.",
+            code=raw,
+        )
+    if raw.startswith("MODEL_NOT_AVAILABLE:"):
+        avail_str = raw.split(":", 1)[1]
+        avail = [x for x in avail_str.split(",") if x]
+        return DelegateError(
+            f"Requested model '{requested_model or ''}' is not available in this mode. "
+            f"Available models: {', '.join(avail) or 'none'}.",
+            code="MODEL_NOT_AVAILABLE",
+            details={"requested_model": requested_model, "available_models": avail},
+        )
+    if raw.startswith("MODEL_QUOTA_EXHAUSTED:"):
+        parts = raw.split(":", 2)
+        m_key = parts[1] if len(parts) > 1 else (requested_model or "")
+        m_detail = parts[2] if len(parts) > 2 else ""
+        return DelegateError(
+            f"Model '{m_key}' has reached its usage limit or was rejected by Gemini.app ({m_detail}). "
+            "Blocking silent downgrade to a weaker model.",
+            code="MODEL_QUOTA_EXHAUSTED",
+            details={"requested_model": requested_model or m_key, "model": m_key, "reason": m_detail},
+        )
+    if raw in ("THINKING_LEVEL_UNSUPPORTED", "THINKING_POPOVER_MISSING"):
+        return DelegateError(
+            "Thinking level selection is not supported for the current mode or model in Gemini.app.",
+            code="THINKING_LEVEL_UNSUPPORTED",
+        )
+    if raw.startswith("FOLDER_PATH_NOT_FOUND:"):
+        p_str = raw.split(":", 1)[1]
+        return DelegateError(
+            f"Folder path does not exist: {p_str}",
+            code="FOLDER_PATH_NOT_FOUND",
+            details={"target_path": p_str},
+        )
+    if raw.startswith("FOLDER_PATH_NOT_DIR:"):
+        p_str = raw.split(":", 1)[1]
+        return DelegateError(
+            f"Target path is not a directory: {p_str}",
+            code="FOLDER_PATH_NOT_DIR",
+            details={"target_path": p_str},
+        )
+    if raw.startswith("ROOT_MOUNT_REFUSED:"):
+        p_str = raw.split(":", 1)[1] or "/"
+        return DelegateError(
+            "Refusing to authorize filesystem root '/'. Choose a narrower project or workspace folder.",
+            code="ROOT_MOUNT_REFUSED",
+            details={"target_path": p_str},
+        )
+    if raw.startswith("HOME_MOUNT_REFUSED:"):
+        p_str = raw.split(":", 1)[1]
+        return DelegateError(
+            f"Refusing to authorize entire home directory '{p_str}' by default. "
+            "Authorize a narrower subdirectory (e.g. ~/dev or ~/Documents) or pass --allow-home explicitly.",
+            code="HOME_MOUNT_REFUSED",
+            details={"target_path": p_str},
+        )
+    if raw.startswith("FOLDER_HIDDEN_IN_OPEN_PANEL:"):
+        parts = raw.split(":", 2)
+        seg = parts[1] if len(parts) > 1 else ""
+        p_str = parts[2] if len(parts) > 2 else ""
+        return DelegateError(
+            f"Hidden directory segment '{seg}' in '{p_str}' is not visible in NSOpenPanel ListView. "
+            "Authorize its visible parent folder instead.",
+            code="FOLDER_HIDDEN_IN_OPEN_PANEL",
+            details={"segment": seg, "target_path": p_str},
+        )
+    if raw.startswith("FOLDER_AUTHORIZE_UNVERIFIED:"):
+        p_str = raw.split(":", 1)[1]
+        return DelegateError(
+            f"Confirmed NSOpenPanel for '{p_str}', but it did not appear in Gemini.app Connected Folders.",
+            code="FOLDER_AUTHORIZE_UNVERIFIED",
+            details={"target_path": p_str},
+        )
+    if raw.startswith("FOLDER_NOT_ALLOWED_BY_GEMINI:"):
+        p_str = raw.split(":", 1)[1]
+        return DelegateError(
+            f"Gemini.app refused access to folder '{p_str}' (restricted or unsupported location).",
+            code="FOLDER_NOT_ALLOWED_BY_GEMINI",
+            details={"target_path": p_str},
+        )
+    if raw.startswith("FOLDER_AUTHORIZE_PATH_MISMATCH:"):
+        p_str = raw.split(":", 1)[1]
+        return DelegateError(
+            f"Gemini.app folder consent dialog displayed a different folder than requested ('{p_str}'). Cancelled for safety.",
+            code="FOLDER_AUTHORIZE_PATH_MISMATCH",
+            details={"target_path": p_str},
+        )
+    if raw.startswith("FOLDER_ALLOW_PRESS_FAILED:") or raw.startswith("FOLDER_ALLOW_SHEET_STUCK:"):
+        code_part, detail_part = raw.split(":", 1)
+        return DelegateError(
+            f"Failed to confirm Gemini.app folder access consent dialog ({raw}).",
+            code=code_part,
+            details={"detail": detail_part},
+        )
+    if raw == "ADD_FOLDER_MENU_ITEM_MISSING":
+        return DelegateError(
+            "Could not find 'Add new folder...' ('添加新文件夹…') item in Connected Folders menu.",
+            code="ADD_FOLDER_MENU_ITEM_MISSING",
+        )
+    if raw.startswith("OPEN_PANEL_"):
+        op_code = raw.split(":", 1)[0]
+        op_detail = raw.split(":", 1)[1] if ":" in raw else ""
+        return DelegateError(
+            f"NSOpenPanel pure-AX folder navigation failed ({raw}).",
+            code=op_code,
+            details={"detail": op_detail} if op_detail else {},
+        )
     if raw.startswith("EXTRA_FOLDER_MISSING:"):
         return DelegateError(
             f"Extra folder disappeared from menu: {raw.split(':', 1)[1]}",
@@ -759,7 +2465,7 @@ def _map_native_runtime_error(exc: RuntimeError) -> DelegateError:
             code="FOLDER_MOUNT_UNVERIFIED",
         )
     if raw == "TEXTAREA_MISSING":
-        return DelegateError("Could not find Task Mode AXTextArea input box.", code="TEXTAREA_MISSING")
+        return DelegateError("Could not find composer AXTextArea input box.", code="TEXTAREA_MISSING")
     if raw == "SEND_BTN_MISSING":
         return DelegateError("Inserted prompt, but submit button did not appear.", code="SEND_BTN_MISSING")
     return DelegateError(f"Native Accessibility dispatch failed: {raw}", code="NATIVE_AX_FAILED")
@@ -779,7 +2485,6 @@ def _dismiss_open_menu_if_any(
     *,
     existing_elements: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
-    """Dismiss any open AXMenu without walking the 500+ item application AXMenuBar."""
     try:
         if existing_elements is not None:
             menu = find_element(existing_elements, roles=("AXMenu",))
@@ -808,14 +2513,1069 @@ def _dismiss_open_menu_if_any(
         pass
 
 
-def _prepare_new_task_view(cua: CuaClient, pid: int, window_id: int) -> Tuple[bool, List[Dict[str, Any]]]:
-    """
-    Open a brand-new Task Mode conversation with sidebar collapsed (~28 AX nodes).
-    Returns `(sidebar_was_open, elements_after_task_mode)`.
+def _dismiss_open_popover_if_any(
+    cua: CuaClient,
+    pid: int,
+    window_id: int,
+    *,
+    existing_elements: Optional[List[Dict[str, Any]]] = None,
+) -> None:
+    try:
+        els = (
+            existing_elements
+            if existing_elements is not None
+            else cua.get_elements(pid, window_id, max_depth=16, max_elements=500, timeout_ms=3000)["elements"]
+        )
+        pops = [e for e in els if e.get("role") == "AXPopover"]
+        if not pops:
+            return
+        for pop in reversed(pops):
+            cua.click_token(pid, window_id, pop["element_token"], action="AXCancel", post_action_wait="none")
+        time.sleep(0.12)
+        els2 = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=3000)["elements"]
+        if any(e.get("role") == "AXPopover" for e in els2):
+            msel = find_model_selector_button(els2)
+            if msel:
+                cua.click_token(pid, window_id, msel["element_token"], post_action_wait="none")
+                time.sleep(0.12)
+    except Exception:
+        pass
 
-    Avoids `query="..."` on `get_window_state`, which expands the entire 500+ node
-    application AXMenuBar and adds ~0.6-1.5s per read.
+
+def _cua_list_sidebar_conversations(elements: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    for el in elements:
+        if el.get("role") != "AXButton":
+            continue
+        eid, lbl, desc, title = _el_texts(el)
+        if not eid.startswith(SIDEBAR_CONV_PREFIX):
+            continue
+        conv_id = eid[len(SIDEBAR_CONV_PREFIX) :]
+        text = desc or lbl or title
+        rows.append(
+            {
+                "conversation_id": conv_id,
+                "identifier": eid,
+                "description": text,
+                "selected": bool(el.get("selected")),
+                "in_progress": any(sfx in text for sfx in native_ax.IN_PROGRESS_SUFFIXES),
+                "element_token": el.get("element_token"),
+            }
+        )
+    return rows
+
+
+def _cua_ensure_sidebar_open(cua: CuaClient, pid: int, window_id: int) -> Tuple[bool, List[Dict[str, Any]]]:
+    st = cua.get_elements(pid, window_id, max_depth=14, max_elements=800, timeout_ms=4000)
+    els = st["elements"]
+    if find_element(els, roles=("AXButton", "AXMenuButton"), labels=NEW_CHAT_LABELS + ACCOUNT_MENU_BTN_LABELS):
+        return False, els
+    sb = find_element(els, roles=("AXButton",), ids=SIDEBAR_TOGGLE_IDS, labels=SIDEBAR_TOGGLE_LABELS)
+    if not sb:
+        raise DelegateError("Could not locate Gemini.app sidebar toggle button.", code="UI_ELEMENT_MISSING")
+    cua.click_token(pid, window_id, sb["element_token"], post_action_wait="none")
+    time.sleep(0.25)
+    st2 = cua.get_elements(pid, window_id, max_depth=14, max_elements=800, timeout_ms=4000)
+    return True, st2["elements"]
+
+
+def _cua_inspect_active_tasks(cua: CuaClient, pid: int, window_id: int) -> Dict[str, Any]:
+    we_opened, els = _cua_ensure_sidebar_open(cua, pid, window_id)
+    try:
+        has_stop = find_element(els, roles=("AXButton",), ids=STOP_BTN_IDS, labels=STOP_BTN_LABELS) is not None
+        rows = _cua_list_sidebar_conversations(els)
+        active_convs = [
+            {
+                "conversation_id": r["conversation_id"],
+                "description": r["description"],
+                "selected": r["selected"],
+            }
+            for r in rows
+            if r.get("in_progress")
+        ]
+        return {
+            "has_active_task": bool(has_stop or active_convs),
+            "has_stop_button": has_stop,
+            "active_conversations": active_convs,
+            "total_visible_conversations": len(rows),
+        }
+    finally:
+        _restore_sidebar(cua, pid, window_id, not we_opened)
+
+
+def _cua_discover_accounts_unlocked(cua: CuaClient, pid: int, window_id: int) -> Dict[str, Any]:
+    we_opened, els = _cua_ensure_sidebar_open(cua, pid, window_id)
+    try:
+        acct_btn = find_element(els, roles=("AXMenuButton", "AXButton"), labels=ACCOUNT_MENU_BTN_LABELS)
+        if not acct_btn:
+            raise DelegateError(
+                "Could not open '账号和设置' ('Account and settings') menu in Gemini.app sidebar.",
+                code="ACCOUNT_MENU_BTN_MISSING",
+            )
+        cua.click_token(pid, window_id, acct_btn["element_token"], allow_ax_25204=True, post_action_wait="none")
+        time.sleep(0.25)
+        menu_st = cua.get_elements(pid, window_id, max_depth=16, max_elements=MENU_READ_MAX_ELEMENTS, timeout_ms=5000)
+        parsed = parse_cua_account_menu_items(menu_st["elements"])
+        _dismiss_open_menu_if_any(cua, pid, window_id, existing_elements=menu_st["elements"])
+        return {
+            "active_account": parsed["active_account"],
+            "accounts": parsed["accounts"],
+        }
+    finally:
+        _dismiss_open_menu_if_any(cua, pid, window_id)
+        _restore_sidebar(cua, pid, window_id, not we_opened)
+
+
+def _inspect_active_tasks_unlocked(
+    cua: CuaClient,
+    pid: int,
+    window_id: int,
+    win_info: Dict[str, Any],
+    *,
+    active_account: Optional[str] = None,
+) -> Dict[str, Any]:
+    ui_res: Optional[Dict[str, Any]] = None
+    if _can_use_native_ax(win_info):
+        try:
+            with _make_native_session(pid) as nax:
+                ui_res = nax.inspect_active_tasks()
+        except native_ax.NativeAXUnavailable:
+            ui_res = None
+    if ui_res is None:
+        ui_res = _cua_inspect_active_tasks(cua, pid, window_id)
+
+    eff_acct = (active_account or load_accounts_state().get("active_account") or "").strip().lower() or None
+    in_flight = _load_active_in_flight_jobs(account=eff_acct)
+    merged = dict(ui_res)
+    merged["in_flight_jobs"] = in_flight
+    merged["has_in_flight_jobs"] = bool(in_flight)
+    merged["has_active_task"] = bool(merged.get("has_active_task") or in_flight)
+    return merged
+
+
+def _discover_accounts_unlocked(
+    cua: CuaClient,
+    pid: int,
+    window_id: int,
+    win_info: Dict[str, Any],
+) -> Dict[str, Any]:
+    if _can_use_native_ax(win_info):
+        try:
+            with _make_native_session(pid) as nax:
+                return nax.discover_accounts()
+        except native_ax.NativeAXUnavailable:
+            pass
+        except RuntimeError as exc:
+            raise _map_native_runtime_error(exc) from exc
+    return _cua_discover_accounts_unlocked(cua, pid, window_id)
+
+
+def _detect_active_account_tier_unlocked(
+    cua: CuaClient,
+    pid: int,
+    window_id: int,
+    win_info: Dict[str, Any],
+    *,
+    active_email: Optional[str],
+    config: Dict[str, Any],
+    extra_ax_texts: Sequence[str] = (),
+    allow_ocr: bool = True,
+) -> Tuple[str, str, str]:
     """
+    Run the 4-stage zero-config tier cascade (`override -> ax -> vision_ocr -> upgrade_banner -> unknown`)
+    for the currently active Gemini.app account. Returns `(tier, tier_source, ocr_raw_text)`.
+    """
+    override_tier: Optional[str] = None
+    if active_email:
+        cfg_rec = (config.get("accounts") or {}).get(active_email.strip().lower()) or {}
+        if isinstance(cfg_rec.get("tier"), str):
+            override_tier = cfg_rec["tier"]
+            if override_tier.strip().lower() in VALID_USER_TIERS:
+                return override_tier.strip().lower(), "override", ""
+
+    ax_texts: List[str] = list(extra_ax_texts)
+    has_upgrade = False
+    we_opened_sb = False
+    nax_used = False
+
+    if _can_use_native_ax(win_info):
+        try:
+            with _make_native_session(pid) as nax:
+                nax_used = True
+                sig = nax.collect_window_tier_signals()
+                ax_texts.extend(sig["ax_texts"])
+                has_upgrade = bool(sig["has_upgrade_banner"])
+                tier_fast, src_fast = native_ax.detect_tier_from_signals(
+                    user_override=override_tier,
+                    ax_texts=ax_texts,
+                    ocr_text="",
+                    has_upgrade_banner=False,
+                )
+                if tier_fast != "unknown":
+                    return tier_fast, src_fast, ""
+                if allow_ocr:
+                    # Sidebar must be open so the bottom-left Ultra/Pro/Plus pill is visible in window screenshot!
+                    we_opened_sb = nax.ensure_sidebar_open()
+                    if we_opened_sb:
+                        time.sleep(0.18)
+                    try:
+                        png = cua.get_window_screenshot_png(pid, window_id)
+                        ocr_txt = native_ax.run_vision_ocr_on_bottom_left_png(png) if png else ""
+                    finally:
+                        nax.restore_sidebar(we_opened_sb)
+                    tier_res, src_res = native_ax.detect_tier_from_signals(
+                        user_override=override_tier,
+                        ax_texts=ax_texts,
+                        ocr_text=ocr_txt,
+                        has_upgrade_banner=has_upgrade,
+                    )
+                    return tier_res, src_res, ocr_txt
+        except native_ax.NativeAXUnavailable:
+            nax_used = False
+
+    if not nax_used:
+        we_opened_cua, els = _cua_ensure_sidebar_open(cua, pid, window_id)
+        try:
+            for el in els:
+                if el.get("role") in ("AXStaticText", "AXButton", "AXMenuButton"):
+                    for txt in _el_texts(el)[1:] + (str(el.get("value") or ""),):
+                        if txt and txt.strip():
+                            ax_texts.append(txt.strip())
+            ocr_txt = ""
+            if allow_ocr:
+                if we_opened_cua:
+                    time.sleep(0.2)
+                png = cua.get_window_screenshot_png(pid, window_id)
+                ocr_txt = native_ax.run_vision_ocr_on_bottom_left_png(png) if png else ""
+            tier_res, src_res = native_ax.detect_tier_from_signals(
+                user_override=override_tier,
+                ax_texts=ax_texts,
+                ocr_text=ocr_txt,
+                has_upgrade_banner=has_upgrade,
+            )
+            return tier_res, src_res, ocr_txt
+        finally:
+            _restore_sidebar(cua, pid, window_id, not we_opened_cua)
+
+    tier_final, src_final = native_ax.detect_tier_from_signals(
+        user_override=override_tier,
+        ax_texts=ax_texts,
+        ocr_text="",
+        has_upgrade_banner=has_upgrade,
+    )
+    return tier_final, src_final, ""
+
+
+def _read_usage_limits_unlocked(
+    cua: CuaClient,
+    pid: int,
+    window_id: int,
+    win_info: Dict[str, Any],
+    *,
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
+    """Read live `Settings → 用量限额` (`Usage limits`) for the active account."""
+    if _can_use_native_ax(win_info):
+        try:
+            with _make_native_session(pid) as nax:
+                return nax.read_usage_limits(force_refresh=force_refresh)
+        except native_ax.NativeAXUnavailable:
+            pass
+        except RuntimeError as exc:
+            raise _map_native_runtime_error(exc) from exc
+
+    # CUA fallback for Settings -> Usage limits when off-Space or native AX disabled
+    we_opened, els = _cua_ensure_sidebar_open(cua, pid, window_id)
+    settings_wid: Optional[int] = None
+    try:
+        acct_btn = find_element(els, roles=("AXMenuButton", "AXButton"), labels=ACCOUNT_MENU_BTN_LABELS)
+        if not acct_btn:
+            raise DelegateError(
+                "Could not open '账号和设置' ('Account and settings') menu in Gemini.app sidebar.",
+                code="ACCOUNT_MENU_BTN_MISSING",
+            )
+        cua.click_token(pid, window_id, acct_btn["element_token"], allow_ax_25204=True, post_action_wait="none")
+        time.sleep(0.25)
+        menu_st = cua.get_elements(pid, window_id, max_depth=16, max_elements=MENU_READ_MAX_ELEMENTS, timeout_ms=5000)
+        parsed_menu = parse_cua_account_menu_items(menu_st["elements"])
+        if not parsed_menu["settings_token"]:
+            _dismiss_open_menu_if_any(cua, pid, window_id, existing_elements=menu_st["elements"])
+            raise DelegateError("Could not locate 'Settings' menu item.", code="SETTINGS_MENU_ITEM_MISSING")
+        cua.click_token(
+            pid, window_id, parsed_menu["settings_token"], allow_ax_25204=True, post_action_wait="none"
+        )
+        time.sleep(0.5)
+
+        # Find newly opened Settings window in list_windows
+        w_res = cua.call("list_windows", {"app": "Gemini"})
+        for w in (w_res.get("windows") or []) if isinstance(w_res, dict) else []:
+            wid_cand = int(w["window_id"])
+            if wid_cand != window_id:
+                settings_wid = wid_cand
+                break
+        if settings_wid is None:
+            raise DelegateError("Settings window did not appear.", code="SETTINGS_WINDOW_MISSING")
+
+        sw_els = cua.get_elements(pid, settings_wid, max_depth=16, max_elements=800, timeout_ms=5000)["elements"]
+        ul_el = find_element(sw_els, labels=native_ax.USAGE_LIMITS_ROW_LABELS)
+        if ul_el and ul_el.get("element_token"):
+            cua.click_token(pid, settings_wid, ul_el["element_token"], post_action_wait="none")
+            time.sleep(0.35)
+            sw_els = cua.get_elements(pid, settings_wid, max_depth=16, max_elements=800, timeout_ms=5000)["elements"]
+
+        if force_refresh:
+            rel_el = find_element(sw_els, roles=("AXButton",), labels=native_ax.RELOAD_BTN_LABELS)
+            if rel_el and rel_el.get("element_token"):
+                cua.click_token(pid, settings_wid, rel_el["element_token"], post_action_wait="none")
+                time.sleep(0.75)
+                sw_els = cua.get_elements(pid, settings_wid, max_depth=16, max_elements=800, timeout_ms=5000)[
+                    "elements"
+                ]
+
+        texts = [
+            str(el.get("value") or el.get("title") or el.get("label") or "").strip()
+            for el in sw_els
+            if el.get("role") == "AXStaticText"
+        ]
+        parsed_q = native_ax.parse_usage_limits_texts([t for t in texts if t])
+        if parsed_menu["active_account"]:
+            parsed_q["active_account"] = parsed_menu["active_account"]
+        if parsed_menu["accounts"]:
+            parsed_q["accounts"] = parsed_menu["accounts"]
+        return parsed_q
+    finally:
+        if settings_wid is not None:
+            try:
+                sw_close_els = cua.get_elements(pid, settings_wid, max_depth=6, max_elements=80, timeout_ms=3000)[
+                    "elements"
+                ]
+                close_el = next(
+                    (e for e in sw_close_els if e.get("subrole") == "AXCloseButton" and e.get("element_token")),
+                    None,
+                )
+                if close_el:
+                    cua.click_token(pid, settings_wid, close_el["element_token"], post_action_wait="none")
+            except Exception:
+                pass
+        _dismiss_open_menu_if_any(cua, pid, window_id)
+        _restore_sidebar(cua, pid, window_id, not we_opened)
+
+
+def _switch_account_unlocked(
+    cua: CuaClient,
+    target_email: str,
+    *,
+    force: bool = False,
+    timeout_sec: float = 22.0,
+) -> Tuple[int, int, Dict[str, Any], Dict[str, Any]]:
+    """
+    Safely switch `Gemini.app` to `target_email` while holding `dispatch_lock`:
+      1. Inspects ALL `sidebar.conversation.*` rows for `'进行中'` / `'in progress'` AND `stop_button`.
+         Refuses with `ACCOUNT_SWITCH_BLOCKED_BY_ACTIVE_TASK` unless `force=True` (or target is already active).
+      2. Clicks `<target_email>` in `账号和设置` nested submenu and presses confirmation dialog if shown.
+      3. Polls across optional app restart (`cua.find_gemini_window()`) and `'正在切换账号…'` / `'Switching account…'`.
+      4. Verifies `账号和设置` active email matches `target_email` (else raises `ACCOUNT_SWITCH_UNVERIFIED`).
+    Returns `(new_pid, new_window_id, new_win_info, switch_summary)`.
+    """
+    want = target_email.strip().lower()
+    if not native_ax.is_valid_account_email(want):
+        raise DelegateError(
+            f"Invalid account email '{target_email}'.",
+            code="INVALID_ACCOUNT_EMAIL",
+            details={"email": target_email},
+        )
+
+    pid, window_id, win_info = _find_gemini_window_waiting_lease(cua)
+    with native_ax.session_focus_guard(pid):
+        disc = _discover_accounts_unlocked(cua, pid, window_id, win_info)
+        cur_active = (disc.get("active_account") or "").strip().lower() or None
+        all_accts = [str(x).strip().lower() for x in (disc.get("accounts") or []) if x]
+
+        if cur_active == want:
+            update_accounts_state_observation(active_account=want, discovered_accounts=all_accts)
+            return pid, window_id, win_info, {
+                "switched": False,
+                "already_active": True,
+                "previous_account": cur_active,
+                "active_account": want,
+                "accounts": all_accts,
+                "pid": pid,
+                "window_id": window_id,
+            }
+
+        if all_accts and want not in all_accts:
+            raise DelegateError(
+                f"Account '{want}' is not signed in to Gemini.app. Signed-in accounts: {', '.join(all_accts)}.",
+                code="ACCOUNT_NOT_FOUND",
+                details={"requested_account": want, "available_accounts": all_accts},
+            )
+
+        # CRITICAL Safety Lock: inspect live UI + shared in_flight.json BEFORE triggering an app-restarting switch!
+        task_check = _inspect_active_tasks_unlocked(cua, pid, window_id, win_info, active_account=cur_active)
+        if task_check["has_active_task"] and not force:
+            raise DelegateError(
+                f"Refusing to switch Gemini.app from '{cur_active or 'current'}' to '{want}' because active "
+                "conversation(s) or in-flight delegated job(s) are currently in progress "
+                "(switching accounts restarts Gemini.app). Wait for active tasks to complete or pass --force / --force-switch.",
+                code="ACCOUNT_SWITCH_BLOCKED_BY_ACTIVE_TASK",
+                details={
+                    "current_account": cur_active,
+                    "target_account": want,
+                    "has_stop_button": task_check["has_stop_button"],
+                    "active_conversations": task_check["active_conversations"],
+                    "in_flight_jobs": task_check.get("in_flight_jobs", []),
+                },
+            )
+
+        _write_switch_lease(
+            from_account=cur_active,
+            target_account=want,
+            ttl_sec=max(SWITCH_LEASE_TTL_SEC, float(timeout_sec) + 10.0),
+        )
+        try:
+            # Trigger switch via native AX or CUA fallback
+            triggered = False
+            if _can_use_native_ax(win_info):
+                try:
+                    with _make_native_session(pid) as nax:
+                        trig = nax.trigger_account_switch(want)
+                        if trig.get("already_active"):
+                            return pid, window_id, win_info, {
+                                "switched": False,
+                                "already_active": True,
+                                "previous_account": want,
+                                "active_account": want,
+                                "accounts": trig.get("accounts") or all_accts,
+                                "pid": pid,
+                                "window_id": window_id,
+                            }
+                        triggered = True
+                except native_ax.NativeAXUnavailable:
+                    triggered = False
+                except RuntimeError as exc:
+                    raise _map_native_runtime_error(exc) from exc
+
+            if not triggered:
+                we_opened, els = _cua_ensure_sidebar_open(cua, pid, window_id)
+                acct_btn = find_element(els, roles=("AXMenuButton", "AXButton"), labels=ACCOUNT_MENU_BTN_LABELS)
+                if not acct_btn:
+                    raise DelegateError(
+                        "Could not open '账号和设置' ('Account and settings') menu in Gemini.app sidebar.",
+                        code="ACCOUNT_MENU_BTN_MISSING",
+                    )
+                cua.click_token(pid, window_id, acct_btn["element_token"], allow_ax_25204=True, post_action_wait="none")
+                time.sleep(0.25)
+                menu_st = cua.get_elements(
+                    pid, window_id, max_depth=16, max_elements=MENU_READ_MAX_ELEMENTS, timeout_ms=5000
+                )
+                parsed_m = parse_cua_account_menu_items(menu_st["elements"])
+                tok = parsed_m["switch_tokens"].get(want)
+                if not tok:
+                    _dismiss_open_menu_if_any(cua, pid, window_id, existing_elements=menu_st["elements"])
+                    raise DelegateError(
+                        f"Account '{want}' was not found in '账号和设置' submenu.",
+                        code="ACCOUNT_NOT_FOUND",
+                        details={"requested_account": want, "available_accounts": parsed_m["accounts"]},
+                    )
+                cua.click_token(pid, window_id, tok, allow_ax_25204=True, post_action_wait="none")
+                time.sleep(0.25)
+                # Check for CUA confirmation button if shown
+                try:
+                    dlg_els = cua.get_elements(pid, window_id, max_depth=10, max_elements=300, timeout_ms=3000)["elements"]
+                    c_btn = find_element(dlg_els, roles=("AXButton",), labels=SWITCH_CONFIRM_LABELS)
+                    if c_btn and c_btn.get("element_token"):
+                        cua.click_token(pid, window_id, c_btn["element_token"], post_action_wait="none")
+                except Exception:
+                    pass
+
+            # Poll up to `timeout_sec` across app restart / loading indicator until active email == `want`
+            deadline = time.monotonic() + timeout_sec
+            last_observed: Optional[str] = cur_active
+            new_pid, new_wid, new_win = pid, window_id, win_info
+            observed_accounts: List[str] = list(all_accts)
+
+            while time.monotonic() < deadline:
+                time.sleep(0.45)
+                try:
+                    native_ax.confirm_switch_dialog_if_present(new_pid)
+                except Exception:
+                    pass
+                try:
+                    new_pid, new_wid, new_win = cua.find_gemini_window()
+                except DelegateError:
+                    # Gemini.app is mid-restart; keep polling until its window re-registers
+                    continue
+
+                # Immediately demote restarted Gemini.app back behind the user's original frontmost app!
+                native_ax.update_active_focus_guard_pid(new_pid)
+                native_ax.restore_active_focus_guard(only_if_gemini_raised=True)
+
+                try:
+                    native_ax.confirm_switch_dialog_if_present(new_pid)
+                    if native_ax.is_account_switch_loading_native(new_pid):
+                        continue
+                except Exception:
+                    pass
+
+                try:
+                    verify = _discover_accounts_unlocked(cua, new_pid, new_wid, new_win)
+                    last_observed = (verify.get("active_account") or "").strip().lower() or None
+                    if verify.get("accounts"):
+                        observed_accounts = [str(x).strip().lower() for x in verify["accounts"] if x]
+                    if last_observed == want:
+                        update_accounts_state_observation(
+                            active_account=want,
+                            discovered_accounts=observed_accounts,
+                        )
+                        _maybe_emit_peer_bus_event(
+                            f"Switched active Gemini.app account from {cur_active or 'unknown'} to {want}"
+                        )
+                        native_ax.restore_active_focus_guard(only_if_gemini_raised=True, settle_sec=0.14)
+                        return new_pid, new_wid, new_win, {
+                            "switched": True,
+                            "already_active": False,
+                            "previous_account": cur_active,
+                            "active_account": want,
+                            "accounts": observed_accounts,
+                            "pid": new_pid,
+                            "window_id": new_wid,
+                        }
+                except Exception:
+                    continue
+
+            raise DelegateError(
+                f"Triggered switch to '{want}', but active Gemini.app account is '{last_observed or 'unknown'}' "
+                f"after {timeout_sec:.0f}s.",
+                code="ACCOUNT_SWITCH_UNVERIFIED",
+                details={
+                    "previous_account": cur_active,
+                    "target_account": want,
+                    "observed_account": last_observed,
+                },
+            )
+        finally:
+            _clear_switch_lease()
+
+
+# ---------------------------------------------------------------------------
+# Public Multi-Account Operations (`list`, `quota`, `switch`, `scan`, `init`, `set-tier`, `config`)
+# ---------------------------------------------------------------------------
+
+
+def inspect_account_quota(cua: CuaClient, *, force_refresh: bool = False) -> Dict[str, Any]:
+    """Read live `Settings → 用量限额` + tier for the active account and update `accounts_state.json`."""
+    config = load_accounts_config()
+    threshold = validate_quota_threshold(config.get("quota_threshold"))
+    try:
+        with dispatch_lock():
+            pid, window_id, win_info = _find_gemini_window_waiting_lease(cua)
+            with native_ax.session_focus_guard(pid):
+                quota = _read_usage_limits_unlocked(cua, pid, window_id, win_info, force_refresh=force_refresh)
+                active_em = quota.get("active_account")
+                all_accts = quota.get("accounts") or []
+                if not active_em:
+                    disc = _discover_accounts_unlocked(cua, pid, window_id, win_info)
+                    active_em = disc.get("active_account")
+                    all_accts = disc.get("accounts") or all_accts
+
+                extra_ax = [f"Google AI {quota['ax_detected_tier'].capitalize()}"] if quota.get("ax_detected_tier") else []
+                tier, tier_src, _ = _detect_active_account_tier_unlocked(
+                    cua,
+                    pid,
+                    window_id,
+                    win_info,
+                    active_email=active_em,
+                    config=config,
+                    extra_ax_texts=extra_ax,
+                    allow_ocr=True,
+                )
+                exhausted = is_quota_exhausted(quota, threshold=threshold)
+                cd_until = compute_cooldown_until(quota, threshold=threshold) if exhausted else None
+                state = update_accounts_state_observation(
+                    active_account=active_em,
+                    discovered_accounts=all_accts,
+                    tier=tier,
+                    tier_source=tier_src,
+                    quota=quota,
+                    cooldown_until=cd_until,
+                    clear_cooldown=not exhausted,
+                    cooldown_reason="quota_threshold_reached" if exhausted else None,
+                )
+                ranked = rank_accounts(
+                    state.get("known_accounts") or ([active_em] if active_em else []),
+                    state=state,
+                    config=config,
+                    quota_threshold=threshold,
+                )
+                cur_info = next((r for r in ranked if r["email"] == active_em), None)
+                clean_q = {k: v for k, v in quota.items() if k not in ("active_account", "accounts")}
+                return {
+                    "active_account": active_em,
+                    "tier": tier,
+                    "tier_source": tier_src,
+                    "quota_threshold": threshold,
+                    "quota_exhausted": exhausted,
+                    "quota": clean_q,
+                    "account": cur_info,
+                }
+    finally:
+        cua.end_session()
+
+
+def list_accounts(cua: CuaClient, *, force_refresh: bool = False) -> Dict[str, Any]:
+    """
+    Discover signed-in Gemini.app accounts, passively detect active account tier (and live quota
+    when `--refresh`), persist to `accounts_state.json`, and return ranked routing status.
+    """
+    config = load_accounts_config()
+    threshold = validate_quota_threshold(config.get("quota_threshold"))
+    try:
+        with dispatch_lock():
+            pid, window_id, win_info = _find_gemini_window_waiting_lease(cua)
+            with native_ax.session_focus_guard(pid):
+                disc = _discover_accounts_unlocked(cua, pid, window_id, win_info)
+                active_em = disc.get("active_account")
+                all_accts = disc.get("accounts") or ([] if not active_em else [active_em])
+
+                quota: Optional[Dict[str, Any]] = None
+                extra_ax: List[str] = []
+                if force_refresh:
+                    quota = _read_usage_limits_unlocked(cua, pid, window_id, win_info, force_refresh=True)
+                    if quota.get("ax_detected_tier"):
+                        extra_ax.append(f"Google AI {quota['ax_detected_tier'].capitalize()}")
+
+                # Check if we already know active account's tier to avoid unnecessary OCR unless --refresh or unknown
+                cur_state = load_accounts_state()
+                existing_tier, _ = (
+                    resolve_effective_tier(active_em, state=cur_state, config=config)
+                    if active_em
+                    else ("unknown", "unknown")
+                )
+                need_ocr = bool(force_refresh or existing_tier == "unknown")
+                tier, tier_src, _ = _detect_active_account_tier_unlocked(
+                    cua,
+                    pid,
+                    window_id,
+                    win_info,
+                    active_email=active_em,
+                    config=config,
+                    extra_ax_texts=extra_ax,
+                    allow_ocr=need_ocr,
+                )
+
+                exhausted = is_quota_exhausted(quota, threshold=threshold) if quota is not None else False
+                cd_until = compute_cooldown_until(quota, threshold=threshold) if (quota and exhausted) else None
+                state = update_accounts_state_observation(
+                    active_account=active_em,
+                    discovered_accounts=all_accts,
+                    tier=tier,
+                    tier_source=tier_src,
+                    quota=quota,
+                    cooldown_until=cd_until,
+                    clear_cooldown=bool(quota is not None and not exhausted),
+                    cooldown_reason="quota_threshold_reached" if exhausted else None,
+                )
+                task_check = _inspect_active_tasks_unlocked(
+                    cua, pid, window_id, win_info, active_account=active_em
+                )
+
+        # Merge any known accounts with live signed-in list (preserving live signed-in accounts primary)
+        ranked = rank_accounts(all_accts, state=state, config=config, quota_threshold=threshold)
+        return {
+            "active_account": active_em,
+            "has_active_task": task_check["has_active_task"],
+            "active_conversations": task_check["active_conversations"],
+            "in_flight_jobs": task_check.get("in_flight_jobs", []),
+            "quota_threshold": threshold,
+            "policy": {
+                "default_account": config.get("default_account"),
+                "auto_switch": bool(config.get("auto_switch", False)),
+                "auto_authorize_folders": bool(config.get("auto_authorize_folders", False)),
+                "prefer_highest_tier_when_idle": bool(config.get("prefer_highest_tier_when_idle", True)),
+                "lazy_quota_check": bool(config.get("lazy_quota_check", True)),
+            },
+            "accounts": ranked,
+            "routing_order": [r["email"] for r in ranked if r["eligible"]],
+        }
+    finally:
+        cua.end_session()
+
+
+def switch_account(cua: CuaClient, target_email: str, *, force: bool = False) -> Dict[str, Any]:
+    """Safely switch active Gemini.app account and passively record its tier."""
+    config = load_accounts_config()
+    try:
+        with dispatch_lock():
+            new_pid, new_wid, new_win, summary = _switch_account_unlocked(cua, target_email, force=force)
+            active_em = summary["active_account"]
+            tier, tier_src, _ = _detect_active_account_tier_unlocked(
+                cua,
+                new_pid,
+                new_wid,
+                new_win,
+                active_email=active_em,
+                config=config,
+                allow_ocr=True,
+            )
+            update_accounts_state_observation(
+                active_account=active_em,
+                discovered_accounts=summary.get("accounts"),
+                tier=tier,
+                tier_source=tier_src,
+            )
+            summary["tier"] = tier
+            summary["tier_source"] = tier_src
+            return summary
+    finally:
+        cua.end_session()
+
+
+def _read_folders_for_current_account_unlocked(
+    cua: CuaClient,
+    pid: int,
+    window_id: int,
+    win_info: Dict[str, Any],
+    *,
+    account_email: Optional[str],
+) -> List[Dict[str, str]]:
+    """Read Connected Folders on the currently active account (returning `[]` cleanly on Free tier)."""
+    if _can_use_native_ax(win_info):
+        try:
+            with _make_native_session(pid) as nax:
+                we_opened_sidebar = False
+                try:
+                    we_opened_sidebar = nax.prepare_new_task_view()
+                    clean = nax.read_authorized_folders()
+                    _write_cached_folders(clean, account=account_email)
+                    return clean
+                finally:
+                    nax.dismiss_open_menu_if_any()
+                    nax.restore_sidebar(we_opened_sidebar)
+        except native_ax.NativeAXUnavailable:
+            pass
+        except RuntimeError as exc:
+            raw = str(exc)
+            if raw in ("TASK_MODE_UPGRADE_REQUIRED", "TASK_MODE_BTN_MISSING", "FOLDER_MENU_EMPTY"):
+                _write_cached_folders([], account=account_email)
+                return []
+            raise _map_native_runtime_error(exc) from exc
+
+    sidebar_was_open = False
+    try:
+        sidebar_was_open, els = _prepare_new_task_view(cua, pid, window_id)
+        items = _open_folder_menu_items(cua, pid, window_id, els)
+        clean = [{"name": it["name"], "path": it["path"], "resolved_path": it["resolved_path"]} for it in items]
+        _write_cached_folders(clean, account=account_email)
+        return clean
+    except DelegateError as exc:
+        if exc.code in ("TASK_MODE_BTN_MISSING", "FOLDER_BTN_MISSING", "FOLDER_MENU_EMPTY"):
+            _write_cached_folders([], account=account_email)
+            return []
+        raise
+    finally:
+        _dismiss_open_menu_if_any(cua, pid, window_id)
+        _restore_sidebar(cua, pid, window_id, sidebar_was_open)
+
+
+def scan_all_accounts(cua: CuaClient, *, force: bool = False) -> Dict[str, Any]:
+    """
+    One-shot idle scan (`gemini-app-delegate accounts scan [--force]`):
+      1. Discovers all signed-in accounts in `账号和设置`.
+      2. Checks active-task safety lock before switching across accounts.
+      3. Inspects every signed-in account's tier (AX + Vision OCR + Free upgrade banner),
+         live `Settings → 用量限额`, and Connected Folders (persisted per-account in `folders_cache.json`).
+      4. Automatically returns `Gemini.app` to the highest-priority available account
+         (`Ultra > Pro > Plus > Free`)!
+    """
+    config = load_accounts_config()
+    threshold = validate_quota_threshold(config.get("quota_threshold"))
+    scanned: List[Dict[str, Any]] = []
+    try:
+        with dispatch_lock(timeout_sec=120.0):
+            pid, window_id, win_info = _find_gemini_window_waiting_lease(cua)
+            with native_ax.session_focus_guard(pid):
+                disc = _discover_accounts_unlocked(cua, pid, window_id, win_info)
+                start_active = (disc.get("active_account") or "").strip().lower() or None
+                all_accts = [str(x).strip().lower() for x in (disc.get("accounts") or []) if x]
+                if start_active and start_active not in all_accts:
+                    all_accts.insert(0, start_active)
+
+                if len(all_accts) > 1:
+                    task_check = _inspect_active_tasks_unlocked(
+                        cua, pid, window_id, win_info, active_account=start_active
+                    )
+                    if task_check["has_active_task"] and not force:
+                        raise DelegateError(
+                            "Cannot scan multiple accounts while conversation(s) or in-flight delegated job(s) "
+                            "are in progress (switching accounts restarts Gemini.app). Wait until idle or pass --force.",
+                            code="ACCOUNT_SWITCH_BLOCKED_BY_ACTIVE_TASK",
+                            details={
+                                "current_account": start_active,
+                                "has_stop_button": task_check["has_stop_button"],
+                                "active_conversations": task_check["active_conversations"],
+                                "in_flight_jobs": task_check.get("in_flight_jobs", []),
+                            },
+                        )
+
+                # Scan current active account first to minimize app restarts
+                ordered_scan = ([start_active] if start_active else []) + [
+                    em for em in all_accts if em != start_active
+                ]
+
+                cur_pid, cur_wid, cur_win = pid, window_id, win_info
+                for idx, em in enumerate(ordered_scan):
+                    if idx > 0:
+                        cur_pid, cur_wid, cur_win, _ = _switch_account_unlocked(
+                            cua, em, force=True
+                        )
+                    quota = _read_usage_limits_unlocked(cua, cur_pid, cur_wid, cur_win, force_refresh=True)
+                    extra_ax = (
+                        [f"Google AI {quota['ax_detected_tier'].capitalize()}"]
+                        if quota.get("ax_detected_tier")
+                        else []
+                    )
+                    tier, tier_src, _ = _detect_active_account_tier_unlocked(
+                        cua,
+                        cur_pid,
+                        cur_wid,
+                        cur_win,
+                        active_email=em,
+                        config=config,
+                        extra_ax_texts=extra_ax,
+                        allow_ocr=True,
+                    )
+                    folders = _read_folders_for_current_account_unlocked(
+                        cua, cur_pid, cur_wid, cur_win, account_email=em
+                    )
+                    # If tier was still unknown and Task Mode had 0 folders + upgrade banner appeared
+                    if tier == "unknown" and not folders:
+                        tier2, src2, _ = _detect_active_account_tier_unlocked(
+                            cua,
+                            cur_pid,
+                            cur_wid,
+                            cur_win,
+                            active_email=em,
+                            config=config,
+                            extra_ax_texts=extra_ax,
+                            allow_ocr=False,
+                        )
+                        if tier2 != "unknown":
+                            tier, tier_src = tier2, src2
+
+                    exhausted = is_quota_exhausted(quota, threshold=threshold)
+                    cd_until = compute_cooldown_until(quota, threshold=threshold) if exhausted else None
+                    update_accounts_state_observation(
+                        active_account=em,
+                        discovered_accounts=all_accts,
+                        tier=tier,
+                        tier_source=tier_src,
+                        quota=quota,
+                        cooldown_until=cd_until,
+                        clear_cooldown=not exhausted,
+                        cooldown_reason="quota_threshold_reached" if exhausted else None,
+                        authorized_folders_count=len(folders),
+                    )
+                    scanned.append(
+                        {
+                            "email": em,
+                            "tier": tier,
+                            "tier_source": tier_src,
+                            "authorized_folders_count": len(folders),
+                            "quota_exhausted": exhausted,
+                        }
+                    )
+
+                # Rank all scanned accounts and switch back to highest-priority available (or top-ranked overall if all exhausted)
+                final_state = load_accounts_state()
+                ranked = rank_accounts(all_accts, state=final_state, config=config, quota_threshold=threshold)
+                eligible = [r for r in ranked if r["eligible"]]
+                best_target = eligible[0]["email"] if eligible else (ranked[0]["email"] if ranked else start_active)
+                final_active = ordered_scan[-1] if ordered_scan else start_active
+
+                if best_target and best_target != final_active:
+                    _, _, _, sw = _switch_account_unlocked(cua, best_target, force=True)
+                    final_active = sw["active_account"]
+                    final_state = load_accounts_state()
+                    ranked = rank_accounts(all_accts, state=final_state, config=config, quota_threshold=threshold)
+
+                return {
+                    "scanned_count": len(scanned),
+                    "active_account": final_active,
+                    "selected_highest_priority_account": best_target,
+                    "quota_threshold": threshold,
+                    "accounts": ranked,
+                    "routing_order": [r["email"] for r in ranked if r["eligible"]],
+                }
+    finally:
+        cua.end_session()
+
+
+def set_account_tier_override(
+    email: str,
+    tier: str,
+    *,
+    priority: Optional[int] = None,
+) -> Dict[str, Any]:
+    norm_em = email.strip().lower()
+    if not native_ax.is_valid_account_email(norm_em):
+        raise DelegateError(
+            f"Invalid account email '{email}'.",
+            code="INVALID_ACCOUNT_EMAIL",
+            details={"email": email},
+        )
+    norm_tier = tier.strip().lower()
+    if norm_tier not in VALID_USER_TIERS:
+        raise DelegateError(
+            f"Invalid tier '{tier}'. Choose from: {', '.join(VALID_USER_TIERS)}.",
+            code="INVALID_TIER",
+            details={"tier": tier, "valid_tiers": list(VALID_USER_TIERS)},
+        )
+    cfg = load_accounts_config()
+    accts = dict(cfg.get("accounts") or {})
+    entry = dict(accts.get(norm_em) or {})
+    entry["tier"] = norm_tier
+    if priority is not None:
+        entry["priority"] = int(priority)
+    accts[norm_em] = entry
+    cfg["accounts"] = accts
+    cfg_path = save_accounts_config(cfg)
+    return {
+        "config_file": str(cfg_path),
+        "email": norm_em,
+        "override": entry,
+    }
+
+
+def update_or_inspect_accounts_config(
+    *,
+    quota_threshold: Optional[int] = None,
+    auto_switch: Optional[bool] = None,
+    auto_authorize_folders: Optional[bool] = None,
+    prefer_highest_tier: Optional[bool] = None,
+    lazy_quota_check: Optional[bool] = None,
+    default_account: Optional[str] = None,
+) -> Dict[str, Any]:
+    cfg = load_accounts_config()
+    changed = False
+    if quota_threshold is not None:
+        cfg["quota_threshold"] = validate_quota_threshold(quota_threshold)
+        changed = True
+    if auto_switch is not None:
+        cfg["auto_switch"] = bool(auto_switch)
+        changed = True
+    if auto_authorize_folders is not None:
+        cfg["auto_authorize_folders"] = bool(auto_authorize_folders)
+        changed = True
+    if prefer_highest_tier is not None:
+        cfg["prefer_highest_tier_when_idle"] = bool(prefer_highest_tier)
+        changed = True
+    if lazy_quota_check is not None:
+        cfg["lazy_quota_check"] = bool(lazy_quota_check)
+        changed = True
+    if default_account is not None:
+        da = default_account.strip().lower()
+        cfg["default_account"] = None if da in ("", "none", "off") else da
+        changed = True
+    cfg_path = _resolve_accounts_config_file()
+    if changed:
+        cfg_path = save_accounts_config(cfg)
+    return {
+        "config_file": str(cfg_path),
+        "updated": changed,
+        "config": cfg,
+    }
+
+
+def init_accounts_config(
+    cua: CuaClient,
+    *,
+    scan: bool = False,
+    pin_tiers: bool = True,
+    auto_switch: Optional[bool] = None,
+    auto_authorize_folders: Optional[bool] = None,
+    quota_threshold: Optional[int] = None,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """
+    One-shot multi-account setup (`gemini-app-delegate accounts init [--scan]`):
+      1. Optionally runs `scan_all_accounts(cua, force=force)` when `scan=True`.
+      2. Writes `~/.config/gemini-app-delegate/accounts.json` with `auto_switch` (default True on init),
+         `prefer_highest_tier_when_idle: True`, `quota_threshold`, and `auto_authorize_folders`.
+      3. When `pin_tiers=True` (default), pins all discovered non-`unknown` tiers from `accounts_state.json`
+         into `accounts.json` so concurrent sessions share a deterministic tier table without re-probing.
+    """
+    scan_summary: Optional[Dict[str, Any]] = None
+    if scan:
+        scan_summary = scan_all_accounts(cua, force=force)
+
+    cfg = load_accounts_config()
+    cfg["auto_switch"] = True if auto_switch is None else bool(auto_switch)
+    cfg["prefer_highest_tier_when_idle"] = True
+    cfg["quota_threshold"] = validate_quota_threshold(
+        quota_threshold if quota_threshold is not None else cfg.get("quota_threshold")
+    )
+    cfg["auto_authorize_folders"] = (
+        bool(cfg.get("auto_authorize_folders", False))
+        if auto_authorize_folders is None
+        else bool(auto_authorize_folders)
+    )
+
+    state = load_accounts_state()
+    accts_cfg: Dict[str, Dict[str, Any]] = dict(cfg.get("accounts") or {})
+    pinned_tiers: Dict[str, str] = {}
+
+    if pin_tiers:
+        for em, st_info in (state.get("accounts") or {}).items():
+            norm_em = str(em).strip().lower()
+            if not norm_em or not isinstance(st_info, dict):
+                continue
+            det_tier = str(st_info.get("tier") or "").strip().lower()
+            if det_tier not in VALID_USER_TIERS:
+                continue
+            entry = dict(accts_cfg.get(norm_em) or {})
+            existing_override = str(entry.get("tier") or "").strip().lower()
+            if force or existing_override not in VALID_USER_TIERS:
+                entry["tier"] = det_tier
+            accts_cfg[norm_em] = entry
+            pinned_tiers[norm_em] = str(entry["tier"])
+
+    cfg["accounts"] = accts_cfg
+    cfg_path = save_accounts_config(cfg)
+
+    known_emails = list(state.get("known_accounts") or [])
+    if scan_summary and scan_summary.get("accounts"):
+        known_emails = [r["email"] for r in scan_summary["accounts"]]
+    ranked = rank_accounts(
+        known_emails,
+        state=state,
+        config=cfg,
+        quota_threshold=int(cfg["quota_threshold"]),
+    )
+    return {
+        "ok": True,
+        "config_file": str(cfg_path),
+        "scanned": bool(scan),
+        "pin_tiers": bool(pin_tiers),
+        "pinned_tiers": pinned_tiers,
+        "active_account": (scan_summary or {}).get("active_account") or state.get("active_account"),
+        "config": cfg,
+        "accounts": ranked,
+        "routing_order": [r["email"] for r in ranked if r["eligible"]],
+    }
+
+
+# ---------------------------------------------------------------------------
+# View Preparation, Model Selection & Folder Mounting Helpers
+# ---------------------------------------------------------------------------
+
+
+def _prepare_new_view(
+    cua: CuaClient,
+    pid: int,
+    window_id: int,
+    *,
+    mode: str = "task",
+) -> Tuple[bool, List[Dict[str, Any]]]:
     cua.disable_cursor_overlay()
     state = cua.get_elements(
         pid,
@@ -827,6 +3587,10 @@ def _prepare_new_task_view(cua: CuaClient, pid: int, window_id: int) -> Tuple[bo
     els = state["elements"]
     if find_element(els, roles=("AXMenu",)):
         _dismiss_open_menu_if_any(cua, pid, window_id, existing_elements=els)
+        state = cua.get_elements(pid, window_id, max_depth=8, max_elements=250, timeout_ms=4000)
+        els = state["elements"]
+    if find_element(els, roles=("AXPopover",)):
+        _dismiss_open_popover_if_any(cua, pid, window_id, existing_elements=els)
         state = cua.get_elements(pid, window_id, max_depth=8, max_elements=250, timeout_ms=4000)
         els = state["elements"]
 
@@ -851,7 +3615,6 @@ def _prepare_new_task_view(cua: CuaClient, pid: int, window_id: int) -> Tuple[bo
         state = cua.get_elements(pid, window_id, max_depth=8, max_elements=200, timeout_ms=4000)
         els = state["elements"]
         new_chat_btn = find_element(els, roles=("AXButton",), labels=NEW_CHAT_LABELS)
-        sidebar_toggle = find_element(els, roles=("AXButton",), ids=SIDEBAR_TOGGLE_IDS, labels=SIDEBAR_TOGGLE_LABELS)
 
     if not new_chat_btn:
         raise DelegateError(
@@ -862,7 +3625,6 @@ def _prepare_new_task_view(cua: CuaClient, pid: int, window_id: int) -> Tuple[bo
     cua.click_token(pid, window_id, new_chat_btn["element_token"], post_action_wait="none")
     time.sleep(0.25)
 
-    # Collapse the sidebar so subsequent window snapshots stay tiny (~28 nodes) and never truncate AXMenu.
     for _ in range(2):
         st2 = cua.get_elements(pid, window_id, max_depth=8, max_elements=160, timeout_ms=4000)
         st2_els = st2["elements"]
@@ -876,48 +3638,323 @@ def _prepare_new_task_view(cua: CuaClient, pid: int, window_id: int) -> Tuple[bo
 
     collapsed = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)
     c_els = collapsed["elements"]
-    task_btn = find_element(c_els, roles=("AXButton",), ids=TASK_MODE_IDS, labels=TASK_MODE_LABELS)
-    if not task_btn:
-        raise DelegateError(
-            "Could not find Task Mode button ('任务' / 'Task') on the new conversation screen. "
-            "Verify your Google account & region support Gemini Mac app Task Mode.",
-            code="TASK_MODE_BTN_MISSING",
-        )
 
-    if not find_folder_chip_button(c_els):
-        cua.click_token(pid, window_id, task_btn["element_token"], post_action_wait="none")
-        time.sleep(0.25)
-        collapsed = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)
-        c_els = collapsed["elements"]
-
-    if not find_folder_chip_button(c_els):
-        raise DelegateError(
-            "Switched to Task Mode, but the Connected Folders button ('文件夹' / 'Folders') did not appear.",
-            code="FOLDER_BTN_MISSING",
-        )
-
-    # Detach any pre-attached folder chip on a fresh task to guarantee least-privilege mounting.
-    rem_btn = find_element(c_els, roles=("AXButton",), labels=REMOVE_BTN_LABELS)
-    if rem_btn:
-        cua.click_token(pid, window_id, rem_btn["element_token"], post_action_wait="none")
+    rem_tool = find_element(c_els, roles=("AXButton",), labels=REMOVE_TOOL_LABELS)
+    if rem_tool:
+        cua.click_token(pid, window_id, rem_tool["element_token"], post_action_wait="none")
         time.sleep(0.2)
-        collapsed = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)
-        c_els = collapsed["elements"]
+        c_els = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)["elements"]
+
+    if mode == "task":
+        task_btn = find_element(c_els, roles=("AXButton",), ids=TASK_MODE_IDS, labels=TASK_MODE_LABELS)
+        if not task_btn:
+            raise DelegateError(
+                "Could not find Task Mode button ('任务' / 'Task') on the new conversation screen. "
+                "Verify your Google account & region support Gemini Mac app Task Mode.",
+                code="TASK_MODE_BTN_MISSING",
+            )
+
+        if not find_folder_chip_button(c_els):
+            cua.click_token(pid, window_id, task_btn["element_token"], post_action_wait="none")
+            time.sleep(0.25)
+            c_els = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)["elements"]
+
+        if not find_folder_chip_button(c_els):
+            raise DelegateError(
+                "Switched to Task Mode, but the Connected Folders button ('文件夹' / 'Folders') did not appear.",
+                code="FOLDER_BTN_MISSING",
+            )
+
+        rem_btn = find_element(c_els, roles=("AXButton",), labels=REMOVE_BTN_LABELS)
+        if rem_btn:
+            cua.click_token(pid, window_id, rem_btn["element_token"], post_action_wait="none")
+            time.sleep(0.2)
+            c_els = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)["elements"]
+
+        return sidebar_was_open, c_els
+
+    ask_btn = find_element(c_els, roles=("AXButton",), ids=ASK_MODE_IDS, labels=ASK_MODE_LABELS)
+    if not ask_btn:
+        raise DelegateError(
+            "Could not find Ask Mode button ('对话' / 'Ask' / 'Chat') on the new conversation screen.",
+            code="ASK_MODE_BTN_MISSING",
+        )
+    if not ask_btn.get("selected") or find_folder_chip_button(c_els) is not None:
+        cua.click_token(pid, window_id, ask_btn["element_token"], post_action_wait="none")
+        time.sleep(0.25)
+        c_els = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)["elements"]
+
+    if mode == "deep-research":
+        c_els = _cua_activate_deep_research(cua, pid, window_id, c_els)
 
     return sidebar_was_open, c_els
 
 
+def _prepare_new_task_view(cua: CuaClient, pid: int, window_id: int) -> Tuple[bool, List[Dict[str, Any]]]:
+    """Backwards-compatible wrapper for v0.1.0 callers."""
+    return _prepare_new_view(cua, pid, window_id, mode="task")
+
+
+def _cua_activate_deep_research(
+    cua: CuaClient,
+    pid: int,
+    window_id: int,
+    els: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    if is_cua_deep_research_active(els):
+        return els
+
+    for attempt in range(1, 3):
+        attach_btn = find_element(els, roles=("AXButton",), labels=ATTACH_BTN_LABELS, help_contains="⌘U") or find_element(
+            els, roles=("AXButton",), labels=ATTACH_BTN_LABELS
+        )
+        if not attach_btn:
+            raise DelegateError("Could not find Attach ('附加' / 'Attach', ⌘U) button.", code="ATTACH_BTN_MISSING")
+        cua.click_token(pid, window_id, attach_btn["element_token"], allow_ax_25204=True, post_action_wait="none")
+        time.sleep(0.25 * attempt)
+        menu_st = cua.get_elements(pid, window_id, max_depth=16, max_elements=MENU_READ_MAX_ELEMENTS, timeout_ms=5000)
+        dr_item = find_deep_research_menu_item(menu_st["elements"])
+        if dr_item is None and menu_st.get("truncated"):
+            menu_st = cua.get_elements(
+                pid, window_id, max_depth=16, max_elements=MENU_READ_FALLBACK_MAX_ELEMENTS, timeout_ms=5000
+            )
+            dr_item = find_deep_research_menu_item(menu_st["elements"])
+        if dr_item is not None:
+            cua.click_token(pid, window_id, dr_item["element_token"], allow_ax_25204=True, post_action_wait="none")
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                time.sleep(0.15)
+                cur = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)["elements"]
+                if is_cua_deep_research_active(cur):
+                    return cur
+        _dismiss_open_menu_if_any(cua, pid, window_id, existing_elements=menu_st["elements"])
+        time.sleep(0.2)
+        els = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)["elements"]
+
+    raise DelegateError(
+        "Could not activate Deep Research tool from Attach -> More tools -> Deep Research.",
+        code="DEEP_RESEARCH_TOOL_MISSING",
+    )
+
+
+def _cua_open_model_popover(
+    cua: CuaClient,
+    pid: int,
+    window_id: int,
+    base_els: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]], set[str]]:
+    els = (
+        base_els
+        if base_els is not None
+        else cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)["elements"]
+    )
+    msel = find_model_selector_button(els)
+    if not msel:
+        raise DelegateError(
+            "Could not open model selector ('tab_stop_model_selector') popover in Gemini.app.",
+            code="MODEL_SELECTOR_MISSING",
+        )
+    trig_desc = str(msel.get("description") or msel.get("label") or msel.get("title") or "").strip()
+    before_tokens = {str(e.get("element_token") or "") for e in els if e.get("element_token")}
+    cua.click_token(pid, window_id, msel["element_token"], post_action_wait="none")
+    time.sleep(0.2)
+    pop_st = cua.get_elements(pid, window_id, max_depth=16, max_elements=600, timeout_ms=5000)
+    pop_els = pop_st["elements"]
+    if not find_element(pop_els, roles=("AXPopover",)):
+        time.sleep(0.2)
+        pop_els = cua.get_elements(pid, window_id, max_depth=16, max_elements=600, timeout_ms=5000)["elements"]
+    if not find_element(pop_els, roles=("AXPopover",)):
+        raise DelegateError(
+            "Could not open model selector ('tab_stop_model_selector') popover in Gemini.app.",
+            code="MODEL_POPOVER_MISSING",
+        )
+    raw_btns = extract_cua_popover_buttons(pop_els, before_tokens=before_tokens)
+    parsed = native_ax.parse_model_popover_snapshot(raw_btns, trigger_description=trig_desc)
+    return parsed, pop_els, before_tokens
+
+
+def _cua_list_models(cua: CuaClient, pid: int, window_id: int, els: List[Dict[str, Any]]) -> Dict[str, Any]:
+    try:
+        parsed, pop_els, _ = _cua_open_model_popover(cua, pid, window_id, els)
+        clean_models = [
+            {k: v for k, v in m.items() if k != "element_token" and not k.startswith("_")}
+            for m in parsed["models"]
+        ]
+        return {
+            "models": clean_models,
+            "selected_model": parsed["selected_model"],
+            "thinking_supported": parsed["thinking_supported"],
+            "thinking_level": parsed["thinking_level"],
+            "thinking_raw_value": parsed["thinking_raw_value"],
+            "thinking_options": parsed["thinking_options"],
+            "selector_description": parsed["selector_description"],
+        }
+    finally:
+        _dismiss_open_popover_if_any(cua, pid, window_id)
+
+
+def _cua_selector_reflects_model(selector_desc: str, key: str, name: str) -> bool:
+    if not selector_desc:
+        return False
+    low = selector_desc.lower()
+    if key == "auto":
+        return "自动" in selector_desc or "auto" in low
+    return key in low or name.lower() in low
+
+
+def _cua_select_model(
+    cua: CuaClient,
+    pid: int,
+    window_id: int,
+    els: List[Dict[str, Any]],
+    *,
+    model: Optional[str],
+    thinking: Optional[str],
+    mode: str = "ask",
+    guard_default_quota: bool = False,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    if not model and not thinking and not guard_default_quota:
+        msel = find_model_selector_button(els)
+        desc = str((msel or {}).get("description") or (msel or {}).get("label") or "")
+        return {"selected_model": None, "thinking_level": None, "selector_description": desc}, els
+
+    try:
+        parsed, pop_els, before_tokens = _cua_open_model_popover(cua, pid, window_id, els)
+        selected_key = parsed["selected_model"]
+        applied_thinking = parsed["thinking_level"]
+
+        if model:
+            matched = native_ax.match_requested_model(parsed["models"], model)
+            if matched is None:
+                avail = [m["key"] for m in parsed["models"]]
+                raise DelegateError(
+                    f"Requested model '{model}' is not available in this mode. "
+                    f"Available models: {', '.join(avail) or 'none'}.",
+                    code="MODEL_NOT_AVAILABLE",
+                    details={"requested_model": model, "available_models": avail},
+                )
+            if not matched.get("enabled", True) or matched.get("quota_reached"):
+                raise DelegateError(
+                    f"Model '{matched['key']}' has reached its usage limit ({matched['label']}). "
+                    "Blocking silent downgrade to a weaker model.",
+                    code="MODEL_QUOTA_EXHAUSTED",
+                    details={"requested_model": model, "model": matched["key"], "reason": matched["label"]},
+                )
+            selected_key = matched["key"]
+            if not matched.get("selected"):
+                cua.click_token(pid, window_id, matched["element_token"], post_action_wait="none")
+                time.sleep(0.25)
+                verify_els = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)[
+                    "elements"
+                ]
+                msel_v = find_model_selector_button(verify_els)
+                desc_v = str((msel_v or {}).get("description") or (msel_v or {}).get("label") or "")
+                if desc_v and not _cua_selector_reflects_model(desc_v, matched["key"], matched["name"]):
+                    raise DelegateError(
+                        f"Pressed model '{matched['key']}', but selector remained '{desc_v}'. "
+                        "Blocking silent downgrade.",
+                        code="MODEL_QUOTA_EXHAUSTED",
+                        details={
+                            "requested_model": model,
+                            "model": matched["key"],
+                            "reason": "selector_rejected_switch",
+                        },
+                    )
+            elif not thinking:
+                _dismiss_open_popover_if_any(cua, pid, window_id, existing_elements=pop_els)
+                cur = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)["elements"]
+                msel = find_model_selector_button(cur)
+                return {
+                    "selected_model": selected_key,
+                    "thinking_level": applied_thinking,
+                    "selector_description": str((msel or {}).get("description") or (msel or {}).get("label") or ""),
+                }, cur
+        elif guard_default_quota:
+            for m in parsed["models"]:
+                if m["key"] in ("carbon", "neon") and m.get("quota_reached"):
+                    if m.get("selected") or (mode == "task" and selected_key not in ("carbon", "neon")):
+                        raise DelegateError(
+                            f"Default high-capability model '{m['key']}' has reached its quota ({m['label']}). "
+                            "Blocking silent downgrade.",
+                            code="MODEL_QUOTA_EXHAUSTED",
+                            details={"requested_model": None, "model": m["key"], "reason": m["label"]},
+                        )
+            if not thinking:
+                _dismiss_open_popover_if_any(cua, pid, window_id, existing_elements=pop_els)
+                cur = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)["elements"]
+                msel = find_model_selector_button(cur)
+                return {
+                    "selected_model": selected_key,
+                    "thinking_level": applied_thinking,
+                    "selector_description": str((msel or {}).get("description") or (msel or {}).get("label") or ""),
+                }, cur
+
+        if thinking:
+            want_thinking = thinking.strip().lower()
+            cur_els = cua.get_elements(pid, window_id, max_depth=16, max_elements=600, timeout_ms=5000)["elements"]
+            if find_element(cur_els, roles=("AXPopover",)):
+                raw_btns2 = extract_cua_popover_buttons(cur_els, before_tokens=before_tokens)
+                msel_now = find_model_selector_button(cur_els)
+                parsed2 = native_ax.parse_model_popover_snapshot(
+                    raw_btns2,
+                    trigger_description=str((msel_now or {}).get("description") or ""),
+                )
+                pop2_els = cur_els
+            else:
+                parsed2, pop2_els, _ = _cua_open_model_popover(cua, pid, window_id, cur_els)
+
+            t_btn = parsed2.get("_thinking_button")
+            if not parsed2["thinking_supported"] or not t_btn:
+                raise DelegateError(
+                    "Thinking level selection is not supported for the current mode or model in Gemini.app.",
+                    code="THINKING_LEVEL_UNSUPPORTED",
+                )
+            applied_thinking = want_thinking
+            if parsed2["thinking_level"] != want_thinking:
+                pop2_tokens = {str(e.get("element_token") or "") for e in pop2_els if e.get("element_token")}
+                cua.click_token(pid, window_id, t_btn["element_token"], post_action_wait="none")
+                time.sleep(0.2)
+                nested_els = cua.get_elements(pid, window_id, max_depth=18, max_elements=700, timeout_ms=5000)[
+                    "elements"
+                ]
+                nested_btns = extract_cua_popover_buttons(nested_els, before_tokens=pop2_tokens)
+                target_opt = next(
+                    (b for b in nested_btns if native_ax.match_thinking_option(b["label"], want_thinking)),
+                    None,
+                )
+                if not target_opt:
+                    raise DelegateError(
+                        f"Thinking level option '{want_thinking}' was not found in nested popover.",
+                        code="THINKING_LEVEL_UNSUPPORTED",
+                    )
+                if not target_opt.get("selected"):
+                    cua.click_token(pid, window_id, target_opt["element_token"], post_action_wait="none")
+                    time.sleep(0.15)
+    finally:
+        _dismiss_open_popover_if_any(cua, pid, window_id)
+
+    final_els = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)["elements"]
+    msel_f = find_model_selector_button(final_els)
+    return {
+        "selected_model": selected_key,
+        "thinking_level": applied_thinking,
+        "selector_description": str((msel_f or {}).get("description") or (msel_f or {}).get("label") or ""),
+    }, final_els
+
+
 def _restore_sidebar(cua: CuaClient, pid: int, window_id: int, sidebar_was_open: bool) -> None:
-    if not sidebar_was_open:
-        return
     try:
         state = cua.get_elements(pid, window_id, max_depth=8, max_elements=160, timeout_ms=3000)
         els = state["elements"]
-        if find_element(els, roles=("AXButton",), labels=NEW_CHAT_LABELS):
-            return
-        sb = find_element(els, roles=("AXButton",), ids=SIDEBAR_TOGGLE_IDS, labels=SIDEBAR_TOGGLE_LABELS)
-        if sb:
-            cua.click_token(pid, window_id, sb["element_token"], post_action_wait="none")
+        is_open = find_element(els, roles=("AXButton",), labels=NEW_CHAT_LABELS) is not None
+        if sidebar_was_open and not is_open:
+            sb = find_element(els, roles=("AXButton",), ids=SIDEBAR_TOGGLE_IDS, labels=SIDEBAR_TOGGLE_LABELS)
+            if sb:
+                cua.click_token(pid, window_id, sb["element_token"], post_action_wait="none")
+        elif not sidebar_was_open and is_open:
+            sb = find_element(els, roles=("AXButton",), ids=SIDEBAR_TOGGLE_IDS, labels=SIDEBAR_TOGGLE_LABELS)
+            if sb:
+                cua.click_token(pid, window_id, sb["element_token"], post_action_wait="none")
     except Exception:
         pass
 
@@ -925,12 +3962,6 @@ def _restore_sidebar(cua: CuaClient, pid: int, window_id: int, sidebar_was_open:
 def _open_folder_menu_items(
     cua: CuaClient, pid: int, window_id: int, els: List[Dict[str, Any]], attempts: int = 3
 ) -> List[Dict[str, Any]]:
-    """Open the Connected Folders menu via cua-driver and parse all folder rows without truncation.
-
-    Uses `max_elements=1500` (escalating to `2000` if `truncated=True`) so large folder
-    lists or an uncollapsed sidebar never truncate `ConnectedFolderScrollContainerView`
-    into a false `FOLDER_MENU_EMPTY`.
-    """
     for attempt in range(1, attempts + 1):
         folder_btn = find_folder_chip_button(els)
         if folder_btn is None:
@@ -976,7 +4007,6 @@ def _cua_verify_folder_mounted(
     prev_label: Optional[str],
     timeout_sec: float = 1.5,
 ) -> Tuple[Optional[str], List[Dict[str, Any]]]:
-    """Poll until Gemini.app confirms the folder chip mounted (`移除`/`Remove` + updated chip label)."""
     deadline = time.monotonic() + timeout_sec
     last_els: List[Dict[str, Any]] = []
     while True:
@@ -999,7 +4029,6 @@ def _cua_mount_folders(
     els: List[Dict[str, Any]],
     resolve_targets: Any,
 ) -> Tuple[List[Dict[str, str]], List[Dict[str, str]], List[Dict[str, Any]]]:
-    """Mount primary and extra folders via cua-driver with truncation-safe reads and post-mount checks."""
     live_items = _open_folder_menu_items(cua, pid, window_id, els)
     if not live_items:
         raise DelegateError("Could not read Connected Folders menu items from Gemini.app.", code="FOLDER_MENU_EMPTY")
@@ -1012,7 +4041,6 @@ def _cua_mount_folders(
     cua.click_token(pid, window_id, first["element_token"], post_action_wait="none")
     chip_label, cur_els = _cua_verify_folder_mounted(cua, pid, window_id, prev_label=None, timeout_sec=1.5)
     if chip_label is None:
-        # Retry once in case the NSMenu dismissed right before the click landed.
         _dismiss_open_menu_if_any(cua, pid, window_id, existing_elements=cur_els)
         retry_items = _open_folder_menu_items(cua, pid, window_id, cur_els)
         retry_target = next((m for m in retry_items if m["resolved_path"] == first["resolved_path"]), None)
@@ -1056,47 +4084,291 @@ def _cua_mount_folders(
     return clean_live, mounted_folders, cur_els
 
 
-def read_authorized_folders(cua: CuaClient, *, force_refresh: bool = False) -> List[Dict[str, str]]:
-    if not force_refresh and FOLDERS_CACHE_FILE.exists():
-        try:
-            cached = json.loads(FOLDERS_CACHE_FILE.read_text(encoding="utf-8"))
-            if time.time() - float(cached.get("updated_at", 0)) < FOLDERS_CACHE_TTL_SEC:
-                return cached.get("folders", [])
-        except Exception:
-            pass
+def validate_authorizable_folder_path(target_path: Any, *, allow_home: bool = False) -> Path:
+    """Validate a target path for programmatic folder authorization, raising `DelegateError` on violation."""
+    try:
+        return native_ax.validate_folder_path_for_authorization(target_path, allow_home=allow_home)
+    except RuntimeError as exc:
+        raise _map_native_runtime_error(exc) from exc
 
-    pid, window_id, win_info = cua.find_gemini_window()
-    with dispatch_lock():
-        if _can_use_native_ax(win_info):
-            try:
-                with _make_native_session(pid) as nax:
-                    we_opened_sidebar = False
+
+def _authorize_single_folder_unlocked(
+    cua: CuaClient,
+    pid: int,
+    window_id: int,
+    win_info: Dict[str, Any],
+    target_path: Path,
+    *,
+    allow_home: bool = False,
+    account_email: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Authorize `target_path` on the currently active Gemini.app account inside `dispatch_lock`."""
+    resolved = validate_authorizable_folder_path(target_path, allow_home=allow_home)
+    eff_acct = (account_email or load_accounts_state().get("active_account") or "").strip().lower() or None
+
+    if _can_use_native_ax(win_info):
+        try:
+            with _make_native_session(pid) as nax:
+                if not eff_acct:
                     try:
-                        we_opened_sidebar = nax.prepare_new_task_view()
-                        clean = nax.read_authorized_folders()
-                        _write_cached_folders(clean)
-                        return clean
-                    finally:
-                        nax.dismiss_open_menu_if_any()
-                        nax.restore_sidebar(we_opened_sidebar)
-            except native_ax.NativeAXUnavailable:
-                pass
-            except DelegateError:
-                raise
-            except RuntimeError as exc:
-                raise _map_native_runtime_error(exc) from exc
+                        disc = nax.discover_accounts()
+                        if disc.get("active_account"):
+                            eff_acct = str(disc["active_account"]).strip().lower()
+                            update_accounts_state_observation(
+                                active_account=eff_acct,
+                                discovered_accounts=disc.get("accounts"),
+                            )
+                    except Exception:
+                        pass
+                res = nax.authorize_folder_via_open_panel(resolved, allow_home=allow_home)
+                clean_folders = list(res.get("folders") or [])
+                _write_cached_folders(clean_folders, account=eff_acct)
+                if res.get("added"):
+                    _maybe_emit_peer_bus_event(
+                        f"Authorized Connected Folder '{resolved}' on {eff_acct or 'active account'}",
+                        workdir=resolved,
+                    )
+                return {
+                    **res,
+                    "account": eff_acct,
+                    "backend": "native_ax",
+                }
+        except native_ax.NativeAXUnavailable:
+            pass
+        except DelegateError:
+            raise
+        except RuntimeError as exc:
+            raise _map_native_runtime_error(exc) from exc
 
-        sidebar_was_open = False
-        try:
-            sidebar_was_open, els = _prepare_new_task_view(cua, pid, window_id)
-            items = _open_folder_menu_items(cua, pid, window_id, els)
-            clean = [{"name": it["name"], "path": it["path"], "resolved_path": it["resolved_path"]} for it in items]
-            _write_cached_folders(clean)
-            return clean
-        finally:
-            _dismiss_open_menu_if_any(cua, pid, window_id)
-            _restore_sidebar(cua, pid, window_id, sidebar_was_open)
-            cua.end_session()
+    # Off-Space or NativeAXUnavailable fallback: check idempotency via CUA first
+    live_folders: List[Dict[str, str]] = []
+    try:
+        live_folders = _read_folders_for_current_account_unlocked(
+            cua, pid, window_id, win_info, account_email=eff_acct
+        )
+    except Exception:
+        live_folders = _read_cached_folders(account=eff_acct)
+
+    matched = next((f for f in live_folders if f.get("resolved_path") == str(resolved)), None)
+    if matched is not None:
+        return {
+            "already_authorized": True,
+            "added": False,
+            "target_path": str(resolved),
+            "folder": matched,
+            "folders": live_folders,
+            "account": eff_acct,
+            "backend": "cua_driver",
+        }
+
+    raise DelegateError(
+        f"Programmatic NSOpenPanel folder authorization for '{resolved}' requires Gemini.app "
+        "to be on the current macOS Space with Accessibility permission granted.",
+        code="OPEN_PANEL_REQUIRES_CURRENT_SPACE",
+        details={
+            "target_path": str(resolved),
+            "account": eff_acct,
+            "on_current_space": win_info.get("on_current_space"),
+        },
+    )
+
+
+def _authorize_missing_paths_unlocked(
+    cua: CuaClient,
+    pid: int,
+    window_id: int,
+    win_info: Dict[str, Any],
+    *,
+    required_paths: Sequence[Path],
+    allow_home: bool,
+    account_email: Optional[str],
+) -> List[Dict[str, Any]]:
+    """
+    Authorize all uncovered paths in `required_paths` (shallowest first so authorizing `workdir`
+    automatically covers nested `.gemini-handoff/<job_id>` directories without duplicate dialogs).
+    """
+    unique_candidates: List[Path] = []
+    seen: set[str] = set()
+    for rp in required_paths:
+        validated = validate_authorizable_folder_path(rp, allow_home=allow_home)
+        key = str(validated)
+        if key not in seen:
+            seen.add(key)
+            unique_candidates.append(validated)
+    unique_candidates.sort(key=lambda p: len(p.parts))
+
+    cur_folders = _read_cached_folders(account=account_email)
+    results: List[Dict[str, Any]] = []
+    for cand in unique_candidates:
+        covered = False
+        if cur_folders:
+            try:
+                resolve_authorized_folder(cand, cur_folders, allow_home=allow_home)
+                covered = True
+            except DelegateError as exc:
+                if exc.code not in ("FOLDER_NOT_AUTHORIZED", "HOME_MOUNT_REFUSED"):
+                    raise
+        if covered:
+            continue
+        auth_res = _authorize_single_folder_unlocked(
+            cua,
+            pid,
+            window_id,
+            win_info,
+            cand,
+            allow_home=allow_home,
+            account_email=account_email,
+        )
+        cur_folders = list(auth_res.get("folders") or cur_folders)
+        results.append(auth_res)
+    return results
+
+
+def add_authorized_folder(
+    cua: CuaClient,
+    target_path: Any,
+    *,
+    allow_home: bool = False,
+    account: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Programmatically authorize `target_path` in Gemini.app's Connected Folders (`folders add <path>`)
+    and atomically persist updated folders to both `folders_cache.json` and `accounts_state.json`.
+    """
+    resolved = validate_authorizable_folder_path(target_path, allow_home=allow_home)
+    try:
+        with dispatch_lock():
+            if account and account.strip().lower() != "auto":
+                pid, window_id, win_info, sw = _switch_account_unlocked(cua, account, force=False)
+                eff_acct: Optional[str] = sw["active_account"]
+            else:
+                pid, window_id, win_info = _find_gemini_window_waiting_lease(cua)
+                eff_acct = (load_accounts_state().get("active_account") or "").strip().lower() or None
+            with native_ax.session_focus_guard(pid):
+                return _authorize_single_folder_unlocked(
+                    cua,
+                    pid,
+                    window_id,
+                    win_info,
+                    resolved,
+                    allow_home=allow_home,
+                    account_email=eff_acct,
+                )
+    finally:
+        cua.end_session()
+
+
+def read_authorized_folders(
+    cua: CuaClient,
+    *,
+    force_refresh: bool = False,
+    account: Optional[str] = None,
+) -> List[Dict[str, str]]:
+    st = load_accounts_state()
+    eff_acct = (account or st.get("active_account") or "").strip().lower() or None
+    if not force_refresh:
+        cached_list = _read_cached_folders(account=eff_acct, require_fresh=True)
+        if cached_list:
+            return cached_list
+
+    try:
+        with dispatch_lock():
+            pid, window_id, win_info = _find_gemini_window_waiting_lease(cua)
+            with native_ax.session_focus_guard(pid):
+                if _can_use_native_ax(win_info):
+                    try:
+                        with _make_native_session(pid) as nax:
+                            we_opened_sidebar = False
+                            try:
+                                if not eff_acct:
+                                    try:
+                                        acct_btn = nax._find_account_menu_button()
+                                        if acct_btn:
+                                            nax.ax.release(acct_btn)
+                                            disc = nax.discover_accounts()
+                                            if disc.get("active_account"):
+                                                eff_acct = str(disc["active_account"]).strip().lower()
+                                                update_accounts_state_observation(
+                                                    active_account=eff_acct,
+                                                    discovered_accounts=disc.get("accounts"),
+                                                )
+                                    except Exception:
+                                        pass
+                                we_opened_sidebar = nax.prepare_new_task_view()
+                                clean = nax.read_authorized_folders()
+                                _write_cached_folders(clean, account=eff_acct)
+                                return clean
+                            finally:
+                                nax.dismiss_open_menu_if_any()
+                                nax.restore_sidebar(we_opened_sidebar)
+                    except native_ax.NativeAXUnavailable:
+                        pass
+                    except DelegateError:
+                        raise
+                    except RuntimeError as exc:
+                        raise _map_native_runtime_error(exc) from exc
+
+                sidebar_was_open = False
+                try:
+                    sidebar_was_open, els = _prepare_new_task_view(cua, pid, window_id)
+                    items = _open_folder_menu_items(cua, pid, window_id, els)
+                    clean = [{"name": it["name"], "path": it["path"], "resolved_path": it["resolved_path"]} for it in items]
+                    _write_cached_folders(clean, account=eff_acct)
+                    return clean
+                finally:
+                    _dismiss_open_menu_if_any(cua, pid, window_id)
+                    _restore_sidebar(cua, pid, window_id, sidebar_was_open)
+    finally:
+        cua.end_session()
+
+
+def read_available_models(cua: CuaClient, *, mode: str = "ask") -> Dict[str, Any]:
+    if mode not in ("ask", "task"):
+        raise DelegateError(
+            f"Unsupported mode '{mode}' for models inspection. Use 'ask' or 'task'.",
+            code="INVALID_MODE",
+        )
+    try:
+        with dispatch_lock():
+            pid, window_id, win_info = _find_gemini_window_waiting_lease(cua)
+            with native_ax.session_focus_guard(pid):
+                if _can_use_native_ax(win_info):
+                    try:
+                        with _make_native_session(pid) as nax:
+                            we_opened_sidebar = False
+                            try:
+                                we_opened_sidebar = nax.prepare_new_view(mode=mode)
+                                info = nax.list_models()
+                                info["mode"] = mode
+                                info["backend"] = "native_ax"
+                                return info
+                            finally:
+                                nax.dismiss_open_popover_if_any()
+                                nax.dismiss_open_menu_if_any()
+                                nax.restore_sidebar(we_opened_sidebar)
+                    except native_ax.NativeAXUnavailable:
+                        pass
+                    except DelegateError:
+                        raise
+                    except RuntimeError as exc:
+                        raise _map_native_runtime_error(exc) from exc
+
+                sidebar_was_open = False
+                try:
+                    sidebar_was_open, els = _prepare_new_view(cua, pid, window_id, mode=mode)
+                    info = _cua_list_models(cua, pid, window_id, els)
+                    info["mode"] = mode
+                    info["backend"] = "cua_driver"
+                    return info
+                finally:
+                    _dismiss_open_popover_if_any(cua, pid, window_id)
+                    _dismiss_open_menu_if_any(cua, pid, window_id)
+                    _restore_sidebar(cua, pid, window_id, sidebar_was_open)
+    finally:
+        cua.end_session()
+
+
+list_available_models = read_available_models
 
 
 def _resolve_unique_folders(
@@ -1115,6 +4387,821 @@ def _resolve_unique_folders(
     return unique_needed
 
 
+# ---------------------------------------------------------------------------
+# Deep Research Plan Confirmation & CUA Thread Sync Fallback
+# ---------------------------------------------------------------------------
+
+
+def _cua_inspect_and_sync_thread(
+    cua: CuaClient,
+    pid: int,
+    window_id: int,
+    *,
+    conversation_id: Optional[str],
+    mode: str,
+    auto_confirm: bool,
+    allow_extract: bool,
+) -> Dict[str, Any]:
+    cua.disable_cursor_overlay()
+    we_opened_sb, sb_els = _cua_ensure_sidebar_open(cua, pid, window_id)
+    sidebar_row: Optional[Dict[str, Any]] = None
+    captured_cid: Optional[str] = None
+    try:
+        rows = _cua_list_sidebar_conversations(sb_els)
+        if conversation_id:
+            sidebar_row = next((r for r in rows if r["conversation_id"] == conversation_id), None)
+            if sidebar_row and not sidebar_row.get("selected") and sidebar_row.get("element_token"):
+                cua.click_token(pid, window_id, sidebar_row["element_token"], post_action_wait="none")
+                time.sleep(0.2)
+        else:
+            sel_row = next((r for r in rows if r.get("selected")), None)
+            if sel_row:
+                sidebar_row = sel_row
+                captured_cid = str(sel_row["conversation_id"])
+
+        st = cua.get_elements(pid, window_id, max_depth=18, max_elements=1200, timeout_ms=5000)
+        els = st["elements"]
+
+        eff_cid = conversation_id or captured_cid
+        if eff_cid:
+            rows_now = _cua_list_sidebar_conversations(els)
+            sidebar_row = next((r for r in rows_now if r["conversation_id"] == eff_cid), sidebar_row)
+
+        def _attach_cid(payload: Dict[str, Any]) -> Dict[str, Any]:
+            if captured_cid and not conversation_id:
+                payload["captured_conversation_id"] = captured_cid
+            return payload
+
+        start_btn = find_element(els, roles=("AXButton",), labels=START_RESEARCH_LABELS)
+        if mode == "deep-research" and start_btn and start_btn.get("enabled") is not False:
+            if auto_confirm:
+                cua.click_token(pid, window_id, start_btn["element_token"], post_action_wait="none")
+                time.sleep(0.15)
+                return _attach_cid(
+                    {"action": "confirmed_plan", "status": "researching", "ui_hint": "Start research clicked"}
+                )
+            return _attach_cid(
+                {
+                    "action": "awaiting_confirmation",
+                    "status": "awaiting_plan_confirmation",
+                    "ui_hint": "Research Plan ready (awaiting Start research confirmation)",
+                }
+            )
+
+        has_stop = find_element(els, roles=("AXButton",), ids=STOP_BTN_IDS, labels=STOP_BTN_LABELS) is not None
+        sb_in_prog = bool(sidebar_row and sidebar_row.get("in_progress"))
+        phase: Optional[str] = None
+        for el in els:
+            for txt in _el_texts(el)[1:] + (str(el.get("value") or ""),):
+                if not txt:
+                    continue
+                for p in native_ax.DEEP_RESEARCH_PROGRESS_PHRASES:
+                    if p in txt:
+                        phase = p
+                        break
+                if phase:
+                    break
+            if phase:
+                break
+
+        copy_btns = find_all_elements(els, roles=("AXButton",), ids=COPY_RESPONSE_IDS, labels=COPY_RESPONSE_LABELS)
+        open_btns = find_all_elements(els, roles=("AXButton",), ids=ARTIFACT_OPEN_IDS, labels=ARTIFACT_OPEN_LABELS)
+
+        if has_stop or sb_in_prog or phase is not None:
+            return _attach_cid(
+                {
+                    "action": "generating",
+                    "is_generating": True,
+                    "progress_phase": phase,
+                    "has_copy_button": bool(copy_btns),
+                    "has_open_canvas": bool(open_btns),
+                    "ui_hint": phase or ("in_progress" if sb_in_prog else "generating"),
+                }
+            )
+
+        if not allow_extract:
+            return _attach_cid(
+                {
+                    "action": "idle",
+                    "is_generating": False,
+                    "has_copy_button": bool(copy_btns),
+                    "has_open_canvas": bool(open_btns),
+                    "ui_hint": "idle",
+                }
+            )
+
+        candidates: List[Tuple[str, str]] = []
+        with native_ax.PasteboardGuard() as pb_guard:
+            if mode == "deep-research" and open_btns:
+                already_close = find_element(els, roles=("AXButton",), labels=CLOSE_CANVAS_LABELS) is not None
+                we_opened_canvas = False
+                if not already_close:
+                    cua.click_token(pid, window_id, open_btns[-1]["element_token"], post_action_wait="none")
+                    we_opened_canvas = True
+                    time.sleep(0.3)
+                try:
+                    c_els = cua.get_elements(pid, window_id, max_depth=18, max_elements=1400, timeout_ms=5000)[
+                        "elements"
+                    ]
+                    c_copies = find_all_elements(
+                        c_els, roles=("AXButton",), ids=COPY_RESPONSE_IDS, labels=COPY_RESPONSE_LABELS
+                    )
+                    if c_copies:
+                        prev_cc = pb_guard.current_change_count()
+                        cua.click_token(pid, window_id, c_copies[-1]["element_token"], post_action_wait="none")
+                        copied = pb_guard.wait_and_read_after(prev_cc, timeout_sec=1.0).strip()
+                        if copied:
+                            candidates.append((copied, "canvas_copy_button" if we_opened_canvas else "copy_button"))
+                    ta_txt = _cua_read_non_composer_textareas(c_els)
+                    if ta_txt:
+                        candidates.append((ta_txt, "canvas_textarea" if we_opened_canvas else "ax_textarea"))
+                finally:
+                    if we_opened_canvas:
+                        c_els2 = cua.get_elements(pid, window_id, max_depth=14, max_elements=600, timeout_ms=4000)[
+                            "elements"
+                        ]
+                        close_btn = find_element(c_els2, roles=("AXButton",), labels=CLOSE_CANVAS_LABELS)
+                        if close_btn:
+                            cua.click_token(pid, window_id, close_btn["element_token"], post_action_wait="none")
+                            time.sleep(0.1)
+                        els = cua.get_elements(pid, window_id, max_depth=18, max_elements=1200, timeout_ms=5000)[
+                            "elements"
+                        ]
+                        copy_btns = find_all_elements(
+                            els, roles=("AXButton",), ids=COPY_RESPONSE_IDS, labels=COPY_RESPONSE_LABELS
+                        )
+
+            if copy_btns:
+                prev_cc = pb_guard.current_change_count()
+                cua.click_token(pid, window_id, copy_btns[-1]["element_token"], post_action_wait="none")
+                copied = pb_guard.wait_and_read_after(prev_cc, timeout_sec=1.0).strip()
+                if copied:
+                    candidates.append((copied, "copy_button"))
+
+        ta_fallback = _cua_read_non_composer_textareas(els)
+        if ta_fallback:
+            candidates.append((ta_fallback, "ax_textarea"))
+
+        if candidates:
+            best_text, best_via = max(
+                candidates,
+                key=lambda item: (len(item[0]), 1 if "copy_button" in item[1] else 0),
+            )
+            return _attach_cid(
+                {
+                    "action": "extracted",
+                    "markdown": best_text,
+                    "extracted_via": best_via,
+                }
+            )
+
+        return _attach_cid({"action": "empty", "is_generating": False, "ui_hint": "awaiting_response"})
+    finally:
+        _restore_sidebar(cua, pid, window_id, not we_opened_sb)
+
+
+def _cua_read_non_composer_textareas(elements: Sequence[Dict[str, Any]]) -> str:
+    chunks: List[str] = []
+    for el in elements:
+        if el.get("role") != "AXTextArea":
+            continue
+        _, lbl, desc, title = _el_texts(el)
+        if native_ax.is_composer_textarea(desc or lbl, title):
+            continue
+        val = str(el.get("value") or "").strip()
+        if val:
+            chunks.append(val)
+    if not chunks:
+        return ""
+    if len(chunks) == 1:
+        return chunks[0]
+    longest = max(chunks, key=len)
+    return longest if len(longest) > len(chunks[-1]) * 1.5 else chunks[-1]
+
+
+def _sync_single_ui_step(
+    meta: Dict[str, Any],
+    *,
+    auto_confirm: bool,
+    allow_extract: bool,
+) -> Dict[str, Any]:
+    """
+    Acquire `dispatch_lock` briefly (~100ms on native AX) to inspect a single `ask` or
+    `deep-research` job's thread, lazily capture `conversation_id` if still `None`,
+    optionally click `开始研究` / `Start research`, or extract the finished response.
+    """
+    cua = CuaClient()
+    mode = str(meta.get("mode") or "ask")
+    conv_id = meta.get("conversation_id")
+
+    try:
+        with dispatch_lock(timeout_sec=10.0):
+            pid, window_id, win_info = _find_gemini_window_waiting_lease(cua, timeout_sec=10.0)
+            with native_ax.session_focus_guard(pid):
+                if _can_use_native_ax(win_info):
+                    try:
+                        with _make_native_session(pid) as nax:
+                            we_opened_sb = False
+                            sidebar_row: Optional[Dict[str, Any]] = None
+                            captured_cid: Optional[str] = None
+                            try:
+                                if conv_id:
+                                    _, sidebar_row, we_opened_sb = nax.select_conversation(str(conv_id))
+                                else:
+                                    sel_row, we_opened_sb = nax.get_selected_conversation()
+                                    if sel_row:
+                                        sidebar_row = sel_row
+                                        captured_cid = str(sel_row["conversation_id"])
+
+                                def _with_cid(payload: Dict[str, Any]) -> Dict[str, Any]:
+                                    if captured_cid and not conv_id:
+                                        payload["captured_conversation_id"] = captured_cid
+                                    return payload
+
+                                prog = nax.inspect_thread_progress(sidebar_row=sidebar_row)
+                                if mode == "deep-research" and prog["has_start_research"]:
+                                    if auto_confirm:
+                                        if nax.click_start_research_if_present():
+                                            return _with_cid(
+                                                {
+                                                    "action": "confirmed_plan",
+                                                    "status": "researching",
+                                                    "ui_hint": "Start research clicked",
+                                                }
+                                            )
+                                    return _with_cid(
+                                        {
+                                            "action": "awaiting_confirmation",
+                                            "status": "awaiting_plan_confirmation",
+                                            "ui_hint": "Research Plan ready (awaiting Start research confirmation)",
+                                        }
+                                    )
+
+                                if prog["is_generating"]:
+                                    return _with_cid(
+                                        {
+                                            "action": "generating",
+                                            "is_generating": True,
+                                            "progress_phase": prog["progress_phase"],
+                                            "has_copy_button": prog["has_copy_button"],
+                                            "has_open_canvas": prog["has_open_canvas"],
+                                            "ui_hint": prog["progress_phase"]
+                                            or ("in_progress" if prog["sidebar_in_progress"] else "generating"),
+                                        }
+                                    )
+
+                                if not allow_extract:
+                                    return _with_cid(
+                                        {
+                                            "action": "idle",
+                                            "is_generating": False,
+                                            "has_copy_button": prog["has_copy_button"],
+                                            "has_open_canvas": prog["has_open_canvas"],
+                                            "ui_hint": "idle",
+                                        }
+                                    )
+
+                                if mode == "deep-research" and not meta.get("plan_confirmed") and not (
+                                    prog["has_copy_button"] or prog["has_open_canvas"]
+                                ):
+                                    return _with_cid(
+                                        {
+                                            "action": "awaiting_plan",
+                                            "is_generating": False,
+                                            "ui_hint": "Waiting for Deep Research plan",
+                                        }
+                                    )
+
+                                md_text, via = nax.extract_finished_response(mode=mode)
+                                if md_text:
+                                    return _with_cid(
+                                        {
+                                            "action": "extracted",
+                                            "markdown": md_text,
+                                            "extracted_via": via,
+                                        }
+                                    )
+                                return _with_cid({"action": "empty", "is_generating": False, "ui_hint": "awaiting_response"})
+                            finally:
+                                nax.restore_sidebar(we_opened_sb)
+                    except native_ax.NativeAXUnavailable:
+                        pass
+
+                return _cua_inspect_and_sync_thread(
+                    cua,
+                    pid,
+                    window_id,
+                    conversation_id=str(conv_id) if conv_id else None,
+                    mode=mode,
+                    auto_confirm=auto_confirm,
+                    allow_extract=allow_extract,
+                )
+    finally:
+        cua.end_session()
+
+
+def _poll_deep_research_plan_confirmation(
+    meta: Dict[str, Any],
+    *,
+    auto_confirm: bool,
+    plan_confirm_timeout: float,
+    poll_interval: float = 1.5,
+) -> Dict[str, Any]:
+    if plan_confirm_timeout <= 0:
+        meta["status"] = "awaiting_plan" if auto_confirm else "awaiting_plan_confirmation"
+        save_job(meta)
+        return meta
+
+    deadline = time.monotonic() + plan_confirm_timeout
+    while True:
+        try:
+            step = _sync_single_ui_step(meta, auto_confirm=auto_confirm, allow_extract=False)
+        except DelegateError as exc:
+            if exc.code == "LOCK_TIMEOUT":
+                step = {"action": "lock_busy"}
+            else:
+                raise
+
+        if not meta.get("conversation_id") and step.get("captured_conversation_id"):
+            meta["conversation_id"] = step["captured_conversation_id"]
+            save_job(meta)
+
+        act = step.get("action")
+        if act == "confirmed_plan":
+            meta["plan_confirmed"] = True
+            meta["plan_confirmed_at"] = datetime.now(timezone.utc).isoformat()
+            meta["status"] = "researching"
+            save_job(meta)
+            return meta
+
+        if act == "awaiting_confirmation" and not auto_confirm:
+            meta["plan_confirmed"] = False
+            meta["status"] = "awaiting_plan_confirmation"
+            save_job(meta)
+            return meta
+
+        phase = str(step.get("progress_phase") or "")
+        is_post_plan_phase = bool(
+            phase
+            and phase
+            not in (
+                "正在加载研究计划…",
+                "正在加载研究计划...",
+                "Loading research plan…",
+                "Loading research plan...",
+            )
+        )
+        has_finished_report = (
+            not step.get("is_generating")
+            and (step.get("has_open_canvas") or step.get("has_copy_button"))
+        )
+        if is_post_plan_phase or has_finished_report:
+            meta["plan_confirmed"] = True
+            meta["status"] = "researching" if is_post_plan_phase else "running"
+            save_job(meta)
+            return meta
+
+        if time.monotonic() >= deadline:
+            meta["plan_confirmed"] = False
+            meta["status"] = "awaiting_plan"
+            save_job(meta)
+            return meta
+
+        time.sleep(min(poll_interval, max(0.2, deadline - time.monotonic())))
+
+
+# ---------------------------------------------------------------------------
+# Unified Task / Ask / Deep-Research Dispatcher (with Wave 2 Quota & Failover)
+# ---------------------------------------------------------------------------
+
+
+def _quota_cache_ttl_for_pct(max_pct: int) -> int:
+    """Adaptive quota cache TTL: 30m at <50%, 15m at 50-79%, 5m at >=80%."""
+    if max_pct >= QUOTA_HIGH_WATER_REFRESH_PCT:
+        return QUOTA_CACHE_TTL_SEC
+    if max_pct >= QUOTA_LOW_WATER_PCT:
+        return QUOTA_MID_WATER_TTL_SEC
+    return QUOTA_LOW_WATER_TTL_SEC
+
+
+def _ensure_fresh_quota_for_account_unlocked(
+    cua: CuaClient,
+    pid: int,
+    window_id: int,
+    win_info: Dict[str, Any],
+    *,
+    active_email: Optional[str],
+    state: Dict[str, Any],
+    config: Dict[str, Any],
+    quota_threshold: int,
+    force_live: bool = False,
+    lazy: bool = True,
+) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Layer-1 Pre-dispatch Quota Gate helper (lazy by default to avoid popping open Gemini.app's
+    Settings -> Usage Limits window on every dispatch):
+      - Default `lazy=True` (and `force_live=False`):
+        * Does NOT open Settings on normal dispatches — relies on zero-popup main-window Layer 2
+          (Model Popover limit check) and Layer 3 (Composer quota banner check).
+        * Only refreshes live `Settings → 用量限额` when:
+          (a) cached quota was previously exhausted AND its cooldown has now expired (confirm reset), OR
+          (b) cached usage is already at high water (`>= 80%`) AND older than `QUOTA_CACHE_TTL_SEC` (5m).
+      - When `force_live=True` (`--check-quota`) or `lazy=False` (`accounts config --lazy-quota off`):
+        * Uses adaptive TTL (`30m` for `<50%`, `15m` for `50-79%`, `5m` for `>=80%`), refreshing live
+          only when missing, past cooldown recovery, or expired.
+    """
+    now = time.time()
+    norm_em = active_email.strip().lower() if active_email else None
+    st_rec = (state.get("accounts") or {}).get(norm_em or "") or {}
+    cached_q = st_rec.get("quota") if isinstance(st_rec.get("quota"), dict) else None
+    cd_until = float(st_rec["cooldown_until"]) if st_rec.get("cooldown_until") else None
+
+    prev_exhausted_ready = bool(
+        cached_q is not None
+        and is_quota_exhausted(cached_q, threshold=quota_threshold)
+        and (
+            (cd_until is not None and cd_until <= now)
+            or (
+                cd_until is None
+                and _is_exhausted_quota_reset_expired(cached_q, threshold=quota_threshold, now_ts=now)
+            )
+        )
+    )
+
+    if cached_q is not None:
+        fetched_at = float(cached_q.get("fetched_at") or 0.0)
+        age = max(0.0, now - fetched_at)
+        max_pct = max_quota_usage_pct(cached_q)
+    else:
+        age = float("inf")
+        max_pct = 0
+
+    if not force_live and lazy:
+        # Only open Settings when confirming cooldown/reset recovery or watching a high-water (>=80%) account
+        needs_high_water_refresh = (
+            cached_q is not None
+            and max_pct >= QUOTA_HIGH_WATER_REFRESH_PCT
+            and age >= QUOTA_CACHE_TTL_SEC
+        )
+        if not prev_exhausted_ready and not needs_high_water_refresh:
+            return cached_q, state
+    elif not force_live:
+        # Non-lazy mode (`--lazy-quota off`): follow adaptive TTL (30m / 15m / 5m)
+        if cached_q is not None and not prev_exhausted_ready:
+            if age < _quota_cache_ttl_for_pct(max_pct):
+                return cached_q, state
+
+    live_q = _read_usage_limits_unlocked(
+        cua,
+        pid,
+        window_id,
+        win_info,
+        force_refresh=bool(prev_exhausted_ready or force_live),
+    )
+    obs_em = norm_em or (str(live_q.get("active_account") or "").strip().lower() or None)
+    exhausted = is_quota_exhausted(live_q, threshold=quota_threshold)
+    cd_until_new = compute_cooldown_until(live_q, threshold=quota_threshold) if exhausted else None
+    extra_tier = live_q.get("ax_detected_tier")
+    updated_state = update_accounts_state_observation(
+        active_account=obs_em,
+        discovered_accounts=live_q.get("accounts"),
+        tier=extra_tier,
+        tier_source="ax" if extra_tier else None,
+        quota=live_q,
+        cooldown_until=cd_until_new,
+        clear_cooldown=not exhausted,
+        cooldown_reason="quota_threshold_reached" if exhausted else None,
+    )
+    return live_q, updated_state
+
+
+def _attempt_single_account_ui_dispatch_unlocked(
+    cua: CuaClient,
+    pid: int,
+    window_id: int,
+    win_info: Dict[str, Any],
+    *,
+    mode: str,
+    model: Optional[str],
+    thinking: Optional[str],
+    composer_prompt: str,
+    required_paths: List[Path],
+    allow_home: bool,
+    active_account: Optional[str],
+    guard_silent_downgrade: bool,
+) -> Dict[str, Any]:
+    """
+    Execute a single UI dispatch attempt on the currently active account inside `dispatch_lock`,
+    enforcing Layer-2 (model popover quota/downgrade gate) and Layer-3 (composer quota banner gate).
+    """
+    mounted_folders: List[Dict[str, str]] = []
+    window_title = ""
+    started = False
+    backend_used = "cua_driver"
+    conversation_id: Optional[str] = None
+    model_selection_info: Dict[str, Any] = {}
+    observed_active_account: Optional[str] = active_account
+
+    def _resolve_targets(live_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return _resolve_unique_folders(required_paths, live_items, allow_home=allow_home)
+
+    guard_default = bool(guard_silent_downgrade or mode == "task")
+
+    if _can_use_native_ax(win_info):
+        try:
+            with _make_native_session(pid) as nax:
+                we_opened_sidebar = False
+                we_opened_for_cid = False
+                try:
+                    # Passively observe active account if unknown and sidebar is already open
+                    if not observed_active_account:
+                        acct_btn = nax._find_account_menu_button()
+                        if acct_btn:
+                            nax.ax.release(acct_btn)
+                            try:
+                                disc_p = nax.discover_accounts()
+                                if disc_p.get("active_account"):
+                                    observed_active_account = disc_p["active_account"]
+                                    update_accounts_state_observation(
+                                        active_account=observed_active_account,
+                                        discovered_accounts=disc_p.get("accounts"),
+                                    )
+                            except Exception:
+                                pass
+
+                    before_ids: List[str] = []
+                    if mode in ("ask", "deep-research"):
+                        we_opened_for_cid = nax.ensure_sidebar_open()
+                        before_ids = [r["conversation_id"] for r in nax.list_sidebar_conversations()]
+
+                    we_opened_prep = nax.prepare_new_view(mode=mode)
+                    we_opened_sidebar = we_opened_for_cid or we_opened_prep
+
+                    # Layer 3 pre-submit composer quota banner check
+                    if guard_silent_downgrade:
+                        banner_pre = nax.check_composer_quota_banner()
+                        if banner_pre:
+                            raise DelegateError(
+                                f"Gemini.app composer displayed quota limit banner ('{banner_pre}'). "
+                                "Refusing to submit on a downgraded model.",
+                                code="QUOTA_EXHAUSTED",
+                                details={"account": observed_active_account, "banner": banner_pre},
+                            )
+
+                    if mode == "task":
+                        live_folders, mounted_folders = nax.mount_folders(_resolve_targets)
+                        _write_cached_folders(live_folders, account=observed_active_account)
+
+                    # Layer 2 model selection & silent-downgrade popover gate
+                    if model or thinking or (guard_silent_downgrade and mode == "task"):
+                        model_selection_info = nax.select_model(
+                            model,
+                            thinking,
+                            mode=mode,
+                            guard_default_quota=guard_default and guard_silent_downgrade,
+                        )
+
+                    if guard_silent_downgrade:
+                        banner_post_model = nax.check_composer_quota_banner()
+                        if banner_post_model:
+                            raise DelegateError(
+                                f"Gemini.app composer displayed quota limit banner ('{banner_post_model}'). "
+                                "Refusing to submit on a downgraded model.",
+                                code="QUOTA_EXHAUSTED",
+                                details={"account": observed_active_account, "banner": banner_post_model},
+                            )
+
+                    window_title, started = nax.insert_prompt_and_submit(composer_prompt)
+
+                    if mode in ("ask", "deep-research"):
+                        cid, opened_post = nax.capture_new_conversation_id(before_ids, timeout_sec=5.0)
+                        conversation_id = cid
+                        we_opened_sidebar = we_opened_sidebar or opened_post
+
+                    return {
+                        "backend": "native_ax",
+                        "mounted_folders": mounted_folders,
+                        "model_selection_info": model_selection_info,
+                        "window_title": window_title,
+                        "started": started,
+                        "conversation_id": conversation_id,
+                        "active_account": observed_active_account,
+                    }
+                finally:
+                    nax.dismiss_open_popover_if_any()
+                    nax.dismiss_open_menu_if_any()
+                    nax.restore_sidebar(we_opened_sidebar)
+        except native_ax.NativeAXUnavailable:
+            pass
+        except DelegateError:
+            raise
+        except RuntimeError as exc:
+            raise _map_native_runtime_error(exc, requested_model=model) from exc
+
+    # CUA fallback path
+    sidebar_was_open = False
+    try:
+        before_ids_cua: List[str] = []
+        if mode in ("ask", "deep-research"):
+            we_opened_pre, sb_pre_els = _cua_ensure_sidebar_open(cua, pid, window_id)
+            sidebar_was_open = not we_opened_pre
+            before_ids_cua = [r["conversation_id"] for r in _cua_list_sidebar_conversations(sb_pre_els)]
+            _, cur_els = _prepare_new_view(cua, pid, window_id, mode=mode)
+        else:
+            sidebar_was_open, cur_els = _prepare_new_view(cua, pid, window_id, mode=mode)
+
+        if guard_silent_downgrade:
+            cua_banner = detect_cua_composer_quota_banner(cur_els)
+            if cua_banner:
+                raise DelegateError(
+                    f"Gemini.app composer displayed quota limit banner ('{cua_banner}'). "
+                    "Refusing to submit on a downgraded model.",
+                    code="QUOTA_EXHAUSTED",
+                    details={"account": observed_active_account, "banner": cua_banner},
+                )
+
+        if mode == "task":
+            clean_live, mounted_folders, cur_els = _cua_mount_folders(
+                cua, pid, window_id, cur_els, _resolve_targets
+            )
+            _write_cached_folders(clean_live, account=observed_active_account)
+
+        if model or thinking or (guard_silent_downgrade and mode == "task"):
+            model_selection_info, cur_els = _cua_select_model(
+                cua,
+                pid,
+                window_id,
+                cur_els,
+                model=model,
+                thinking=thinking,
+                mode=mode,
+                guard_default_quota=guard_default and guard_silent_downgrade,
+            )
+
+        textarea = find_composer_element(cur_els)
+        if not textarea:
+            st = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)
+            textarea = find_composer_element(st["elements"])
+        if not textarea:
+            raise DelegateError("Could not find composer AXTextArea input box.", code="TEXTAREA_MISSING")
+        cua.type_into(pid, window_id, textarea["element_token"], composer_prompt, post_action_wait="none")
+        time.sleep(0.2)
+
+        st_send = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)
+        send_btn = find_element(st_send["elements"], roles=("AXButton",), ids=SEND_BTN_IDS, labels=SEND_BTN_LABELS)
+        if not send_btn:
+            raise DelegateError("Inserted prompt, but submit button did not appear.", code="SEND_BTN_MISSING")
+        cua.click_token(pid, window_id, send_btn["element_token"], post_action_wait="none")
+
+        poll_deadline = time.monotonic() + 1.5
+        st_after_els: List[Dict[str, Any]] = []
+        while True:
+            time.sleep(0.2)
+            st_after = cua.get_elements(pid, window_id, max_depth=12, max_elements=250, timeout_ms=5000)
+            st_after_els = st_after["elements"]
+            if find_element(st_after_els, roles=("AXButton",), ids=STOP_BTN_IDS, labels=STOP_BTN_LABELS):
+                started = True
+                break
+            if time.monotonic() >= poll_deadline:
+                started = False
+                break
+        win_el = find_element(st_after_els, roles=("AXWindow",))
+        window_title = str((win_el or {}).get("title") or (win_el or {}).get("label") or "")
+
+        if mode in ("ask", "deep-research"):
+            before_set = set(before_ids_cua)
+            cid_deadline = time.monotonic() + 5.0
+            _, sb_post_els = _cua_ensure_sidebar_open(cua, pid, window_id)
+            while True:
+                rows_post = _cua_list_sidebar_conversations(sb_post_els)
+                new_row = next((r for r in rows_post if r["conversation_id"] not in before_set), None)
+                if new_row:
+                    conversation_id = str(new_row["conversation_id"])
+                    break
+                if time.monotonic() >= cid_deadline:
+                    sel_row = next((r for r in rows_post if r.get("selected")), None)
+                    if sel_row:
+                        conversation_id = str(sel_row["conversation_id"])
+                    break
+                time.sleep(0.25)
+                sb_post_els = cua.get_elements(pid, window_id, max_depth=14, max_elements=800, timeout_ms=4000)[
+                    "elements"
+                ]
+
+        return {
+            "backend": backend_used,
+            "mounted_folders": mounted_folders,
+            "model_selection_info": model_selection_info,
+            "window_title": window_title,
+            "started": started,
+            "conversation_id": conversation_id,
+            "active_account": observed_active_account,
+        }
+    finally:
+        _dismiss_open_popover_if_any(cua, pid, window_id)
+        _dismiss_open_menu_if_any(cua, pid, window_id)
+        _restore_sidebar(cua, pid, window_id, sidebar_was_open)
+
+
+def _probe_unknown_accounts_when_idle_unlocked(
+    cua: CuaClient,
+    pid: int,
+    window_id: int,
+    win_info: Dict[str, Any],
+    *,
+    cur_active: Optional[str],
+    signed_in: Sequence[str],
+    state: Dict[str, Any],
+    config: Dict[str, Any],
+    quota_threshold: int,
+) -> Tuple[int, int, Dict[str, Any], Optional[str], Dict[str, Any]]:
+    """
+    Zero-config onboarding optimization for `--account auto` / `auto_switch`:
+    When `Gemini.app` is idle (0 active tasks) and the currently active account is NOT `ultra`,
+    automatically probe any unscanned (`unknown`-tier) signed-in accounts so a higher-tier
+    `Ultra` account is discovered and used immediately without requiring a manual `accounts scan`.
+
+    Stops early as soon as a healthy (`not exhausted`) `ultra` account is found to minimize restarts.
+    """
+    if not cur_active or len(signed_in) <= 1:
+        return pid, window_id, win_info, cur_active, state
+
+    cur_tier, _ = resolve_effective_tier(cur_active, state=state, config=config)
+    if cur_tier == "ultra":
+        return pid, window_id, win_info, cur_active, state
+
+    unknown_others = [
+        em
+        for em in signed_in
+        if em != cur_active and resolve_effective_tier(em, state=state, config=config)[0] == "unknown"
+    ]
+    if not unknown_others:
+        return pid, window_id, win_info, cur_active, state
+
+    cur_pid, cur_wid, cur_win = pid, window_id, win_info
+    cur_email: Optional[str] = cur_active
+    cur_state = state
+
+    lazy_quota = bool(config.get("lazy_quota_check", True))
+    for candidate in unknown_others:
+        cur_pid, cur_wid, cur_win, sw_info = _switch_account_unlocked(cua, candidate, force=True)
+        cur_email = sw_info["active_account"]
+        quota: Optional[Dict[str, Any]] = None
+        extra_ax: List[str] = []
+        if not lazy_quota:
+            quota = _read_usage_limits_unlocked(cua, cur_pid, cur_wid, cur_win, force_refresh=False)
+            if quota.get("ax_detected_tier"):
+                extra_ax = [f"Google AI {quota['ax_detected_tier'].capitalize()}"]
+        det_tier, det_src, _ = _detect_active_account_tier_unlocked(
+            cua,
+            cur_pid,
+            cur_wid,
+            cur_win,
+            active_email=cur_email,
+            config=config,
+            extra_ax_texts=extra_ax,
+            allow_ocr=True,
+        )
+        exhausted = is_quota_exhausted(quota, threshold=quota_threshold) if quota is not None else False
+        cd_until = compute_cooldown_until(quota, threshold=quota_threshold) if (quota and exhausted) else None
+        cur_state = update_accounts_state_observation(
+            active_account=cur_email,
+            discovered_accounts=list(signed_in),
+            tier=det_tier,
+            tier_source=det_src,
+            quota=quota,
+            cooldown_until=cd_until,
+            clear_cooldown=bool(quota is not None and not exhausted),
+            cooldown_reason="quota_threshold_reached" if exhausted else None,
+        )
+        eff_tier, _ = resolve_effective_tier(cur_email, state=cur_state, config=config)
+        if eff_tier == "ultra" and not exhausted:
+            break
+
+    return cur_pid, cur_wid, cur_win, cur_email, cur_state
+
+
+def _enrich_folder_not_authorized_error(
+    exc: DelegateError,
+    *,
+    account: Optional[str] = None,
+    failover_history: Optional[List[Dict[str, Any]]] = None,
+) -> DelegateError:
+    target = str((exc.details or {}).get("target") or "<path>")
+    msg = str(exc)
+    if "folders add" not in msg:
+        msg = (
+            f"{msg} Run `gemini-app-delegate folders add {target}` "
+            "or pass `--auto-authorize-folder` to authorize it automatically."
+        )
+    details = dict(exc.details or {})
+    if account:
+        details["account"] = account
+    if failover_history:
+        details["failover_history"] = list(failover_history)
+    return DelegateError(msg, code=exc.code, details=details)
+
+
 def dispatch_task(
     cua: CuaClient,
     *,
@@ -1127,124 +5214,589 @@ def dispatch_task(
     allow_home: bool,
     caller: str,
     lang: str = "auto",
+    mode: str = "task",
+    model: Optional[str] = None,
+    thinking: Optional[str] = None,
+    auto_confirm: bool = True,
+    plan_confirm_timeout: float = 45.0,
+    account: Optional[str] = None,
+    quota_threshold: Optional[int] = None,
+    check_quota: bool = False,
+    force_switch: bool = False,
+    failover: bool = True,
+    auto_authorize_folder: bool = False,
+    title: Optional[str] = None,
 ) -> Dict[str, Any]:
+    config = load_accounts_config()
+    eff_threshold = validate_quota_threshold(
+        quota_threshold if quota_threshold is not None else config.get("quota_threshold")
+    )
+    validate_mode_options(
+        mode=mode,
+        direct_edit=direct_edit,
+        thinking=thinking,
+        quota_threshold=eff_threshold,
+    )
+
+    eff_account_req: Optional[str] = account
+    if eff_account_req is None:
+        if config.get("default_account"):
+            eff_account_req = str(config["default_account"]).strip().lower()
+        elif config.get("auto_switch"):
+            eff_account_req = "auto"
+    elif eff_account_req:
+        eff_account_req = eff_account_req.strip().lower()
+
+    multi_account_active = bool(
+        eff_account_req is not None or check_quota or bool(config.get("auto_switch", False))
+    )
+    prefer_highest = bool(config.get("prefer_highest_tier_when_idle", True))
+    eff_auto_authorize = bool(auto_authorize_folder or config.get("auto_authorize_folders", False))
+
     dispatch_started = time.monotonic()
     resolved_lang = detect_prompt_lang(prompt, lang)
-    cached_folders = _read_cached_folders()
-    default_root = choose_default_handoff_root(cached_folders)
-    effective_workdir = workdir.resolve() if workdir else default_root
-    effective_workdir.mkdir(parents=True, exist_ok=True)
+    explicit_workdir = workdir.resolve() if workdir is not None else None
+    if explicit_workdir is not None:
+        explicit_workdir.mkdir(parents=True, exist_ok=True)
+
+    inline_context_info: Optional[Dict[str, Any]] = None
+    inline_composer_prompt = ""
+    if mode in ("ask", "deep-research"):
+        inline_composer_prompt, inline_context_info = build_inline_prompt_with_context(
+            prompt,
+            context_files,
+            workdir=explicit_workdir,
+            budget_chars=INLINE_CONTEXT_BUDGET_CHARS,
+            lang=resolved_lang,
+        )
 
     job_id = make_job_id()
-    is_dedicated_handoff = workdir is None or effective_workdir == default_root
-    if is_dedicated_handoff:
-        job_dir = effective_workdir / job_id
-    else:
-        job_dir = effective_workdir / ".gemini-handoff" / job_id
-        ensure_git_local_exclude(effective_workdir, ".gemini-handoff/")
+    resolved_extras = [p.resolve() for p in extra_folders]
+    explicit_result_file = result_file.resolve() if result_file is not None else None
 
-    job_dir.mkdir(parents=True, exist_ok=True)
-    task_file = job_dir / "task.md"
-    final_result_file = result_file.resolve() if result_file else (job_dir / "result.md")
-    final_result_file.parent.mkdir(parents=True, exist_ok=True)
+    # Paths known independently of any account's default_root for workdir-aware account ranking
+    routing_required_paths: List[Path] = []
+    if mode == "task":
+        if explicit_workdir is not None:
+            routing_required_paths.append(explicit_workdir)
+        if explicit_result_file is not None:
+            routing_required_paths.append(explicit_result_file.parent)
+        routing_required_paths.extend(resolved_extras)
 
-    required_paths: List[Path] = [effective_workdir, task_file.parent, final_result_file.parent] + [
-        p.resolve() for p in extra_folders
-    ]
+    def _prepare_job_artifacts_for_account(
+        target_acct: Optional[str],
+    ) -> Tuple[Path, Path, Path, Path, str, List[Path]]:
+        acct_folders = _read_cached_folders(account=target_acct)
+        default_root = choose_default_handoff_root(acct_folders)
+        eff_wd = explicit_workdir if explicit_workdir is not None else default_root
+        eff_wd.mkdir(parents=True, exist_ok=True)
+        is_dedicated = explicit_workdir is None or eff_wd == default_root
+        if is_dedicated:
+            j_dir = eff_wd / job_id
+        else:
+            j_dir = eff_wd / ".gemini-handoff" / job_id
+            ensure_git_local_exclude(eff_wd, ".gemini-handoff/")
+        j_dir.mkdir(parents=True, exist_ok=True)
+        t_file = j_dir / "task.md"
+        r_file = explicit_result_file if explicit_result_file is not None else (j_dir / "result.md")
+        r_file.parent.mkdir(parents=True, exist_ok=True)
+        t_md = build_task_markdown(
+            job_id=job_id,
+            prompt=prompt,
+            workdir=eff_wd,
+            result_file=r_file,
+            context_files=context_files,
+            direct_edit=direct_edit,
+            caller=caller,
+            lang=resolved_lang,
+            mode=mode,
+            model=model,
+            thinking=thinking,
+        )
+        t_file.write_text(t_md, encoding="utf-8")
+        resolved_title = derive_task_title(prompt, workdir=eff_wd, explicit_title=title)
+        if mode == "task":
+            c_prompt = build_dispatch_prompt(t_file, r_file, resolved_lang, title=resolved_title)
+            req_p = [eff_wd, t_file.parent, r_file.parent] + list(resolved_extras)
+        else:
+            c_prompt = (
+                f"{resolved_title}\n\n{inline_composer_prompt}"
+                if (title and title.strip())
+                else inline_composer_prompt
+            )
+            req_p = []
+        return eff_wd, j_dir, t_file, r_file, c_prompt, req_p, resolved_title
 
-    task_md = build_task_markdown(
-        job_id=job_id,
-        prompt=prompt,
-        workdir=effective_workdir,
-        result_file=final_result_file,
-        context_files=context_files,
-        direct_edit=direct_edit,
-        caller=caller,
-        lang=resolved_lang,
-    )
-    task_file.write_text(task_md, encoding="utf-8")
+    attempt_res: Optional[Dict[str, Any]] = None
+    dispatched_account: Optional[str] = None
+    dispatched_tier: Optional[str] = None
+    failover_history: List[Dict[str, Any]] = []
+    auto_authorized_records: List[Dict[str, Any]] = []
+    effective_workdir: Optional[Path] = explicit_workdir
+    job_dir: Optional[Path] = None
+    task_file: Optional[Path] = None
+    final_result_file: Optional[Path] = explicit_result_file
+    resolved_job_title: str = derive_task_title(prompt, workdir=explicit_workdir, explicit_title=title)
 
-    short_prompt = build_dispatch_prompt(task_file, final_result_file, resolved_lang)
+    try:
+        with dispatch_lock():
+            pid, window_id, win_info = _find_gemini_window_waiting_lease(cua)
+            with native_ax.session_focus_guard(pid):
+                initial_state = load_accounts_state()
 
-    pid, window_id, win_info = cua.find_gemini_window()
-    mounted_folders: List[Dict[str, str]] = []
-    window_title = ""
-    started = False
-    backend_used = "cua_driver"
-
-    def _resolve_targets(live_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        return _resolve_unique_folders(required_paths, live_items, allow_home=allow_home)
-
-    with dispatch_lock():
-        native_done = False
-        if _can_use_native_ax(win_info):
-            try:
-                with _make_native_session(pid) as nax:
-                    we_opened_sidebar = False
+                if not multi_account_active:
+                    live_acct = initial_state.get("active_account")
+                    (
+                        effective_workdir,
+                        job_dir,
+                        task_file,
+                        final_result_file,
+                        composer_prompt,
+                        required_paths,
+                        resolved_job_title,
+                    ) = _prepare_job_artifacts_for_account(live_acct)
                     try:
-                        we_opened_sidebar = nax.prepare_new_task_view()
-                        live_folders, mounted_folders = nax.mount_folders(_resolve_targets)
-                        _write_cached_folders(live_folders)
-                        window_title, started = nax.insert_prompt_and_submit(short_prompt)
-                        backend_used = "native_ax"
-                        native_done = True
-                    finally:
-                        nax.dismiss_open_menu_if_any()
-                        nax.restore_sidebar(we_opened_sidebar)
-            except native_ax.NativeAXUnavailable:
-                native_done = False
-            except DelegateError:
-                raise
-            except RuntimeError as exc:
-                raise _map_native_runtime_error(exc) from exc
+                        attempt_res = _attempt_single_account_ui_dispatch_unlocked(
+                            cua,
+                            pid,
+                            window_id,
+                            win_info,
+                            mode=mode,
+                            model=model,
+                            thinking=thinking,
+                            composer_prompt=composer_prompt,
+                            required_paths=required_paths,
+                            allow_home=allow_home,
+                            active_account=live_acct,
+                            guard_silent_downgrade=bool(model),
+                        )
+                    except DelegateError as exc:
+                        can_auto_auth = exc.code == "FOLDER_NOT_AUTHORIZED" or (
+                            exc.code == "HOME_MOUNT_REFUSED"
+                            and not allow_home
+                            and all(rp.resolve() != Path.home().resolve() for rp in required_paths)
+                        )
+                        if can_auto_auth and eff_auto_authorize:
+                            added = _authorize_missing_paths_unlocked(
+                                cua,
+                                pid,
+                                window_id,
+                                win_info,
+                                required_paths=required_paths,
+                                allow_home=allow_home,
+                                account_email=live_acct,
+                            )
+                            auto_authorized_records.extend(added)
+                            attempt_res = _attempt_single_account_ui_dispatch_unlocked(
+                                cua,
+                                pid,
+                                window_id,
+                                win_info,
+                                mode=mode,
+                                model=model,
+                                thinking=thinking,
+                                composer_prompt=composer_prompt,
+                                required_paths=required_paths,
+                                allow_home=allow_home,
+                                active_account=live_acct,
+                                guard_silent_downgrade=bool(model),
+                            )
+                        elif exc.code == "FOLDER_NOT_AUTHORIZED":
+                            raise _enrich_folder_not_authorized_error(exc, account=live_acct) from exc
+                        else:
+                            raise
 
-        if not native_done:
-            sidebar_was_open = False
-            try:
-                sidebar_was_open, els = _prepare_new_task_view(cua, pid, window_id)
-                clean_live, mounted_folders, cur_els = _cua_mount_folders(
-                    cua, pid, window_id, els, _resolve_targets
+                    dispatched_account = attempt_res.get("active_account")
+                    if dispatched_account:
+                        st_now = load_accounts_state()
+                        dispatched_tier, _ = resolve_effective_tier(dispatched_account, state=st_now, config=config)
+                else:
+                    # Wave 2/3 Multi-Account Workdir-Aware Priority Router + 3-Layer Quota Guard + Auto-Failover
+                    disc = _discover_accounts_unlocked(cua, pid, window_id, win_info)
+                    cur_active = (disc.get("active_account") or "").strip().lower() or None
+                    signed_in = [str(x).strip().lower() for x in (disc.get("accounts") or []) if x]
+                    if cur_active and cur_active not in signed_in:
+                        signed_in.insert(0, cur_active)
+
+                    state = update_accounts_state_observation(
+                        active_account=cur_active,
+                        discovered_accounts=signed_in,
+                    )
+                    task_info = _inspect_active_tasks_unlocked(cua, pid, window_id, win_info)
+                    has_active_tasks = bool(task_info["has_active_task"])
+
+                    # Passively detect active account tier if still unknown
+                    if cur_active:
+                        cur_tier, _ = resolve_effective_tier(cur_active, state=state, config=config)
+                        if cur_tier == "unknown":
+                            t_det, t_src, _ = _detect_active_account_tier_unlocked(
+                                cua,
+                                pid,
+                                window_id,
+                                win_info,
+                                active_email=cur_active,
+                                config=config,
+                                allow_ocr=True,
+                            )
+                            state = update_accounts_state_observation(
+                                active_account=cur_active,
+                                tier=t_det,
+                                tier_source=t_src,
+                            )
+
+                    wants_auto_route = eff_account_req == "auto" or (
+                        eff_account_req is None and bool(config.get("auto_switch", False))
+                    )
+                    if wants_auto_route and prefer_highest and not has_active_tasks and cur_active and len(signed_in) > 1:
+                        pid, window_id, win_info, cur_active, state = _probe_unknown_accounts_when_idle_unlocked(
+                            cua,
+                            pid,
+                            window_id,
+                            win_info,
+                            cur_active=cur_active,
+                            signed_in=signed_in,
+                            state=state,
+                            config=config,
+                            quota_threshold=eff_threshold,
+                        )
+
+                    excluded: set[str] = set()
+                    auto_auth_attempted: set[str] = set()
+                    can_failover = bool(
+                        failover
+                        and (eff_account_req in (None, "auto") or bool(config.get("auto_switch", False)))
+                        and not (eff_account_req and eff_account_req != "auto")
+                    )
+                    lazy_quota_cfg = bool(config.get("lazy_quota_check", True))
+                    use_lazy_quota = bool(not check_quota and lazy_quota_cfg)
+                    max_attempts = max(1, len(signed_in) + 1)
+
+                    for _ in range(max_attempts):
+                        state = load_accounts_state()
+                        ranked = rank_accounts(
+                            signed_in or ([cur_active] if cur_active else []),
+                            state=state,
+                            config=config,
+                            quota_threshold=eff_threshold,
+                            required_paths=routing_required_paths,
+                            allow_home=allow_home,
+                        )
+
+                        if eff_account_req is None and check_quota and not config.get("auto_switch"):
+                            target_em = cur_active
+                            need_switch = False
+                        else:
+                            choice = choose_account_for_dispatch(
+                                ranked,
+                                active_account=cur_active,
+                                requested_account=eff_account_req or "auto",
+                                has_active_tasks=has_active_tasks,
+                                prefer_highest_tier_when_idle=prefer_highest,
+                                excluded_accounts=excluded,
+                            )
+                            target_em = choice["target_account"]
+                            need_switch = bool(choice["requires_switch"])
+
+                        if need_switch and target_em:
+                            pid, window_id, win_info, sw_info = _switch_account_unlocked(
+                                cua, target_em, force=force_switch
+                            )
+                            cur_active = sw_info["active_account"]
+                            has_active_tasks = False
+                            state = load_accounts_state()
+                            sw_tier, _ = resolve_effective_tier(cur_active, state=state, config=config)
+                            if sw_tier == "unknown":
+                                t_det2, t_src2, _ = _detect_active_account_tier_unlocked(
+                                    cua,
+                                    pid,
+                                    window_id,
+                                    win_info,
+                                    active_email=cur_active,
+                                    config=config,
+                                    allow_ocr=True,
+                                )
+                                state = update_accounts_state_observation(
+                                    active_account=cur_active,
+                                    tier=t_det2,
+                                    tier_source=t_src2,
+                                )
+
+                        (
+                            effective_workdir,
+                            job_dir,
+                            task_file,
+                            final_result_file,
+                            composer_prompt,
+                            required_paths,
+                            resolved_job_title,
+                        ) = _prepare_job_artifacts_for_account(cur_active)
+
+                        # Layer 1: Lazy-by-default Pre-dispatch Usage Limits (`用量限额`) check
+                        quota_now, state = _ensure_fresh_quota_for_account_unlocked(
+                            cua,
+                            pid,
+                            window_id,
+                            win_info,
+                            active_email=cur_active,
+                            state=state,
+                            config=config,
+                            quota_threshold=eff_threshold,
+                            force_live=bool(check_quota),
+                            lazy=use_lazy_quota,
+                        )
+                        if is_quota_exhausted(quota_now, threshold=eff_threshold):
+                            cd_ts = compute_cooldown_until(quota_now, threshold=eff_threshold)
+                            state = update_accounts_state_observation(
+                                active_account=cur_active,
+                                quota=quota_now,
+                                cooldown_until=cd_ts,
+                                cooldown_reason="quota_threshold_reached",
+                            )
+                            if cur_active:
+                                excluded.add(cur_active)
+                            failover_history.append(
+                                {
+                                    "account": cur_active,
+                                    "code": "QUOTA_EXHAUSTED",
+                                    "max_used_pct": max_quota_usage_pct(quota_now),
+                                    "cooldown_until": cd_ts,
+                                }
+                            )
+                            remaining_elig = [
+                                r for r in ranked if r["eligible"] and r["email"] not in excluded
+                            ]
+                            if can_failover and remaining_elig:
+                                continue
+                            if can_failover and not any(
+                                h.get("code") == "FOLDER_NOT_AUTHORIZED" for h in failover_history
+                            ):
+                                ranked_after = rank_accounts(
+                                    signed_in,
+                                    state=state,
+                                    config=config,
+                                    quota_threshold=eff_threshold,
+                                    required_paths=routing_required_paths,
+                                    allow_home=allow_home,
+                                )
+                                choose_account_for_dispatch(
+                                    ranked_after,
+                                    active_account=cur_active,
+                                    requested_account="auto",
+                                    has_active_tasks=has_active_tasks,
+                                    excluded_accounts=excluded,
+                                )
+                            raise DelegateError(
+                                f"Account '{cur_active or 'current'}' has reached quota threshold "
+                                f"({max_quota_usage_pct(quota_now)}% >= {eff_threshold}%) with 0 AI credits remaining.",
+                                code="QUOTA_EXHAUSTED",
+                                details={
+                                    "account": cur_active,
+                                    "quota_threshold": eff_threshold,
+                                    "quota": quota_now,
+                                    "cooldown_until": cd_ts,
+                                    "failover_history": failover_history,
+                                },
+                            )
+
+                        # Layers 2 & 3 (+ Folder Authorization / Failover): Attempt UI dispatch
+                        try:
+                            attempt_res = _attempt_single_account_ui_dispatch_unlocked(
+                                cua,
+                                pid,
+                                window_id,
+                                win_info,
+                                mode=mode,
+                                model=model,
+                                thinking=thinking,
+                                composer_prompt=composer_prompt,
+                                required_paths=required_paths,
+                                allow_home=allow_home,
+                                active_account=cur_active,
+                                guard_silent_downgrade=True,
+                            )
+                            dispatched_account = cur_active
+                            dispatched_tier, _ = (
+                                resolve_effective_tier(cur_active, state=load_accounts_state(), config=config)
+                                if cur_active
+                                else ("unknown", "unknown")
+                            )
+                            break
+                        except DelegateError as exc:
+                            is_folder_unauth = exc.code == "FOLDER_NOT_AUTHORIZED" or (
+                                exc.code == "HOME_MOUNT_REFUSED"
+                                and not allow_home
+                                and all(rp.resolve() != Path.home().resolve() for rp in required_paths)
+                            )
+                            if is_folder_unauth:
+                                acct_key = cur_active or "__current__"
+                                if eff_auto_authorize and acct_key not in auto_auth_attempted:
+                                    auto_auth_attempted.add(acct_key)
+                                    added = _authorize_missing_paths_unlocked(
+                                        cua,
+                                        pid,
+                                        window_id,
+                                        win_info,
+                                        required_paths=required_paths,
+                                        allow_home=allow_home,
+                                        account_email=cur_active,
+                                    )
+                                    auto_authorized_records.extend(added)
+                                    attempt_res = _attempt_single_account_ui_dispatch_unlocked(
+                                        cua,
+                                        pid,
+                                        window_id,
+                                        win_info,
+                                        mode=mode,
+                                        model=model,
+                                        thinking=thinking,
+                                        composer_prompt=composer_prompt,
+                                        required_paths=required_paths,
+                                        allow_home=allow_home,
+                                        active_account=cur_active,
+                                        guard_silent_downgrade=True,
+                                    )
+                                    dispatched_account = cur_active
+                                    dispatched_tier, _ = (
+                                        resolve_effective_tier(
+                                            cur_active, state=load_accounts_state(), config=config
+                                        )
+                                        if cur_active
+                                        else ("unknown", "unknown")
+                                    )
+                                    break
+
+                                if exc.code == "FOLDER_NOT_AUTHORIZED":
+                                    # Skip this account WITHOUT placing it into quota cooldown!
+                                    if cur_active:
+                                        excluded.add(cur_active)
+                                    failover_history.append(
+                                        {
+                                            "account": cur_active,
+                                            "code": "FOLDER_NOT_AUTHORIZED",
+                                            "error": str(exc),
+                                        }
+                                    )
+                                    remaining_elig = [
+                                        r for r in ranked if r["eligible"] and r["email"] not in excluded
+                                    ]
+                                    if can_failover and remaining_elig:
+                                        continue
+                                    raise _enrich_folder_not_authorized_error(
+                                        exc, account=cur_active, failover_history=failover_history
+                                    ) from exc
+                                raise
+
+                            if exc.code not in ("MODEL_QUOTA_EXHAUSTED", "QUOTA_EXHAUSTED"):
+                                raise
+
+                            # Layer 2/3 hit exhaustion: if cached quota is missing, stale, not yet
+                            # showing exhaustion, or lacking a future reset timestamp, do ONE best-effort
+                            # live Settings read (force_refresh=True) to capture accurate `resets_at_ts`!
+                            now_ex = time.time()
+                            q_age = (
+                                now_ex - float(quota_now.get("fetched_at") or 0.0)
+                                if isinstance(quota_now, dict)
+                                else float("inf")
+                            )
+                            has_future_reset = isinstance(quota_now, dict) and any(
+                                quota_now.get(k) and float(quota_now[k]) > now_ex
+                                for k in ("current_resets_at_ts", "weekly_resets_at_ts")
+                            )
+                            need_live_ex_q = (
+                                not isinstance(quota_now, dict)
+                                or q_age >= QUOTA_CACHE_TTL_SEC
+                                or not is_quota_exhausted(quota_now, threshold=eff_threshold)
+                                or not has_future_reset
+                            )
+                            if need_live_ex_q:
+                                try:
+                                    live_ex_q = _read_usage_limits_unlocked(
+                                        cua, pid, window_id, win_info, force_refresh=True
+                                    )
+                                    if isinstance(live_ex_q, dict):
+                                        quota_now = live_ex_q
+                                except Exception:
+                                    pass
+
+                            cd_ts = compute_cooldown_until(quota_now, threshold=eff_threshold)
+                            state = update_accounts_state_observation(
+                                active_account=cur_active,
+                                quota=quota_now if isinstance(quota_now, dict) else None,
+                                cooldown_until=cd_ts,
+                                cooldown_reason=exc.code.lower(),
+                            )
+                            if cur_active:
+                                excluded.add(cur_active)
+                            failover_history.append(
+                                {
+                                    "account": cur_active,
+                                    "code": exc.code,
+                                    "error": str(exc),
+                                    "cooldown_until": cd_ts,
+                                }
+                            )
+                            remaining_elig = [
+                                r for r in ranked if r["eligible"] and r["email"] not in excluded
+                            ]
+                            if can_failover and remaining_elig:
+                                continue
+                            if (
+                                can_failover
+                                and signed_in
+                                and not any(
+                                    h.get("code") == "FOLDER_NOT_AUTHORIZED" for h in failover_history
+                                )
+                            ):
+                                ranked_after = rank_accounts(
+                                    signed_in,
+                                    state=state,
+                                    config=config,
+                                    quota_threshold=eff_threshold,
+                                    required_paths=routing_required_paths,
+                                    allow_home=allow_home,
+                                )
+                                choose_account_for_dispatch(
+                                    ranked_after,
+                                    active_account=cur_active,
+                                    requested_account="auto",
+                                    has_active_tasks=has_active_tasks,
+                                    excluded_accounts=excluded,
+                                )
+                            raise
+
+                assert attempt_res is not None
+                assert effective_workdir is not None and final_result_file is not None
+                _register_in_flight_job(
+                    job_id=job_id,
+                    account=dispatched_account,
+                    mode=mode,
+                    caller=caller,
+                    workdir=str(effective_workdir),
+                    result_file=str(final_result_file),
+                    sentinel=make_sentinel(job_id),
+                    title=resolved_job_title,
                 )
-                _write_cached_folders(clean_live)
+    finally:
+        cua.end_session()
 
-                textarea = find_element(cur_els, roles=("AXTextArea",))
-                if not textarea:
-                    st = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)
-                    textarea = find_element(st["elements"], roles=("AXTextArea",))
-                if not textarea:
-                    raise DelegateError("Could not find Task Mode AXTextArea input box.", code="TEXTAREA_MISSING")
-                cua.type_into(pid, window_id, textarea["element_token"], short_prompt, post_action_wait="none")
-                time.sleep(0.2)
+    assert attempt_res is not None
+    assert effective_workdir is not None and job_dir is not None and task_file is not None and final_result_file is not None
+    started = bool(attempt_res["started"])
+    backend_used = str(attempt_res["backend"])
+    mounted_folders = list(attempt_res["mounted_folders"])
+    model_selection_info = dict(attempt_res["model_selection_info"])
+    conversation_id = attempt_res["conversation_id"]
+    window_title = str(attempt_res["window_title"])
 
-                st_send = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)
-                send_btn = find_element(st_send["elements"], roles=("AXButton",), ids=SEND_BTN_IDS, labels=SEND_BTN_LABELS)
-                if not send_btn:
-                    raise DelegateError("Inserted prompt, but submit button did not appear.", code="SEND_BTN_MISSING")
-                cua.click_token(pid, window_id, send_btn["element_token"], post_action_wait="none")
-
-                # Poll briefly for stop_button rather than unconditionally sleeping 1.2s.
-                poll_deadline = time.monotonic() + 1.5
-                st_after_els: List[Dict[str, Any]] = []
-                while True:
-                    time.sleep(0.2)
-                    st_after = cua.get_elements(pid, window_id, max_depth=12, max_elements=250, timeout_ms=5000)
-                    st_after_els = st_after["elements"]
-                    if find_element(st_after_els, roles=("AXButton",), ids=STOP_BTN_IDS, labels=STOP_BTN_LABELS):
-                        started = True
-                        break
-                    if time.monotonic() >= poll_deadline:
-                        started = False
-                        break
-                win_el = find_element(st_after_els, roles=("AXWindow",))
-                window_title = str((win_el or {}).get("title") or (win_el or {}).get("label") or "")
-            finally:
-                _dismiss_open_menu_if_any(cua, pid, window_id)
-                _restore_sidebar(cua, pid, window_id, sidebar_was_open)
-                cua.end_session()
+    initial_status = "running" if started else "dispatched"
+    if mode == "deep-research":
+        initial_status = "awaiting_plan"
 
     meta: Dict[str, Any] = {
         "job_id": job_id,
-        "status": "running" if started else "dispatched",
+        "title": resolved_job_title,
+        "mode": mode,
+        "status": initial_status,
         "backend": backend_used,
         "dispatch_elapsed_sec": round(time.monotonic() - dispatch_started, 2),
         "caller": caller,
@@ -1257,20 +5809,76 @@ def dispatch_task(
         "result_file": str(final_result_file),
         "mounted_folders": mounted_folders,
         "direct_edit": direct_edit,
+        "model": model_selection_info.get("selected_model") or model,
+        "requested_model": model,
+        "thinking": model_selection_info.get("thinking_level") or thinking,
+        "account": dispatched_account,
+        "account_tier": dispatched_tier,
+        "requested_account": eff_account_req,
+        "conversation_id": conversation_id,
         "window_title": window_title,
         "sentinel": make_sentinel(job_id),
     }
+    if failover_history:
+        meta["failover_history"] = failover_history
+    if auto_authorized_records:
+        meta["auto_authorized_folders"] = [
+            {"target_path": r.get("target_path"), "added": r.get("added"), "account": r.get("account")}
+            for r in auto_authorized_records
+        ]
+    if inline_context_info is not None:
+        meta["inline_context"] = inline_context_info
+    if mode == "deep-research":
+        meta["auto_confirm"] = bool(auto_confirm)
+        meta["plan_confirmed"] = False
+        meta["plan_confirm_timeout"] = float(plan_confirm_timeout)
+
     save_job(meta)
+
+    if mode == "deep-research":
+        meta = _poll_deep_research_plan_confirmation(
+            meta,
+            auto_confirm=bool(auto_confirm),
+            plan_confirm_timeout=float(plan_confirm_timeout),
+        )
+
     return meta
 
 
 # ---------------------------------------------------------------------------
-# Lock-free status, wait, read, doctor
+# Status, wait, read, doctor
 # ---------------------------------------------------------------------------
 
 
-def inspect_job_status(job_id: str, *, check_ui: bool = False) -> Dict[str, Any]:
+def _write_extracted_result_and_complete(
+    meta: Dict[str, Any],
+    *,
+    markdown: str,
+    extracted_via: str,
+) -> Tuple[Path, int, str]:
+    job_id = str(meta["job_id"])
+    result_path = Path(meta["result_file"])
+    sentinel = make_sentinel(job_id)
+    body = markdown.rstrip()
+    payload = f"{body}\n\n{sentinel}\n"
+    atomic_write_text(result_path, payload)
+    size = result_path.stat().st_size
+    preview = body[:500]
+    meta["status"] = "completed"
+    meta["extracted_via"] = extracted_via
+    meta["completed_at"] = datetime.now(timezone.utc).isoformat()
+    save_job(meta)
+    return result_path, size, preview
+
+
+def inspect_job_status(
+    job_id: str,
+    *,
+    check_ui: bool = False,
+    sync_ui: bool = True,
+) -> Dict[str, Any]:
     meta = load_job(job_id)
+    mode = str(meta.get("mode") or "task")
     result_path = Path(meta["result_file"])
     elapsed = round(time.time() - float(meta.get("created_ts", time.time())), 1)
 
@@ -1288,44 +5896,114 @@ def inspect_job_status(job_id: str, *, check_ui: bool = False) -> Dict[str, Any]
         except Exception:
             pass
 
-    status = meta.get("status", "running")
-    if sentinel_found:
-        status = "completed"
-    elif exists and size > 0 and (time.time() - mtime) >= 20.0:
-        status = "completed_no_sentinel"
-
+    status = str(meta.get("status", "running"))
     ui_hint: Optional[str] = None
-    if check_ui and status not in ("completed", "completed_no_sentinel"):
-        cua = CuaClient()
-        try:
-            pid, window_id, _ = cua.find_gemini_window()
-            # Declare UI use: never read the window while another harness is dispatching.
-            with dispatch_lock(timeout_sec=3.0):
-                st = cua.get_elements(
-                    pid,
-                    window_id,
-                    max_depth=6,
-                    max_elements=140,
-                    timeout_ms=3000,
-                    query="进行中|准备就绪|In progress|Ready|回答了|task.md|stop_button",
-                )
-            labels = [str(e.get("label") or "") for e in st["elements"] if e.get("label")]
-            ui_hint = " | ".join(labels[:8])
-        except DelegateError as exc:
-            ui_hint = "ui_check_skipped: dispatch in progress" if exc.code == "LOCK_TIMEOUT" else f"ui_check_error: {exc}"
-        except Exception as exc:
-            ui_hint = f"ui_check_error: {exc}"
-        finally:
-            cua.end_session()
+    meta_dirty = False
 
-    if status != meta.get("status"):
+    if mode == "task":
+        if sentinel_found:
+            status = "completed"
+        elif exists and size > 0 and (time.time() - mtime) >= 20.0:
+            status = "completed_no_sentinel"
+
+        if check_ui and status not in ("completed", "completed_no_sentinel"):
+            cua = CuaClient()
+            try:
+                with dispatch_lock(timeout_sec=3.0):
+                    pid, window_id, _ = _find_gemini_window_waiting_lease(cua, timeout_sec=5.0)
+                    st = cua.get_elements(
+                        pid,
+                        window_id,
+                        max_depth=6,
+                        max_elements=140,
+                        timeout_ms=3000,
+                        query="进行中|准备就绪|In progress|Ready|回答了|task.md|stop_button",
+                    )
+                labels = [str(e.get("label") or "") for e in st["elements"] if e.get("label")]
+                ui_hint = " | ".join(labels[:8])
+            except DelegateError as exc:
+                ui_hint = (
+                    "ui_check_skipped: dispatch in progress"
+                    if exc.code == "LOCK_TIMEOUT"
+                    else f"ui_check_error: {exc}"
+                )
+            except Exception as exc:
+                ui_hint = f"ui_check_error: {exc}"
+            finally:
+                cua.end_session()
+    else:
+        if sentinel_found:
+            status = "completed"
+        elif sync_ui:
+            try:
+                auto_conf = bool(meta.get("auto_confirm", True))
+                step = _sync_single_ui_step(meta, auto_confirm=auto_conf, allow_extract=True)
+                # Lazily persist newly captured `conversation_id` if it was still `None` at dispatch time
+                if not meta.get("conversation_id") and step.get("captured_conversation_id"):
+                    meta["conversation_id"] = step["captured_conversation_id"]
+                    meta_dirty = True
+                act = step.get("action")
+                ui_hint = step.get("ui_hint")
+                if act == "confirmed_plan":
+                    meta["plan_confirmed"] = True
+                    meta["plan_confirmed_at"] = datetime.now(timezone.utc).isoformat()
+                    status = "researching"
+                elif act == "awaiting_confirmation":
+                    meta["plan_confirmed"] = False
+                    status = "awaiting_plan_confirmation"
+                elif act == "awaiting_plan":
+                    status = "awaiting_plan"
+                elif act == "generating":
+                    phase = str(step.get("progress_phase") or "")
+                    if mode == "deep-research" and (
+                        meta.get("plan_confirmed")
+                        or (
+                            phase
+                            and phase
+                            not in (
+                                "正在加载研究计划…",
+                                "正在加载研究计划...",
+                                "Loading research plan…",
+                                "Loading research plan...",
+                            )
+                        )
+                    ):
+                        meta["plan_confirmed"] = True
+                        status = "researching"
+                    else:
+                        status = "researching" if (mode == "deep-research" and meta.get("plan_confirmed")) else "running"
+                elif act == "extracted" and step.get("markdown"):
+                    _, size, preview = _write_extracted_result_and_complete(
+                        meta,
+                        markdown=str(step["markdown"]),
+                        extracted_via=str(step.get("extracted_via") or "copy_button"),
+                    )
+                    exists = True
+                    sentinel_found = True
+                    status = "completed"
+                    meta_dirty = False
+            except DelegateError as exc:
+                ui_hint = (
+                    "ui_sync_skipped: dispatch in progress"
+                    if exc.code == "LOCK_TIMEOUT"
+                    else f"ui_sync_error: {exc}"
+                )
+            except Exception as exc:
+                ui_hint = f"ui_sync_error: {exc}"
+
+    if status in ("completed", "completed_no_sentinel", "timeout", "failed"):
+        _prune_in_flight_job(job_id)
+
+    if status != meta.get("status") or meta_dirty:
         meta["status"] = status
         if status.startswith("completed") and "completed_at" not in meta:
             meta["completed_at"] = datetime.now(timezone.utc).isoformat()
         save_job(meta)
 
-    return {
+    res: Dict[str, Any] = {
         "job_id": job_id,
+        "title": meta.get("title"),
+        "mode": mode,
         "status": status,
         "caller": meta.get("caller"),
         "elapsed_sec": elapsed,
@@ -1333,32 +6011,51 @@ def inspect_job_status(job_id: str, *, check_ui: bool = False) -> Dict[str, Any]
         "task_file": meta.get("task_file"),
         "result_file": meta.get("result_file"),
         "mounted_folders": meta.get("mounted_folders", []),
+        "model": meta.get("model"),
+        "thinking": meta.get("thinking"),
+        "account": meta.get("account"),
+        "account_tier": meta.get("account_tier"),
+        "conversation_id": meta.get("conversation_id"),
         "result_exists": exists,
         "result_bytes": size,
         "sentinel_found": sentinel_found,
         "preview": preview,
         "ui_hint": ui_hint,
     }
+    if mode == "deep-research":
+        res["plan_confirmed"] = bool(meta.get("plan_confirmed", False))
+        res["auto_confirm"] = bool(meta.get("auto_confirm", True))
+    if meta.get("extracted_via"):
+        res["extracted_via"] = meta["extracted_via"]
+    return res
 
 
 def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: float = 5.0) -> Dict[str, Any]:
     deadline = time.monotonic() + timeout_sec
     while True:
-        info = inspect_job_status(job_id, check_ui=False)
+        info = inspect_job_status(job_id, check_ui=False, sync_ui=True)
         if info["status"] in ("completed", "completed_no_sentinel"):
+            _prune_in_flight_job(job_id)
             return info
+        if info.get("mode") == "deep-research" and not info.get("auto_confirm", True):
+            if info["status"] == "awaiting_plan_confirmation":
+                return info
         if time.monotonic() >= deadline:
-            info = inspect_job_status(job_id, check_ui=True)
+            info = inspect_job_status(job_id, check_ui=True, sync_ui=True)
+            if info["status"] in ("completed", "completed_no_sentinel"):
+                _prune_in_flight_job(job_id)
+                return info
             info["status"] = "timeout"
             meta = load_job(job_id)
             meta["status"] = "timeout"
             save_job(meta)
+            _prune_in_flight_job(job_id)
             return info
         time.sleep(max(1.0, poll_interval))
 
 
 def read_job_result(job_id: str) -> Dict[str, Any]:
-    info = inspect_job_status(job_id, check_ui=False)
+    info = inspect_job_status(job_id, check_ui=False, sync_ui=True)
     result_path = Path(info["result_file"])
     if not result_path.exists():
         raise DelegateError(
@@ -1373,7 +6070,8 @@ def read_job_result(job_id: str) -> Dict[str, Any]:
 
 def run_doctor(cua: CuaClient) -> Dict[str, Any]:
     next_steps: List[str] = []
-    cached_folders = _read_cached_folders()
+    acct_state = load_accounts_state()
+    cached_folders = _read_cached_folders(account=acct_state.get("active_account"))
     ax_trusted = native_ax.is_trusted()
     report: Dict[str, Any] = {
         "version": __version__,
@@ -1385,6 +6083,14 @@ def run_doctor(cua: CuaClient) -> Dict[str, Any]:
         "default_handoff_root": str(choose_default_handoff_root(cached_folders)),
         "jobs_dir": str(JOBS_DIR),
         "lock_file": str(LOCK_FILE),
+        "switch_lease_file": str(_resolve_switch_lease_file()),
+        "switch_lease_active": _read_active_switch_lease() is not None,
+        "in_flight_file": str(_resolve_in_flight_file()),
+        "in_flight_jobs_count": len(_load_active_in_flight_jobs()),
+        "accounts_config_file": str(_resolve_accounts_config_file()),
+        "accounts_state_file": str(_resolve_accounts_state_file()),
+        "active_account": acct_state.get("active_account"),
+        "known_accounts_count": len(acct_state.get("known_accounts") or []),
         "gemini_window": None,
         "cached_folders_count": len(cached_folders),
         "cached_folders": [f["path"] for f in cached_folders],
@@ -1393,14 +6099,16 @@ def run_doctor(cua: CuaClient) -> Dict[str, Any]:
     }
 
     if not cua.binary:
-        next_steps.append("Install cua-driver: brew install --cask cuadriver  (or: curl -fsSL https://cua.ai/driver/install.sh | bash)")
+        next_steps.append(
+            "Install cua-driver: brew install --cask cuadriver  (or: curl -fsSL https://cua.ai/driver/install.sh | bash)"
+        )
         next_steps.append("Grant Accessibility permission: cua-driver permissions grant")
     if not GEMINI_APP_BUNDLE.exists():
         next_steps.append("Install the native macOS Gemini app from https://gemini.google/mac")
 
     if cua.binary:
         try:
-            pid, wid, win = cua.find_gemini_window()
+            pid, wid, win = _find_gemini_window_waiting_lease(cua, timeout_sec=10.0)
             report["gemini_window"] = {
                 "pid": pid,
                 "window_id": wid,
@@ -1418,6 +6126,8 @@ def run_doctor(cua: CuaClient) -> Dict[str, Any]:
 
     if report["ok"] and not cached_folders:
         next_steps.append("Discover your pre-authorized Connected Folders: gemini-app-delegate folders --refresh")
+    if report["ok"] and not acct_state.get("known_accounts"):
+        next_steps.append("Initialize multi-account routing & pin tiers: gemini-app-delegate accounts init --scan")
 
     return report
 
@@ -1443,37 +6153,184 @@ MCP_TOOLS = [
         },
     },
     {
+        "name": "gemini_app_add_folder",
+        "description": (
+            "Programmatically authorize a new local folder in macOS Gemini.app Connected Folders "
+            "via zero-focus-steal pure-AX NSOpenPanel navigation (idempotent; syncs folders_cache.json "
+            "and accounts_state.json atomically)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": {"type": "string", "description": "Local directory path to authorize in Gemini.app."},
+                "allow_home": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Explicitly allow authorizing the entire home directory ('~').",
+                },
+                "account": {
+                    "type": "string",
+                    "description": "Optional signed-in account email to switch to before authorizing.",
+                },
+            },
+        },
+    },
+    {
+        "name": "gemini_app_models",
+        "description": (
+            "Inspect available Gemini.app models (e.g. Auto, Helium, Neon, Carbon, Hydrogen), "
+            "quota_reached / enabled status, currently selected model, and Thinking level support/options."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["task", "ask"],
+                    "default": "ask",
+                    "description": "Composer mode to inspect ('ask' exposes Auto + Thinking level; 'task' shows Task models).",
+                },
+            },
+        },
+    },
+    {
+        "name": "gemini_app_accounts",
+        "description": (
+            "Zero-config multi-account discovery, tier detection (Ultra > Pro > Plus > Free), "
+            "live Usage Limits quota reading, one-shot idle scan & tier pinning ('init'), "
+            "and policy configuration."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "quota", "scan", "init", "set_tier", "config"],
+                    "default": "list",
+                    "description": "Account operation to perform.",
+                },
+                "email": {"type": "string", "description": "Target account email (for 'set_tier')."},
+                "tier": {
+                    "type": "string",
+                    "enum": ["ultra", "pro", "plus", "free"],
+                    "description": "Manual tier override for 'set_tier'.",
+                },
+                "priority": {"type": "integer", "description": "Optional tie-breaker priority integer (lower wins)."},
+                "refresh": {"type": "boolean", "default": False, "description": "Force live UI refresh ('list' / 'quota')."},
+                "scan": {"type": "boolean", "default": False, "description": "Run full multi-account scan during 'init'."},
+                "pin_tiers": {"type": "boolean", "default": True, "description": "Pin discovered non-unknown tiers into accounts.json during 'init'."},
+                "force": {"type": "boolean", "default": False, "description": "Allow switching during 'scan' or 'init' even if tasks are running."},
+                "quota_threshold": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Update quota threshold % (1..100) in 'init' or 'config'."},
+                "auto_switch": {"type": "boolean", "description": "Enable/disable automatic multi-account routing in 'init' or 'config'."},
+                "auto_authorize_folders": {"type": "boolean", "description": "Enable/disable automatic NSOpenPanel folder authorization in 'init' or 'config'."},
+                "prefer_highest_tier": {"type": "boolean", "description": "Enable/disable automatic switch back to highest tier when idle in 'config'."},
+                "lazy_quota_check": {"type": "boolean", "description": "Skip pre-dispatch Settings -> Usage limits popup unless high-water (>=80%) or cooldown recovery (default true)."},
+            },
+        },
+    },
+    {
+        "name": "gemini_app_switch_account",
+        "description": (
+            "Safely switch the active Google account in macOS Gemini.app. Refuses switching with "
+            "ACCOUNT_SWITCH_BLOCKED_BY_ACTIVE_TASK if any conversation is currently in progress unless force=true."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["email"],
+            "properties": {
+                "email": {"type": "string", "description": "Signed-in account email to switch to."},
+                "force": {"type": "boolean", "default": False, "description": "Force switch even if active tasks are running."},
+            },
+        },
+    },
+    {
         "name": "gemini_app_delegate",
         "description": (
-            "Delegate a task to macOS native Gemini.app (Task Mode, separate Gemini App quota). "
-            "Runs 100% in the background via Accessibility without stealing focus or switching Spaces. "
-            "Best for deep web research, long docs/copywriting, offline Python/Swift/Node batch work, "
-            "image rendering, and scoped repo drafts. Not suitable for host browser automation, "
-            "full xcodebuild/Simulator, or unattended terminal networking (curl/git push)."
+            "Delegate a job to macOS native Gemini.app (separate Gemini App quota) in 'task' (Connected Folders "
+            "+ offline bash/python3/swift/git + web search), 'ask' (direct reasoning with model + thinking level "
+            "selection, no folder mount needed), or 'deep-research' (native multi-wave Deep Research report with "
+            "automatic two-stage Research Plan confirmation). Supports workdir-aware Ultra > Pro > Plus > Free "
+            "priority routing, live quota checks, silent-downgrade prevention, and safe auto-failover."
         ),
         "inputSchema": {
             "type": "object",
             "required": ["prompt"],
             "properties": {
-                "prompt": {"type": "string", "description": "Detailed task instructions for Gemini.app."},
+                "prompt": {"type": "string", "description": "Detailed task, question, or research instructions for Gemini.app."},
+                "title": {
+                    "type": "string",
+                    "description": "Optional short human-readable title for the Gemini.app sidebar conversation (auto-derived from workdir + prompt when omitted).",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["task", "ask", "deep-research"],
+                    "default": "task",
+                    "description": "Execution mode: 'task' (Connected Folders), 'ask' (chat/reasoning), or 'deep-research'.",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional model name/key (e.g. 'neon', 'carbon', 'helium', 'hydrogen', 'auto').",
+                },
+                "thinking": {
+                    "type": "string",
+                    "enum": ["low", "medium", "high"],
+                    "description": "Optional Thinking level ('low', 'medium', 'high') — supported only in 'ask' mode.",
+                },
+                "account": {
+                    "type": "string",
+                    "description": "Optional account email or 'auto' for Ultra > Pro > Plus > Free priority routing & failover.",
+                },
+                "quota_threshold": {
+                    "type": "integer",
+                    "default": DEFAULT_QUOTA_THRESHOLD,
+                    "minimum": 1,
+                    "maximum": 100,
+                    "description": "Usage percentage threshold (1..100, default 95) above which an account with 0 AI credits fails over.",
+                },
+                "force_switch": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Allow switching accounts even if another sidebar conversation is in progress.",
+                },
+                "failover": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Automatically fail over to the next highest-priority account on quota exhaustion or missing folder authorization.",
+                },
+                "auto_authorize_folder": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Automatically authorize missing Task Mode folder(s) via pure-AX NSOpenPanel on the selected account.",
+                },
+                "auto_confirm": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Automatically click 'Start research' when Deep Research presents its Research Plan.",
+                },
+                "plan_confirm_timeout": {
+                    "type": "number",
+                    "default": 45,
+                    "description": "Seconds to poll for initial Deep Research plan confirmation during dispatch.",
+                },
                 "workdir": {
                     "type": "string",
-                    "description": "Local working directory inside an authorized folder. Omit to use the default handoff root.",
+                    "description": "Local working directory (must be inside an authorized folder for 'task' mode unless auto_authorize_folder=true).",
                 },
                 "extra_folders": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional extra pre-authorized folders to attach (e.g. ['~/Downloads']).",
+                    "description": "Optional extra pre-authorized folders to attach in 'task' mode (e.g. ['~/Downloads']).",
                 },
                 "context_files": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional file paths inside workdir/attached folders for Gemini.app to read.",
+                    "description": "Optional file paths (referenced in 'task' mode; inlined up to 48k chars in 'ask'/'deep-research').",
                 },
-                "result_file": {"type": "string", "description": "Optional explicit path for result.md inside an attached folder."},
+                "result_file": {"type": "string", "description": "Optional explicit path for result.md."},
                 "direct_edit": {
                     "type": "boolean",
-                    "description": "If true, permits Gemini.app to edit files directly in workdir.",
+                    "description": "If true, permits Gemini.app to edit files directly in workdir ('task' mode only).",
                     "default": False,
                 },
                 "allow_home": {"type": "boolean", "default": False},
@@ -1490,7 +6347,7 @@ MCP_TOOLS = [
     },
     {
         "name": "gemini_app_status",
-        "description": "Check status of a delegated Gemini.app job (lock-free filesystem check, optional UI hint).",
+        "description": "Check status of a delegated Gemini.app job (syncs & extracts result.md automatically for ask/deep-research).",
         "inputSchema": {
             "type": "object",
             "required": ["job_id"],
@@ -1502,7 +6359,7 @@ MCP_TOOLS = [
     },
     {
         "name": "gemini_app_wait",
-        "description": "Wait until a delegated Gemini.app job writes result.md (or times out).",
+        "description": "Wait until a delegated Gemini.app job completes and writes result.md (or times out).",
         "inputSchema": {
             "type": "object",
             "required": ["job_id"],
@@ -1532,7 +6389,7 @@ MCP_TOOLS = [
     },
     {
         "name": "gemini_app_doctor",
-        "description": "Diagnose cua-driver, Gemini.app window availability, and cached pre-authorized folders.",
+        "description": "Diagnose cua-driver, Gemini.app window availability, switch lease, in-flight jobs, accounts state, and cached folders.",
         "inputSchema": {"type": "object", "properties": {}},
     },
 ]
@@ -1551,10 +6408,94 @@ def _handle_mcp_tool(name: str, args: Dict[str, Any]) -> Any:
             )
         return res
 
+    if name == "gemini_app_add_folder":
+        if not args.get("path"):
+            raise DelegateError("gemini_app_add_folder requires 'path'.", code="MISSING_ARGUMENTS")
+        return add_authorized_folder(
+            cua,
+            str(args["path"]),
+            allow_home=bool(args.get("allow_home", False)),
+            account=str(args["account"]) if args.get("account") else None,
+        )
+
+    if name == "gemini_app_models":
+        return read_available_models(cua, mode=str(args.get("mode", "ask")))
+
+    if name == "gemini_app_accounts":
+        action = str(args.get("action") or "list").strip().lower()
+        if action == "list":
+            return list_accounts(cua, force_refresh=bool(args.get("refresh", False)))
+        if action == "quota":
+            return inspect_account_quota(cua, force_refresh=bool(args.get("refresh", False)))
+        if action == "scan":
+            return scan_all_accounts(cua, force=bool(args.get("force", False)))
+        if action == "init":
+            qt_init = int(args["quota_threshold"]) if args.get("quota_threshold") is not None else None
+            auto_sw_init = (
+                bool(args["auto_switch"])
+                if "auto_switch" in args and args["auto_switch"] is not None
+                else None
+            )
+            auto_auth_init = (
+                bool(args["auto_authorize_folders"])
+                if "auto_authorize_folders" in args and args["auto_authorize_folders"] is not None
+                else None
+            )
+            pin_init = bool(args.get("pin_tiers", True))
+            return init_accounts_config(
+                cua,
+                scan=bool(args.get("scan", False)),
+                pin_tiers=pin_init,
+                auto_switch=auto_sw_init,
+                auto_authorize_folders=auto_auth_init,
+                quota_threshold=qt_init,
+                force=bool(args.get("force", False)),
+            )
+        if action == "set_tier":
+            if not args.get("email") or not args.get("tier"):
+                raise DelegateError(
+                    "gemini_app_accounts action='set_tier' requires 'email' and 'tier'.",
+                    code="MISSING_ARGUMENTS",
+                )
+            prio = int(args["priority"]) if args.get("priority") is not None else None
+            return set_account_tier_override(str(args["email"]), str(args["tier"]), priority=prio)
+        if action == "config":
+            qt = int(args["quota_threshold"]) if args.get("quota_threshold") is not None else None
+            auto_sw = bool(args["auto_switch"]) if "auto_switch" in args and args["auto_switch"] is not None else None
+            auto_auth = (
+                bool(args["auto_authorize_folders"])
+                if "auto_authorize_folders" in args and args["auto_authorize_folders"] is not None
+                else None
+            )
+            pref_hi = (
+                bool(args["prefer_highest_tier"])
+                if "prefer_highest_tier" in args and args["prefer_highest_tier"] is not None
+                else None
+            )
+            lazy_q = (
+                bool(args["lazy_quota_check"])
+                if "lazy_quota_check" in args and args["lazy_quota_check"] is not None
+                else None
+            )
+            return update_or_inspect_accounts_config(
+                quota_threshold=qt,
+                auto_switch=auto_sw,
+                auto_authorize_folders=auto_auth,
+                prefer_highest_tier=pref_hi,
+                lazy_quota_check=lazy_q,
+            )
+        raise DelegateError(f"Unsupported gemini_app_accounts action: {action}", code="INVALID_ACTION")
+
+    if name == "gemini_app_switch_account":
+        if not args.get("email"):
+            raise DelegateError("gemini_app_switch_account requires 'email'.", code="MISSING_ARGUMENTS")
+        return switch_account(cua, str(args["email"]), force=bool(args.get("force", False)))
+
     if name == "gemini_app_delegate":
         workdir = expand_real_path(args["workdir"]) if args.get("workdir") else None
         extra = [expand_real_path(p) for p in (args.get("extra_folders") or [])]
         result_file = expand_real_path(args["result_file"]) if args.get("result_file") else None
+        qt_arg = int(args["quota_threshold"]) if args.get("quota_threshold") is not None else None
         meta = dispatch_task(
             cua,
             prompt=str(args["prompt"]),
@@ -1566,6 +6507,17 @@ def _handle_mcp_tool(name: str, args: Dict[str, Any]) -> Any:
             allow_home=bool(args.get("allow_home", False)),
             caller=detect_caller(args.get("caller")),
             lang=str(args.get("lang", "auto")),
+            mode=str(args.get("mode", "task")),
+            model=str(args["model"]) if args.get("model") is not None else None,
+            thinking=str(args["thinking"]) if args.get("thinking") is not None else None,
+            auto_confirm=bool(args.get("auto_confirm", True)),
+            plan_confirm_timeout=float(args.get("plan_confirm_timeout", 45.0)),
+            account=str(args["account"]) if args.get("account") is not None else None,
+            quota_threshold=qt_arg,
+            force_switch=bool(args.get("force_switch", False)),
+            failover=bool(args.get("failover", True)),
+            auto_authorize_folder=bool(args.get("auto_authorize_folder", False)),
+            title=str(args["title"]) if args.get("title") is not None else None,
         )
         if args.get("wait", False):
             return wait_for_job(meta["job_id"], timeout_sec=float(args.get("timeout_sec", 600)))
@@ -1691,32 +6643,211 @@ def _emit(data: Any) -> None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="gemini-app-delegate",
-        description="Zero-focus-stealing CLI & MCP bridge to macOS native Gemini.app (Task Mode).",
+        description="Zero-focus-stealing CLI & MCP bridge to macOS native Gemini.app (Task, Ask, Deep Research & Multi-Account Failover).",
     )
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     p.add_argument("--mcp", action="store_true", help="Run as a stdio JSON-RPC MCP server.")
     sub = p.add_subparsers(dest="cmd")
 
-    p_doc = sub.add_parser("doctor", help="Check cua-driver, Gemini.app window, and folder cache.")
+    p_doc = sub.add_parser("doctor", help="Check cua-driver, Gemini.app window, accounts state, and folder cache.")
     p_doc.add_argument("--json", action="store_true")
 
-    p_fol = sub.add_parser("folders", help="List pre-authorized Connected Folders in Gemini.app.")
+    p_fol = sub.add_parser(
+        "folders",
+        help="List pre-authorized Connected Folders or programmatically authorize a folder ('folders add <path>').",
+    )
+    p_fol.add_argument(
+        "folders_action",
+        nargs="?",
+        choices=("list", "add"),
+        default="list",
+        help="Optional action: 'list' (default) or 'add <path>'.",
+    )
+    p_fol.add_argument(
+        "folder_path",
+        nargs="?",
+        default=None,
+        help="Directory path to authorize when using 'folders add <path>'.",
+    )
     p_fol.add_argument("--workdir", help="Resolve which pre-authorized folder matches this path.")
     p_fol.add_argument("--refresh", action="store_true", help="Force live UI refresh from Gemini.app.")
-    p_fol.add_argument("--allow-home", action="store_true", help="Allow matching '~' if no narrower folder fits.")
+    p_fol.add_argument("--allow-home", action="store_true", help="Allow matching or authorizing '~' when explicitly set.")
+    p_fol.add_argument("--account", default=None, help="Optional account email for folder listing or authorization.")
     p_fol.add_argument("--json", action="store_true")
 
-    p_run = sub.add_parser("run", help="Dispatch a task to Gemini.app Task Mode in the background.")
-    p_run.add_argument("--prompt", help="Task prompt text (use '-' to read stdin).")
-    p_run.add_argument("--prompt-file", help="Path to a file containing the task prompt.")
-    p_run.add_argument("--workdir", help="Working directory inside an authorized folder.")
-    p_run.add_argument("--folder", action="append", default=[], help="Extra pre-authorized folder(s) to mount.")
-    p_run.add_argument("--context-file", action="append", default=[], help="Reference file(s) for Gemini.app to read.")
-    p_run.add_argument("--result-file", help="Explicit output result.md path inside an attached folder.")
-    p_run.add_argument("--direct", action="store_true", help="Allow direct edits to project files inside workdir.")
+    p_mod = sub.add_parser("models", help="List available models and Thinking level options in Gemini.app.")
+    p_mod.add_argument("--mode", choices=("task", "ask"), default="ask", help="Mode to inspect (default: ask).")
+    p_mod.add_argument("--json", action="store_true")
+
+    # v0.3.0 / v0.4.0 Multi-account management subcommand (`accounts`)
+    p_acc = sub.add_parser("accounts", help="Discover signed-in accounts, inspect live quota, scan/init tiers, or switch accounts.")
+    acc_sub = p_acc.add_subparsers(dest="accounts_cmd")
+
+    p_acc_ls = acc_sub.add_parser("list", help="List signed-in accounts, tiers, cached quotas, cooldowns, and routing order.")
+    p_acc_ls.add_argument("--refresh", action="store_true", help="Also refresh live quota & tier for active account.")
+    p_acc_ls.add_argument("--json", action="store_true")
+
+    p_acc_qt = acc_sub.add_parser("quota", help="Read live Settings -> Usage limits ('用量限额') for the active account.")
+    p_acc_qt.add_argument("--refresh", action="store_true", help="Click Reload ('重新加载') inside Usage limits before reading.")
+    p_acc_qt.add_argument("--json", action="store_true")
+
+    p_acc_sw = acc_sub.add_parser("switch", help="Safely switch active account in Gemini.app (blocked if active tasks are running).")
+    p_acc_sw.add_argument("email", help="Target signed-in account email.")
+    p_acc_sw.add_argument("--force", action="store_true", help="Force switch even if conversations are in progress.")
+    p_acc_sw.add_argument("--json", action="store_true")
+
+    p_acc_sc = acc_sub.add_parser("scan", help="Scan all signed-in accounts (tier + live quota + folders) and return to highest tier.")
+    p_acc_sc.add_argument("--force", action="store_true", help="Force scan even if conversations are in progress.")
+    p_acc_sc.add_argument("--json", action="store_true")
+
+    p_acc_in = acc_sub.add_parser(
+        "init",
+        help="One-shot multi-account setup: optionally scan accounts, enable auto_switch, and pin discovered tiers in accounts.json.",
+    )
+    p_acc_in.add_argument("--scan", action="store_true", help="Run full multi-account scan before writing accounts.json.")
+    pin_grp = p_acc_in.add_mutually_exclusive_group()
+    pin_grp.add_argument(
+        "--pin-tiers",
+        dest="pin_tiers",
+        action="store_true",
+        default=True,
+        help="Pin discovered non-unknown tiers from accounts_state.json into accounts.json (default).",
+    )
+    pin_grp.add_argument(
+        "--no-pin-tiers",
+        dest="pin_tiers",
+        action="store_false",
+        help="Do not copy discovered tiers into accounts.json.",
+    )
+    p_acc_in.add_argument(
+        "--auto-switch",
+        choices=("on", "off"),
+        default=None,
+        help="Enable/disable automatic multi-account routing (defaults to 'on' during init).",
+    )
+    p_acc_in.add_argument(
+        "--auto-authorize-folders",
+        choices=("on", "off"),
+        default=None,
+        help="Enable/disable automatic NSOpenPanel folder authorization (default: off).",
+    )
+    p_acc_in.add_argument(
+        "--quota-threshold",
+        type=int,
+        default=None,
+        help="Quota threshold percentage (1..100, default 95).",
+    )
+    p_acc_in.add_argument("--force", action="store_true", help="Force scan/re-pin even if tasks are active.")
+    p_acc_in.add_argument("--json", action="store_true")
+
+    p_acc_st = acc_sub.add_parser("set-tier", help="Set optional manual tier/priority override in ~/.config/gemini-app-delegate/accounts.json.")
+    p_acc_st.add_argument("email", help="Account email.")
+    p_acc_st.add_argument("tier", choices=VALID_USER_TIERS, help="Account subscription tier.")
+    p_acc_st.add_argument("--priority", type=int, default=None, help="Optional tie-breaker priority integer (lower wins).")
+    p_acc_st.add_argument("--json", action="store_true")
+
+    p_acc_cf = acc_sub.add_parser("config", help="Inspect or update ~/.config/gemini-app-delegate/accounts.json routing policy.")
+    p_acc_cf.add_argument("--quota-threshold", type=int, default=None, help="Quota threshold percentage (1..100, default 95).")
+    p_acc_cf.add_argument("--auto-switch", choices=("on", "off"), default=None, help="Enable/disable default automatic account routing.")
+    p_acc_cf.add_argument(
+        "--auto-authorize-folders",
+        choices=("on", "off"),
+        default=None,
+        help="Enable/disable default automatic NSOpenPanel folder authorization (default: off).",
+    )
+    p_acc_cf.add_argument(
+        "--prefer-highest-tier",
+        choices=("on", "off"),
+        default=None,
+        help="Enable/disable switching back to highest tier (e.g. Ultra) when Gemini.app is idle.",
+    )
+    p_acc_cf.add_argument(
+        "--lazy-quota",
+        choices=("on", "off"),
+        default=None,
+        help="Lazy Layer-1 quota check (default: on — avoids opening Settings -> Usage limits on normal dispatches).",
+    )
+    p_acc_cf.add_argument("--default-account", default=None, help="Optional default --account value (email, 'auto', or 'none').")
+    p_acc_cf.add_argument("--json", action="store_true")
+
+    p_run = sub.add_parser("run", help="Dispatch a Task, Ask, or Deep Research job to Gemini.app in the background.")
+    p_run.add_argument(
+        "--mode",
+        choices=VALID_MODES,
+        default="task",
+        help="Execution mode: task (default, Connected Folders), ask (chat + thinking), or deep-research.",
+    )
+    p_run.add_argument("--model", default=None, help="Optional model key/name (e.g. auto, helium, hydrogen, neon, carbon).")
+    p_run.add_argument(
+        "--thinking",
+        choices=VALID_THINKING_LEVELS,
+        default=None,
+        help="Optional Thinking level (low, medium, high) — supported in --mode ask only.",
+    )
+    p_run.add_argument(
+        "--account",
+        default=None,
+        help="Target account email or 'auto' for Ultra > Pro > Plus > Free priority routing & failover.",
+    )
+    p_run.add_argument(
+        "--quota-threshold",
+        type=int,
+        default=DEFAULT_QUOTA_THRESHOLD,
+        help="Usage percentage threshold (1..100, default: 95) for quota exhaustion & failover.",
+    )
+    p_run.add_argument(
+        "--check-quota",
+        action="store_true",
+        default=False,
+        help="Enforce pre-dispatch Usage Limits check & silent-downgrade guard even when --account is omitted.",
+    )
+    p_run.add_argument(
+        "--force-switch",
+        action="store_true",
+        default=False,
+        help="Allow switching accounts even when other sidebar conversations show 'in progress'.",
+    )
+    p_run.add_argument(
+        "--no-failover",
+        dest="failover",
+        action="store_false",
+        default=True,
+        help="Disable automatic failover on quota exhaustion or missing folder auth; fail fast instead.",
+    )
+    p_run.add_argument(
+        "--auto-authorize-folder",
+        action="store_true",
+        default=False,
+        help="Automatically authorize missing Task Mode folder(s) via background NSOpenPanel instead of failing.",
+    )
+    p_run.add_argument(
+        "--no-auto-confirm",
+        dest="auto_confirm",
+        action="store_false",
+        default=True,
+        help="Do not auto-click 'Start research' on the Deep Research plan card.",
+    )
+    p_run.add_argument(
+        "--plan-confirm-timeout",
+        type=float,
+        default=45.0,
+        help="Seconds to poll for Deep Research plan confirmation after submit (default: 45.0).",
+    )
+    p_run.add_argument("--prompt", help="Task/query prompt text (use '-' to read stdin).")
+    p_run.add_argument("--prompt-file", help="Path to a file containing the prompt.")
+    p_run.add_argument(
+        "--title",
+        default=None,
+        help="Optional short human-readable title for the Gemini.app conversation (auto-derived from workdir + prompt if omitted).",
+    )
+    p_run.add_argument("--workdir", help="Working directory (inside an authorized folder for task mode).")
+    p_run.add_argument("--folder", action="append", default=[], help="Extra pre-authorized folder(s) to mount in task mode.")
+    p_run.add_argument("--context-file", action="append", default=[], help="Reference file(s) to include or inline.")
+    p_run.add_argument("--result-file", help="Explicit output result.md path.")
+    p_run.add_argument("--direct", action="store_true", help="Allow direct edits to project files inside workdir (task mode).")
     p_run.add_argument("--allow-home", action="store_true", help="Explicitly permit mounting '~' if needed.")
     p_run.add_argument("--caller", help="Calling agent/harness label (claude-code, codex, antigravity, cursor, etc.).")
-    p_run.add_argument("--lang", choices=("auto", "en", "zh"), default="auto", help="Task prompt template language.")
+    p_run.add_argument("--lang", choices=("auto", "en", "zh"), default="auto", help="Prompt template language.")
     wait_grp = p_run.add_mutually_exclusive_group()
     wait_grp.add_argument("--wait", dest="wait", action="store_true", default=True, help="Wait for completion (default).")
     wait_grp.add_argument("--no-wait", dest="wait", action="store_false", help="Return immediately with job_id.")
@@ -1765,7 +6896,22 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0 if res.get("ok") else 1
 
         if args.cmd == "folders":
-            folders = read_authorized_folders(cua, force_refresh=args.refresh)
+            if args.folders_action == "add":
+                if not args.folder_path:
+                    raise DelegateError(
+                        "Provide a target directory path: gemini-app-delegate folders add <path>",
+                        code="MISSING_FOLDER_PATH",
+                    )
+                res_add = add_authorized_folder(
+                    cua,
+                    args.folder_path,
+                    allow_home=args.allow_home,
+                    account=args.account,
+                )
+                _emit(res_add)
+                return 0
+
+            folders = read_authorized_folders(cua, force_refresh=args.refresh, account=args.account)
             out: Dict[str, Any] = {"folders": folders}
             if args.workdir:
                 out["matched"] = resolve_authorized_folder(
@@ -1775,6 +6921,63 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
             _emit(out)
             return 0
+
+        if args.cmd == "models":
+            _emit(read_available_models(cua, mode=args.mode))
+            return 0
+
+        if args.cmd == "accounts":
+            acmd = args.accounts_cmd or "list"
+            if acmd == "list":
+                _emit(list_accounts(cua, force_refresh=getattr(args, "refresh", False)))
+                return 0
+            if acmd == "quota":
+                _emit(inspect_account_quota(cua, force_refresh=args.refresh))
+                return 0
+            if acmd == "switch":
+                _emit(switch_account(cua, args.email, force=args.force))
+                return 0
+            if acmd == "scan":
+                _emit(scan_all_accounts(cua, force=args.force))
+                return 0
+            if acmd == "init":
+                auto_sw_in = None if args.auto_switch is None else (args.auto_switch == "on")
+                auto_auth_in = (
+                    None if args.auto_authorize_folders is None else (args.auto_authorize_folders == "on")
+                )
+                _emit(
+                    init_accounts_config(
+                        cua,
+                        scan=args.scan,
+                        pin_tiers=args.pin_tiers,
+                        auto_switch=auto_sw_in,
+                        auto_authorize_folders=auto_auth_in,
+                        quota_threshold=args.quota_threshold,
+                        force=args.force,
+                    )
+                )
+                return 0
+            if acmd == "set-tier":
+                _emit(set_account_tier_override(args.email, args.tier, priority=args.priority))
+                return 0
+            if acmd == "config":
+                auto_sw = None if args.auto_switch is None else (args.auto_switch == "on")
+                auto_auth = (
+                    None if args.auto_authorize_folders is None else (args.auto_authorize_folders == "on")
+                )
+                pref_hi = None if args.prefer_highest_tier is None else (args.prefer_highest_tier == "on")
+                lazy_q = None if args.lazy_quota is None else (args.lazy_quota == "on")
+                _emit(
+                    update_or_inspect_accounts_config(
+                        quota_threshold=args.quota_threshold,
+                        auto_switch=auto_sw,
+                        auto_authorize_folders=auto_auth,
+                        prefer_highest_tier=pref_hi,
+                        lazy_quota_check=lazy_q,
+                        default_account=args.default_account,
+                    )
+                )
+                return 0
 
         if args.cmd == "run":
             prompt_text = ""
@@ -1786,6 +6989,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 prompt_text = args.prompt
             else:
                 raise DelegateError("Provide --prompt, --prompt-file, or --prompt - (stdin).", code="MISSING_PROMPT")
+
+            validate_mode_options(
+                mode=args.mode,
+                direct_edit=args.direct,
+                thinking=args.thinking,
+                quota_threshold=args.quota_threshold,
+            )
 
             workdir = expand_real_path(args.workdir) if args.workdir else None
             extras = [expand_real_path(f) for f in args.folder]
@@ -1801,13 +7011,29 @@ def main(argv: Optional[List[str]] = None) -> int:
                 allow_home=args.allow_home,
                 caller=detect_caller(args.caller),
                 lang=args.lang,
+                mode=args.mode,
+                model=args.model,
+                thinking=args.thinking,
+                auto_confirm=args.auto_confirm,
+                plan_confirm_timeout=args.plan_confirm_timeout,
+                account=args.account,
+                quota_threshold=args.quota_threshold,
+                check_quota=args.check_quota,
+                force_switch=args.force_switch,
+                failover=args.failover,
+                auto_authorize_folder=args.auto_authorize_folder,
+                title=args.title,
             )
             if not args.wait:
                 _emit(meta)
                 return 0
             final = wait_for_job(meta["job_id"], timeout_sec=args.timeout, poll_interval=args.poll_interval)
             _emit(final)
-            return 0 if final["status"].startswith("completed") else 1
+            if final["status"].startswith("completed"):
+                return 0
+            if args.mode == "deep-research" and not args.auto_confirm and final["status"] == "awaiting_plan_confirmation":
+                return 0
+            return 1
 
         if args.cmd == "status":
             _emit(inspect_job_status(args.job_id, check_ui=args.check_ui))
