@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests and public-repo hygiene guardrails for gemini-app-delegate v0.4.0."""
 
+import contextlib
 import json
 import os
 import re
@@ -2959,9 +2960,10 @@ class TestLazyQuotaSessionFocusGuardAndOpenPanelHardening(unittest.TestCase):
                 self.assertIsNotNone(outer_fg)
                 self.assertEqual(outer_fg.prior_front_pid, 10)
 
-                # Simulate step 1 transiently raising Gemini to frontmost
-                fake_ax.front_pid = 99
-                fake_ax.windows = [(900, 777), (4, 99), (1, 10)]
+                # Simulate step 1 AX mutation transiently raising Gemini to frontmost
+                with outer_fg.mutating_op():
+                    fake_ax.front_pid = 99
+                    fake_ax.windows = [(900, 777), (4, 99), (1, 10)]
 
                 # Nested _acquire_focus_guard MUST borrow outer guard (NOT lose prior_front_pid == 10!)
                 with native_ax._acquire_focus_guard(fake_ax, 99) as inner_fg:
@@ -4337,6 +4339,845 @@ class TestCrossSpaceMenuReuseAndConcurrencyLimit(unittest.TestCase):
             finally:
                 gad.CACHE_DIR, gad.ACCOUNTS_CONFIG_FILE = orig_cache, orig_cfg
 
+
+
+class TestUsernotedNotificationWatcherAndParser(unittest.TestCase):
+    def test_parse_usernoted_notification_line_local_formats_dnd_apns_and_removals(self):
+        # 1. Standard local `c_<hex>` pipeline line
+        line_pipeline = (
+            '2026-12-28 13:21:50.065 Df usernoted[991:2c22cc1] [com.apple.unc:application] '
+            '<NotificationRecord app:"com.google.GeminiMacOS" ident:"01BB-AE13" '
+            'req:"c_511a42c3638c70e9" uuid:"0619C3F0" source:"39198C53" alertStyle:"banner" '
+            'dismissAfterDefaultAction:true> successfully processed by pipeline, scheduled for delivery.'
+        )
+        ev1 = gad.parse_usernoted_notification_line(line_pipeline)
+        self.assertIsNotNone(ev1)
+        self.assertEqual(ev1["req"], "c_511a42c3638c70e9")
+        self.assertEqual(ev1["uuid"], "0619C3F0")
+        self.assertEqual(ev1["alert_style"], "banner")
+        self.assertIsNotNone(ev1["log_ts"])
+
+        # 2. Composite local `c_<hex>:r_<hex>` under Focus/DND (`Delivering ... without presenting`) & `alertStyle:"none"`
+        line_composite_dnd = (
+            '2026-12-28 13:45:12.412 Df usernoted[991:2c22cc9] [com.apple.unc:application] '
+            'Delivering <NotificationRecord app:"com.google.GeminiMacOS" ident:"77AA-11FF" '
+            'req:"c_98af10bc22:r_44de9901aa" uuid:"AB990011" alertStyle:"none"> without presenting'
+        )
+        ev2 = gad.parse_usernoted_notification_line(line_composite_dnd)
+        self.assertIsNotNone(ev2)
+        self.assertEqual(ev2["req"], "c_98af10bc22:r_44de9901aa")
+        self.assertEqual(ev2["uuid"], "AB990011")
+        self.assertEqual(ev2["alert_style"], "none")
+
+        # 3. Foreground `Presenting <NotificationRecord ...>` (`askBeforePresenting: true`)
+        line_presenting = (
+            '2026-12-28 14:01:02.100 Df usernoted[991:2c22cd0] [com.apple.unc:application] '
+            'Presenting <NotificationRecord app:"com.google.GeminiMacOS" ident:"12CD-34EF" '
+            'req:"c_deadbeef0011:r_cafe1234" uuid:"FF001122" alertStyle:"banner"> as banner'
+        )
+        ev3 = gad.parse_usernoted_notification_line(line_presenting)
+        self.assertIsNotNone(ev3)
+        self.assertEqual(ev3["req"], "c_deadbeef0011:r_cafe1234")
+
+        # 4. APNs push lines and random 8-4-4-4-12 UUID reqs MUST be rejected
+        line_apns_push = (
+            '2026-12-28 14:02:00.001 Df usernoted[991:2c22cd1] [com.apple.unc:push] '
+            'Delivering <NotificationRecord app:"com.google.GeminiMacOS" req:"c_511a42c3638c70e9" uuid:"11">'
+        )
+        line_apns_uuid = (
+            '2026-12-28 14:02:00.005 Df usernoted[991:2c22cd1] [com.apple.unc:application] '
+            'Delivering <NotificationRecord app:"com.google.GeminiMacOS" ident:"9999" '
+            'req:"3E4B290B-F576-4C41-B207-85C5AC4AE230" uuid:"99AA88BB" alertStyle:"none"> without presenting'
+        )
+        self.assertIsNone(gad.parse_usernoted_notification_line(line_apns_push))
+        self.assertIsNone(gad.parse_usernoted_notification_line(line_apns_uuid))
+
+        # 5. `_removeDelivered` and `_removeDisplayed` and unrelated apps MUST be rejected
+        line_rem_deliv = (
+            '2026-12-28 14:03:00.000 Df usernoted[991:11] [com.apple.unc:application] '
+            '_removeDelivered: Presenting <NotificationRecord app:"com.google.GeminiMacOS" req:"c_1234" uuid:"22">'
+        )
+        line_rem_disp = (
+            '2026-12-28 14:03:01.000 Df usernoted[991:11] [com.apple.unc:application] '
+            '_removeDisplayed: Delivering <NotificationRecord app:"com.google.GeminiMacOS" req:"c_1234" uuid:"22">'
+        )
+        line_other_app = (
+            '2026-12-28 14:03:02.000 Df usernoted[991:11] [com.apple.unc:application] '
+            'Delivering <NotificationRecord app:"com.example.OtherApp" req:"c_1234" uuid:"22">'
+        )
+        self.assertIsNone(gad.parse_usernoted_notification_line(line_rem_deliv))
+        self.assertIsNone(gad.parse_usernoted_notification_line(line_rem_disp))
+        self.assertIsNone(gad.parse_usernoted_notification_line(line_other_app))
+
+    def test_watcher_deduplicates_disjoint_req_ids_gracefully_degrades_when_sandboxed_and_cleans_up_proc(self):
+        import io
+
+        class FakeProc:
+            def __init__(self, stdout_text="", stderr_text="", poll_rc=None):
+                self.stdout = io.StringIO(stdout_text)
+                self.stderr = io.StringIO(stderr_text)
+                self._poll_rc = poll_rc
+                self.returncode = poll_rc if poll_rc is not None else 0
+                self.terminated = False
+                self.killed = False
+                self.waited = False
+
+            def poll(self):
+                return self._poll_rc
+
+            def terminate(self):
+                self.terminated = True
+                self._poll_rc = -15
+                self.returncode = -15
+
+            def wait(self, timeout=None):
+                self.waited = True
+                return self.returncode
+
+            def kill(self):
+                self.killed = True
+                self._poll_rc = -9
+                self.returncode = -9
+
+        # Case A: Stream emits 3 lines for the SAME `(req, uuid)` whose `req` does NOT match AX `conv_id`.
+        # Watcher MUST wake once as an edge-triggered hint (never filtering by conv_id!) and terminate cleanly.
+        burst_lines = "\n".join(
+            [
+                '2026-12-28 14:10:00.100 Df usernoted[991:1] [com.apple.unc:application] '
+                '<NotificationRecord app:"com.google.GeminiMacOS" ident:"A1" req:"c_98af10bc2201:r_44de9901aa" uuid:"U100" alertStyle:"banner"> '
+                'successfully processed by pipeline, scheduled for delivery.',
+                '2026-12-28 14:10:00.105 Df usernoted[991:1] [com.apple.unc:application] '
+                'Delivering <NotificationRecord app:"com.google.GeminiMacOS" ident:"A1" req:"c_98af10bc2201:r_44de9901aa" uuid:"U100" alertStyle:"banner">',
+                '2026-12-28 14:10:00.110 Df usernoted[991:1] [com.apple.unc:application] '
+                'Presenting <NotificationRecord app:"com.google.GeminiMacOS" ident:"A1" req:"c_98af10bc2201:r_44de9901aa" uuid:"U100" alertStyle:"banner"> as banner',
+                "",
+            ]
+        )
+        fake_stream_proc = FakeProc(stdout_text=burst_lines, stderr_text="", poll_rc=None)
+        with (
+            mock.patch("sys.platform", "darwin"),
+            mock.patch("os.path.exists", return_value=True),
+            mock.patch("os.access", return_value=True),
+            mock.patch("subprocess.Popen", return_value=fake_stream_proc),
+        ):
+            with gad.UsernotedNotificationWatcher() as watcher:
+                self.assertTrue(watcher.available)
+                ev = watcher.wait_for_wakeup(0.2)
+                self.assertIsNotNone(ev)
+                self.assertEqual(ev["req"], "c_98af10bc2201:r_44de9901aa")
+                # Duplicate lines with identical (req, uuid) were deduplicated!
+                self.assertIsNone(watcher.wait_for_wakeup(0.02))
+            self.assertTrue(fake_stream_proc.terminated)
+            self.assertTrue(fake_stream_proc.waited)
+
+        # Case B: Seatbelt sandbox blocks `/usr/bin/log` -> silent `available=False` + doctor reports cleanly
+        sandboxed_proc = FakeProc(stdout_text="", stderr_text="log: Cannot run while sandboxed\n", poll_rc=1)
+        with (
+            mock.patch("sys.platform", "darwin"),
+            mock.patch("os.path.exists", return_value=True),
+            mock.patch("os.access", return_value=True),
+            mock.patch("subprocess.Popen", return_value=sandboxed_proc),
+        ):
+            with gad.UsernotedNotificationWatcher() as watcher_sb:
+                self.assertFalse(watcher_sb.available)
+                self.assertEqual(watcher_sb.backfill(time.time()), 0)
+
+        with (
+            mock.patch("sys.platform", "darwin"),
+            mock.patch("os.path.exists", return_value=True),
+            mock.patch("os.access", return_value=True),
+            mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(
+                    args=[gad.LOG_BINARY], returncode=1, stdout="", stderr="log: Cannot run while sandboxed\n"
+                ),
+            ),
+        ):
+            ready, detail = gad.probe_usernoted_log_watch()
+            self.assertFalse(ready)
+            self.assertIn("sandboxed", detail)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            orig_cache = gad.CACHE_DIR
+            try:
+                gad.CACHE_DIR = td_path
+                with (
+                    mock.patch("gemini_app_delegate.cli.resolve_cua_driver_bin", return_value=None),
+                    mock.patch("gemini_app_delegate.cli.probe_usernoted_log_watch", return_value=(False, "sandboxed")),
+                    mock.patch("gemini_app_delegate.native_ax.is_trusted", return_value=True),
+                ):
+                    fake_cua = gad.CuaClient(binary=None)
+                    doc = gad.run_doctor(fake_cua)
+                self.assertFalse(doc["usernoted_log_watch_ready"])
+                self.assertEqual(doc["usernoted_log_watch_detail"], "sandboxed")
+            finally:
+                gad.CACHE_DIR = orig_cache
+
+
+class TestDeepResearchPersistentStartButtonAndDynamicProgress(unittest.TestCase):
+    def test_dynamic_progress_regex_matches_website_counts_and_report_generation(self):
+        self.assertEqual(
+            native_ax.match_deep_research_progress_phase("正在研究 214 个网站…"),
+            "正在研究 214 个网站…",
+        )
+        self.assertEqual(
+            native_ax.match_deep_research_progress_phase("Researching 214 websites..."),
+            "Researching 214 websites...",
+        )
+        self.assertEqual(
+            native_ax.match_deep_research_progress_phase("正在生成您的报告..."),
+            "正在生成您的报告...",
+        )
+        self.assertEqual(
+            native_ax.match_deep_research_progress_phase("Generating your report..."),
+            "Generating your report...",
+        )
+        self.assertTrue(
+            bool(native_ax._DEEP_RESEARCH_PLAN_LOADING_RE.search("正在加载研究计划…"))
+        )
+        self.assertFalse(
+            bool(native_ax._DEEP_RESEARCH_PLAN_LOADING_RE.search("正在研究 214 个网站…"))
+        )
+        self.assertIsNone(native_ax.match_deep_research_progress_phase("普通的已完成研究正文段落"))
+
+    def test_persistent_start_research_button_never_reclicked_during_generation_or_when_report_ready(self):
+        class FakeInnerAX:
+            def is_pid_frontmost(self, pid):
+                return False
+
+            def human_idle_seconds(self):
+                return 30.0
+
+        class FakeDRNativeSession:
+            def __init__(self, progress_dict, extracted_md="# Sample Research Report\n\nComplete synthesis."):
+                self.ax = FakeInnerAX()
+                self._progress = progress_dict
+                self._extracted_md = extracted_md
+                self.start_clicks = 0
+                self.extract_calls = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def is_sidebar_open_readonly(self):
+                return True
+
+            def list_sidebar_conversations(self):
+                return [
+                    {
+                        "conversation_id": "c_sample_dr01",
+                        "description": "sample-research，准备就绪",
+                        "selected": True,
+                        "in_progress": False,
+                        "ready": True,
+                    }
+                ]
+
+            def select_conversation(self, cid):
+                return True, self.list_sidebar_conversations()[0], False
+
+            def inspect_thread_progress(self, *, sidebar_row=None):
+                return dict(self._progress)
+
+            def click_start_research_if_present(self):
+                self.start_clicks += 1
+                return True
+
+            def extract_finished_response(self, *, mode="deep-research"):
+                self.extract_calls += 1
+                return self._extracted_md, "canvas_copy_button"
+
+            def restore_sidebar(self, we_opened):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            orig_cache, orig_jobs, orig_lock = gad.CACHE_DIR, gad.JOBS_DIR, gad.LOCK_FILE
+            try:
+                gad.CACHE_DIR = td_path
+                gad.JOBS_DIR = td_path / "jobs"
+                gad.LOCK_FILE = td_path / "dispatch.lock"
+
+                base_meta = {
+                    "job_id": "gem-20261228-000101-dr",
+                    "title": "sample-research",
+                    "mode": "deep-research",
+                    "status": "awaiting_plan",
+                    "account": "user@example.com",
+                    "conversation_id": "c_sample_dr01",
+                    "workdir": str(td_path / "project-a"),
+                    "task_file": str(td_path / "task.md"),
+                    "result_file": str(td_path / "result.md"),
+                    "auto_confirm": True,
+                    "plan_confirmed": False,
+                    "created_ts": time.time(),
+                }
+
+                # Stage 1: Plan ready (`has_start_research=True`, `copy_button_count=1`, `is_generating=False`) -> clicks ONCE
+                s_plan = FakeDRNativeSession(
+                    {
+                        "has_start_research": True,
+                        "has_stop_button": False,
+                        "sidebar_in_progress": False,
+                        "sidebar_ready": False,
+                        "progress_phase": None,
+                        "is_plan_loading": False,
+                        "copy_button_count": 1,
+                        "has_copy_button": True,
+                        "has_open_canvas": False,
+                        "is_generating": False,
+                    }
+                )
+                with (
+                    mock.patch.object(gad.CuaClient, "end_session"),
+                    mock.patch("gemini_app_delegate.cli._find_gemini_window_waiting_lease", return_value=(99, 1, {"on_current_space": True})),
+                    mock.patch("gemini_app_delegate.cli._can_use_native_ax", return_value=True),
+                    mock.patch("gemini_app_delegate.cli._make_native_session", return_value=s_plan),
+                    mock.patch("gemini_app_delegate.native_ax.session_focus_guard", return_value=contextlib.nullcontext()),
+                ):
+                    r1 = gad._sync_single_ui_step(base_meta, auto_confirm=True, allow_extract=True)
+                self.assertEqual(r1["action"], "confirmed_plan")
+                self.assertEqual(r1["plan_copy_button_count"], 1)
+                self.assertEqual(s_plan.start_clicks, 1)
+                self.assertEqual(s_plan.extract_calls, 0)
+                gad._persist_deep_research_step_meta(base_meta, r1)
+                self.assertTrue(base_meta["plan_confirmed"])
+                self.assertEqual(base_meta["plan_copy_button_count"], 1)
+
+                # Stage 2: Generating (`正在研究 214 个网站…`) while `has_start_research=True` stays persistent!
+                # Even if `plan_confirmed` were False (e.g. user clicked manually), `is_generating` wins & infers confirmation.
+                unconfirmed_meta = dict(base_meta, plan_confirmed=False)
+                s_gen = FakeDRNativeSession(
+                    {
+                        "has_start_research": True,
+                        "has_stop_button": False,
+                        "sidebar_in_progress": False,
+                        "sidebar_ready": False,
+                        "progress_phase": "正在研究 214 个网站…",
+                        "is_plan_loading": False,
+                        "copy_button_count": 1,
+                        "has_copy_button": True,
+                        "has_open_canvas": False,
+                        "is_generating": True,
+                    }
+                )
+                with (
+                    mock.patch.object(gad.CuaClient, "end_session"),
+                    mock.patch("gemini_app_delegate.cli._find_gemini_window_waiting_lease", return_value=(99, 1, {"on_current_space": True})),
+                    mock.patch("gemini_app_delegate.cli._can_use_native_ax", return_value=True),
+                    mock.patch("gemini_app_delegate.cli._make_native_session", return_value=s_gen),
+                    mock.patch("gemini_app_delegate.native_ax.session_focus_guard", return_value=contextlib.nullcontext()),
+                ):
+                    r2 = gad._sync_single_ui_step(unconfirmed_meta, auto_confirm=True, allow_extract=True)
+                self.assertEqual(r2["action"], "generating")
+                self.assertTrue(r2.get("inferred_plan_confirmed"))
+                self.assertEqual(s_gen.start_clicks, 0)
+
+                # Stage 3: Final report ready (`has_open_canvas=True` or `copy_button_count=2 > 1`) while `has_start_research=True` STILL enabled!
+                s_done = FakeDRNativeSession(
+                    {
+                        "has_start_research": True,
+                        "has_stop_button": False,
+                        "sidebar_in_progress": False,
+                        "sidebar_ready": True,
+                        "progress_phase": None,
+                        "is_plan_loading": False,
+                        "copy_button_count": 2,
+                        "has_copy_button": True,
+                        "has_open_canvas": True,
+                        "is_generating": False,
+                    }
+                )
+                with (
+                    mock.patch.object(gad.CuaClient, "end_session"),
+                    mock.patch("gemini_app_delegate.cli._find_gemini_window_waiting_lease", return_value=(99, 1, {"on_current_space": True})),
+                    mock.patch("gemini_app_delegate.cli._can_use_native_ax", return_value=True),
+                    mock.patch("gemini_app_delegate.cli._make_native_session", return_value=s_done),
+                    mock.patch("gemini_app_delegate.native_ax.session_focus_guard", return_value=contextlib.nullcontext()),
+                ):
+                    r3 = gad._sync_single_ui_step(base_meta, auto_confirm=True, allow_extract=True)
+                self.assertEqual(r3["action"], "extracted")
+                self.assertEqual(s_done.start_clicks, 0)
+                self.assertEqual(s_done.extract_calls, 1)
+                self.assertIn("Sample Research Report", r3["markdown"])
+            finally:
+                gad.CACHE_DIR, gad.JOBS_DIR, gad.LOCK_FILE = orig_cache, orig_jobs, orig_lock
+
+
+class TestCausalityFocusGuardAndMacOS27IdleImmunity(unittest.TestCase):
+    def test_human_idle_seconds_takes_min_of_combined_session_and_iokit_hid(self):
+        ax_stub = native_ax._AXLib.__new__(native_ax._AXLib)
+        ax_stub._iokit_hid_idle_seconds = lambda: 0.04
+        ax_stub._cg_combined_idle_seconds = lambda: 59899.0
+        self.assertAlmostEqual(ax_stub.human_idle_seconds(), 0.04, places=3)
+
+        ax_stub._iokit_hid_idle_seconds = lambda: None
+        ax_stub._cg_combined_idle_seconds = lambda: 4.25
+        self.assertAlmostEqual(ax_stub.human_idle_seconds(), 4.25, places=3)
+
+    def test_causality_focus_guard_readonly_user_switch_disarm_and_causal_ax_restore(self):
+        actions = []
+
+        class FakeAppSvc:
+            def AXUIElementCreateApplication(self, pid):
+                return pid * 100
+
+        class CausalityFakeAX:
+            def __init__(self):
+                self.app_svc = FakeAppSvc()
+                self.front_pid = 10  # User's IDE
+                self.windows = [(1, 10), (4, 99)]
+                self.idle_sec = 12.0
+                self.ticks = 500
+
+            def is_trusted(self):
+                return True
+
+            def layer0_windows(self, *, limit=20):
+                return self.windows[:limit]
+
+            def get_frontmost_pid(self, windows=None):
+                return self.front_pid
+
+            def is_pid_frontmost(self, pid):
+                return pid == self.front_pid
+
+            def human_idle_seconds(self):
+                return self.idle_sec
+
+            def input_event_counter_sum(self):
+                return self.ticks
+
+            def set_timeout(self, el, seconds):
+                return 0
+
+            def attr_raw(self, el, name):
+                return el + 1
+
+            def perform_action(self, el, action):
+                actions.append((action, el))
+                return 0
+
+            def activate_pid(self, pid):
+                actions.append(("ACTIVATE", pid))
+                self.front_pid = pid
+                return True
+
+            def release(self, ref):
+                pass
+
+        # 1. Pure read-only session (`_has_mutated == False`): even if user manually switches to Gemini (99),
+        #    exiting `session_focus_guard` MUST NEVER restore focus back to 10!
+        ax_ro = CausalityFakeAX()
+        with mock.patch("gemini_app_delegate.native_ax._get_ax", return_value=ax_ro):
+            with native_ax.session_focus_guard(99) as fg_ro:
+                ax_ro.front_pid = 99
+                ax_ro.windows = [(4, 99), (1, 10)]
+                self.assertFalse(fg_ro._has_mutated)
+        self.assertEqual(actions, [])
+        self.assertEqual(ax_ro.front_pid, 99)
+
+        # 2. User manually switches into Gemini BEFORE a mutating_op runs (`pre_front == gemini_pid`) -> permanently disarmed!
+        ax_pre = CausalityFakeAX()
+        with native_ax._FocusGuard(ax_pre, gemini_pid=99) as fg_pre:
+            ax_pre.front_pid = 99
+            ax_pre.windows = [(4, 99), (1, 10)]
+            with fg_pre.mutating_op():
+                pass
+            self.assertTrue(fg_pre._disarmed_by_user)
+            self.assertFalse(fg_pre.restore(only_if_gemini_raised=True))
+            self.assertFalse(fg_pre.restore(only_if_gemini_raised=False))
+        self.assertEqual(actions, [])
+
+        # 3. User clicks / presses ⌘Tab into Gemini DURING a mutating_op (`post_ticks != pre_ticks`) -> disarmed!
+        ax_mid = CausalityFakeAX()
+        with native_ax._FocusGuard(ax_mid, gemini_pid=99) as fg_mid:
+            with fg_mid.mutating_op():
+                ax_mid.ticks += 1
+                ax_mid.idle_sec = 0.03
+                ax_mid.front_pid = 99
+                ax_mid.windows = [(4, 99), (1, 10)]
+            self.assertTrue(fg_mid._disarmed_by_user)
+            self.assertFalse(fg_mid.restore(only_if_gemini_raised=True))
+        self.assertEqual(actions, [])
+
+        # 4. True background AX focus steal (zero input ticks change, `idle_sec >= 0.20`, Gemini jumped to front) -> restored!
+        ax_steal = CausalityFakeAX()
+        with native_ax._FocusGuard(ax_steal, gemini_pid=99) as fg_steal:
+            with fg_steal.mutating_op():
+                ax_steal.front_pid = 99
+                ax_steal.windows = [(4, 99), (1, 10)]
+            self.assertTrue(fg_steal._caused_focus_steal)
+            self.assertFalse(fg_steal._disarmed_by_user)
+            self.assertTrue(fg_steal.restore(only_if_gemini_raised=True))
+        self.assertEqual(actions, [("AXRaise", 1001), ("ACTIVATE", 10)])
+
+        # 5. `restore_after_window_close` breaks immediately when user input ticks change during settle loop
+        actions.clear()
+        ax_close = CausalityFakeAX()
+        with native_ax._FocusGuard(ax_close, gemini_pid=99) as fg_close:
+            with fg_close.mutating_op():
+                ax_close.front_pid = 99
+                ax_close.windows = [(4, 99), (1, 10)]
+
+            orig_activate = ax_close.activate_pid
+
+            def _activate_then_user_types(pid):
+                res = orig_activate(pid)
+                # User immediately presses key and focuses Gemini right after initial restore
+                ax_close.ticks += 2
+                ax_close.idle_sec = 0.01
+                ax_close.front_pid = 99
+                ax_close.windows = [(4, 99), (1, 10)]
+                return res
+
+            ax_close.activate_pid = _activate_then_user_types
+            fg_close.restore_after_window_close(only_if_gemini_raised=True, settle_sec=0.12, interval_sec=0.02)
+        # Only the 1st initial restore fired; settle loop exited immediately without yanking user back!
+        self.assertEqual(actions, [("AXRaise", 1001), ("ACTIVATE", 10)])
+        self.assertEqual(ax_close.front_pid, 99)
+
+
+class TestForegroundDeferAndPassiveReadonlyProbe(unittest.TestCase):
+    def test_probe_passive_readonly_performs_zero_mutations_and_foreground_user_defers_switch(self):
+        class StrictReadonlyAX:
+            def __init__(self, frontmost=True, idle_sec=0.4):
+                self.frontmost = frontmost
+                self.idle_sec = idle_sec
+
+            def is_pid_frontmost(self, pid):
+                return self.frontmost
+
+            def human_idle_seconds(self):
+                return self.idle_sec
+
+            def attr_str(self, el, name):
+                if name == "AXTitle":
+                    return "project-a discussion"
+                return ""
+
+            def perform_action(self, *args, **kwargs):
+                raise AssertionError("probe_passive_readonly MUST NEVER call perform_action!")
+
+            def set_str_attr(self, *args, **kwargs):
+                raise AssertionError("probe_passive_readonly MUST NEVER call set_str_attr!")
+
+            def set_bool_attr(self, *args, **kwargs):
+                raise AssertionError("probe_passive_readonly MUST NEVER call set_bool_attr!")
+
+            def release(self, ref):
+                pass
+
+        sess = native_ax.NativeGeminiSession.__new__(native_ax.NativeGeminiSession)
+        sess.pid = 99
+        sess._ax = StrictReadonlyAX(frontmost=True, idle_sec=0.4)
+        sess._win = 1
+        sess.new_chat_labels = ("发起新对话", "New chat")
+        sess.ensure_sidebar_open = lambda: (_ for _ in ()).throw(
+            AssertionError("probe_passive_readonly MUST NEVER call ensure_sidebar_open!")
+        )
+        sess.select_conversation = lambda cid: (_ for _ in ()).throw(
+            AssertionError("probe_passive_readonly MUST NEVER call select_conversation!")
+        )
+        sess.is_sidebar_open_readonly = lambda: True
+        sess.list_sidebar_conversations = lambda: [
+            {
+                "conversation_id": "c_user_viewing_other",
+                "description": "User active chat",
+                "selected": True,
+                "in_progress": False,
+                "ready": False,
+            },
+            {
+                "conversation_id": "c_bg_target",
+                "description": "project-a，准备就绪",
+                "selected": False,
+                "in_progress": False,
+                "ready": True,
+            },
+        ]
+
+        probe = sess.probe_passive_readonly("c_bg_target", expected_titles=("project-a",))
+        self.assertFalse(probe["view_matches_target"])
+        self.assertTrue(probe["gemini_frontmost"])
+        self.assertTrue(probe["sidebar_ready"])
+        self.assertIsNone(probe["progress"])
+
+        # Now verify `_sync_single_ui_step` returns `deferred_user_active` without calling `select_conversation`
+        # while the user is viewing `c_user_viewing_other` in foreground Gemini.app, and extracts once user leaves!
+        class DeferThenExtractSession:
+            def __init__(self):
+                self.ax = StrictReadonlyAX(frontmost=True, idle_sec=0.2)
+                self.selected_cid = "c_user_viewing_other"
+                self.select_calls = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def is_sidebar_open_readonly(self):
+                return True
+
+            def list_sidebar_conversations(self):
+                return [
+                    {
+                        "conversation_id": "c_user_viewing_other",
+                        "description": "Other thread",
+                        "selected": self.selected_cid == "c_user_viewing_other",
+                        "in_progress": False,
+                        "ready": False,
+                    },
+                    {
+                        "conversation_id": "c_bg_target",
+                        "description": "project-a",
+                        "selected": self.selected_cid == "c_bg_target",
+                        "in_progress": False,
+                        "ready": True,
+                    },
+                ]
+
+            def probe_passive_readonly(self, cid, *, expected_titles=()):
+                return {
+                    "view_matches_target": self.selected_cid == cid,
+                    "gemini_frontmost": self.ax.frontmost,
+                    "human_idle_sec": self.ax.idle_sec,
+                    "progress": None,
+                    "sidebar_row": self.list_sidebar_conversations()[1],
+                    "sidebar_ready": True,
+                }
+
+            def select_conversation(self, cid):
+                if self.ax.frontmost:
+                    raise AssertionError("MUST NOT switch conversations while user is active in foreground Gemini!")
+                prev = self.selected_cid
+                self.selected_cid = cid
+                self.select_calls.append(cid)
+                return True, {"conversation_id": cid, "selected": True, "in_progress": False, "_switched": prev != cid}, False
+
+            def inspect_thread_progress(self, *, sidebar_row=None):
+                return {
+                    "has_start_research": False,
+                    "has_stop_button": False,
+                    "sidebar_in_progress": False,
+                    "sidebar_ready": True,
+                    "progress_phase": None,
+                    "is_plan_loading": False,
+                    "copy_button_count": 1,
+                    "has_copy_button": True,
+                    "has_open_canvas": False,
+                    "is_generating": False,
+                }
+
+            def extract_finished_response(self, *, mode="ask"):
+                return "Background answer for project-a.", "copy_button"
+
+            def restore_sidebar(self, we_opened):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            orig_cache, orig_jobs, orig_lock = gad.CACHE_DIR, gad.JOBS_DIR, gad.LOCK_FILE
+            try:
+                gad.CACHE_DIR = td_path
+                gad.JOBS_DIR = td_path / "jobs"
+                gad.LOCK_FILE = td_path / "dispatch.lock"
+                meta = {
+                    "job_id": "gem-20261228-000202-ask",
+                    "title": "project-a",
+                    "mode": "ask",
+                    "status": "running",
+                    "account": "user@example.com",
+                    "conversation_id": "c_bg_target",
+                    "workdir": str(td_path),
+                    "task_file": str(td_path / "task.md"),
+                    "result_file": str(td_path / "result.md"),
+                    "created_ts": time.time(),
+                }
+                live_sess = DeferThenExtractSession()
+                with (
+                    mock.patch.object(gad.CuaClient, "end_session"),
+                    mock.patch("gemini_app_delegate.cli._find_gemini_window_waiting_lease", return_value=(99, 1, {"on_current_space": True})),
+                    mock.patch("gemini_app_delegate.cli._can_use_native_ax", return_value=True),
+                    mock.patch("gemini_app_delegate.cli._make_native_session", return_value=live_sess),
+                    mock.patch("gemini_app_delegate.native_ax.session_focus_guard", return_value=contextlib.nullcontext()),
+                ):
+                    # 1. Foreground on another chat -> immediately yields `deferred_user_active`
+                    d1 = gad._sync_single_ui_step(meta, auto_confirm=True, allow_extract=True)
+                    self.assertEqual(d1["action"], "deferred_user_active")
+                    self.assertEqual(live_sess.select_calls, [])
+
+                    # 2. Foreground on SAME chat (`c_bg_target`), but user is actively typing (`idle_sec < 2.5`) -> yields extraction!
+                    live_sess.selected_cid = "c_bg_target"
+                    live_sess.ax.idle_sec = 0.3
+                    d2 = gad._sync_single_ui_step(meta, auto_confirm=True, allow_extract=True)
+                    self.assertEqual(d2["action"], "deferred_user_active")
+
+                    # 3. User switches away from Gemini (`frontmost = False`) from `c_user_viewing_other` ->
+                    #    switches to `c_bg_target`, extracts, AND restores previous conversation `c_user_viewing_other`!
+                    live_sess.selected_cid = "c_user_viewing_other"
+                    live_sess.ax.frontmost = False
+                    live_sess.ax.idle_sec = 5.0
+                    d3 = gad._sync_single_ui_step(meta, auto_confirm=True, allow_extract=True)
+                    self.assertEqual(d3["action"], "extracted")
+                    self.assertEqual(d3["markdown"], "Background answer for project-a.")
+                    self.assertEqual(live_sess.select_calls, ["c_bg_target", "c_user_viewing_other"])
+            finally:
+                gad.CACHE_DIR, gad.JOBS_DIR, gad.LOCK_FILE = orig_cache, orig_jobs, orig_lock
+
+
+class TestEventDrivenWaitForJobAndBackfillRace(unittest.TestCase):
+    def test_wait_for_job_backfill_race_wakeup_and_deferred_foreground_recovery(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            orig_cache, orig_jobs, orig_lock, orig_inf = (
+                gad.CACHE_DIR,
+                gad.JOBS_DIR,
+                gad.LOCK_FILE,
+                gad.IN_FLIGHT_FILE,
+            )
+            try:
+                gad.CACHE_DIR = td_path
+                gad.JOBS_DIR = td_path / "jobs"
+                gad.LOCK_FILE = td_path / "dispatch.lock"
+                gad.IN_FLIGHT_FILE = td_path / "in_flight.json"
+
+                # Scenario 1: Task mode NEVER spawns UsernotedNotificationWatcher
+                jid_task = "gem-20261228-000301-task"
+                res_task = td_path / "res_task.md"
+                res_task.write_text("Task result\n\n" + gad.make_sentinel(jid_task) + "\n", encoding="utf-8")
+                gad.save_job(
+                    {
+                        "job_id": jid_task,
+                        "mode": "task",
+                        "status": "running",
+                        "account": "user@example.com",
+                        "workdir": str(td_path),
+                        "task_file": str(td_path / "t.md"),
+                        "result_file": str(res_task),
+                        "created_ts": time.time(),
+                    }
+                )
+                with mock.patch("gemini_app_delegate.cli.UsernotedNotificationWatcher") as m_watcher:
+                    done_task = gad.wait_for_job(jid_task, timeout_sec=2.0, poll_interval=0.05)
+                m_watcher.assert_not_called()
+                self.assertEqual(done_task["status"], "completed")
+
+                # Scenario 2: Backfill race condition + foreground deferral -> immediate extraction once user leaves Gemini!
+                # Also verifies an old notification prior to `anchor_ts - 3.0` is ignored while a fresh notification
+                # with a completely disjoint `req:"c_9911aa:r_8822bb"` wakes `wait_for_job` for AX `c_ax_conv_42`.
+                now_dt = datetime.now().astimezone()
+                anchor_ts = now_dt.timestamp()
+                stale_ts_str = datetime.fromtimestamp(anchor_ts - 15.0).astimezone().strftime("%Y-%m-%d %H:%M:%S.100")
+                fresh_ts_str = datetime.fromtimestamp(anchor_ts - 1.0).astimezone().strftime("%Y-%m-%d %H:%M:%S.500")
+
+                backfill_stdout = "\n".join(
+                    [
+                        f'{stale_ts_str} Df usernoted[991:1] [com.apple.unc:application] '
+                        'Delivering <NotificationRecord app:"com.google.GeminiMacOS" ident:"OLD" req:"c_stale001" uuid:"U_OLD" alertStyle:"banner">',
+                        f'{fresh_ts_str} Df usernoted[991:1] [com.apple.unc:application] '
+                        'Delivering <NotificationRecord app:"com.google.GeminiMacOS" ident:"NEW" req:"c_9911aa:r_8822bb" uuid:"U_NEW" alertStyle:"none"> without presenting',
+                        "",
+                    ]
+                )
+
+                jid_ask = "gem-20261228-000302-ask"
+                res_ask = td_path / "res_ask.md"
+                gad.save_job(
+                    {
+                        "job_id": jid_ask,
+                        "title": "sample-research",
+                        "mode": "ask",
+                        "status": "running",
+                        "account": "user@example.com",
+                        "conversation_id": "c_ax_conv_42",
+                        "workdir": str(td_path),
+                        "task_file": str(td_path / "t2.md"),
+                        "result_file": str(res_ask),
+                        "created_ts": anchor_ts,
+                    }
+                )
+
+                # First wakeup hits `deferred_user_active` (user in Gemini); next passive probe sees user left Gemini -> extracts!
+                probe_seq = iter(
+                    [
+                        # Initial passive probe before watcher starts: target not currently visible
+                        {"available": True, "view_matches_target": False, "gemini_frontmost": True, "human_idle_sec": 0.1},
+                        # First deferred passive probe: user still frontmost in Gemini on another chat
+                        {"available": True, "view_matches_target": False, "gemini_frontmost": True, "human_idle_sec": 0.2},
+                        # Second deferred passive probe: user switched back to IDE (`gemini_frontmost=False`)!
+                        {"available": True, "view_matches_target": False, "gemini_frontmost": False, "human_idle_sec": 0.5},
+                    ]
+                )
+                sync_calls = []
+
+                def _fake_sync(meta_arg, **kwargs):
+                    sync_calls.append(len(sync_calls) + 1)
+                    if len(sync_calls) == 1:
+                        return {
+                            "action": "deferred_user_active",
+                            "ui_hint": "deferred_user_active: user active in Gemini.app",
+                        }
+                    return {
+                        "action": "extracted",
+                        "markdown": "Final answer captured after backfill + foreground yield.",
+                        "extracted_via": "copy_button",
+                    }
+
+                import io
+
+                class IdleStreamProc:
+                    def __init__(self):
+                        self.stdout = io.StringIO("")
+                        self.stderr = io.StringIO("")
+                        self.returncode = None
+
+                    def poll(self):
+                        return self.returncode
+
+                    def terminate(self):
+                        self.returncode = -15
+
+                    def wait(self, timeout=None):
+                        return -15
+
+                    def kill(self):
+                        self.returncode = -9
+
+                with (
+                    mock.patch("sys.platform", "darwin"),
+                    mock.patch("os.path.exists", return_value=True),
+                    mock.patch("os.access", return_value=True),
+                    mock.patch("subprocess.Popen", return_value=IdleStreamProc()),
+                    mock.patch(
+                        "subprocess.run",
+                        return_value=subprocess.CompletedProcess(
+                            args=[gad.LOG_BINARY], returncode=0, stdout=backfill_stdout, stderr=""
+                        ),
+                    ),
+                    mock.patch("gemini_app_delegate.cli._probe_job_passive_readonly", side_effect=lambda m: next(probe_seq)),
+                    mock.patch("gemini_app_delegate.cli._sync_single_ui_step", side_effect=_fake_sync),
+                ):
+                    t0 = time.monotonic()
+                    done_ask = gad.wait_for_job(jid_ask, timeout_sec=5.0, poll_interval=0.05)
+                    elapsed_wait = time.monotonic() - t0
+
+                self.assertEqual(done_ask["status"], "completed")
+                self.assertEqual(len(sync_calls), 2)
+                self.assertLess(elapsed_wait, 1.5)
+                self.assertIn("Final answer captured after backfill", res_ask.read_text(encoding="utf-8"))
+            finally:
+                (
+                    gad.CACHE_DIR,
+                    gad.JOBS_DIR,
+                    gad.LOCK_FILE,
+                    gad.IN_FLIGHT_FILE,
+                ) = (orig_cache, orig_jobs, orig_lock, orig_inf)
 
 if __name__ == "__main__":
     unittest.main()

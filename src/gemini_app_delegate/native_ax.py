@@ -205,9 +205,53 @@ DEEP_RESEARCH_PROGRESS_PHRASES = (
     "正在撰写报告...",
     "Writing your report…",
     "Writing your report...",
+    "正在生成您的报告…",
+    "正在生成您的报告...",
+    "正在生成报告…",
+    "正在生成报告...",
+    "Generating your report…",
+    "Generating your report...",
 )
 
+_DEEP_RESEARCH_PROGRESS_RE = re.compile(
+    r"(?:正在加载研究计划(?:[….]*)?"
+    r"|Loading\s+research\s+plan(?:[….]*)?"
+    r"|正在研究(?:\s*\d+\s*个网站|\s*网站)?(?:[….]*)?"
+    r"|Researching(?:\s+\d+\s+websites?|\s+websites?)?(?:[….]*)?"
+    r"|正在分析结果(?:[….]*)?"
+    r"|Analyzing\s+results(?:[….]*)?"
+    r"|正在(?:创建|撰写|生成您的|生成)报告(?:[….]*)?"
+    r"|(?:Creating|Writing|Generating)\s+your\s+report(?:[….]*)?)",
+    re.IGNORECASE,
+)
+
+_DEEP_RESEARCH_PLAN_LOADING_RE = re.compile(
+    r"(?:正在加载研究计划|Loading\s+research\s+plan)",
+    re.IGNORECASE,
+)
+
+
+def match_deep_research_progress_phase(text: str) -> Optional[str]:
+    """
+    Match static or dynamic Deep Research progress copy (e.g. `'正在研究 214 个网站…'`,
+    `'Researching 214 websites...'`, `'正在生成您的报告...'`, `'Generating your report...'`).
+    """
+    if not text:
+        return None
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+    m = _DEEP_RESEARCH_PROGRESS_RE.search(cleaned)
+    if m:
+        return m.group(0).strip()
+    for phrase in DEEP_RESEARCH_PROGRESS_PHRASES:
+        if phrase in cleaned:
+            return phrase
+    return None
+
+
 IN_PROGRESS_SUFFIXES = ("，进行中", ", in progress", "进行中", "in progress")
+READY_SUFFIXES = ("，准备就绪", ", ready")
 
 KNOWN_PERIODIC_MODELS = (
     "helium",
@@ -1389,12 +1433,50 @@ class _AXLib:
 
         self.cg.CGWindowListCopyWindowInfo.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
         self.cg.CGWindowListCopyWindowInfo.restype = c_void_p
+        self.cg.CGEventSourceSecondsSinceLastEventType.argtypes = [ctypes.c_int32, ctypes.c_uint32]
+        self.cg.CGEventSourceSecondsSinceLastEventType.restype = ctypes.c_double
+        self.cg.CGEventSourceCounterForEventType.argtypes = [ctypes.c_int32, ctypes.c_uint32]
+        self.cg.CGEventSourceCounterForEventType.restype = ctypes.c_uint32
+        self._has_cg_session_check = False
+        try:
+            self.cg.CGSessionCopyCurrentDictionary.argtypes = []
+            self.cg.CGSessionCopyCurrentDictionary.restype = c_void_p
+            self._has_cg_session_check = True
+        except Exception:
+            self._has_cg_session_check = False
+
+        self.iokit: Optional[ctypes.CDLL] = None
+        try:
+            iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+            iokit.IOServiceMatching.argtypes = [ctypes.c_char_p]
+            iokit.IOServiceMatching.restype = c_void_p
+            iokit.IOServiceGetMatchingService.argtypes = [ctypes.c_uint32, c_void_p]
+            iokit.IOServiceGetMatchingService.restype = ctypes.c_uint32
+            iokit.IORegistryEntryCreateCFProperty.argtypes = [
+                ctypes.c_uint32,
+                c_void_p,
+                c_void_p,
+                ctypes.c_uint32,
+            ]
+            iokit.IORegistryEntryCreateCFProperty.restype = c_void_p
+            iokit.IOObjectRelease.argtypes = [ctypes.c_uint32]
+            iokit.IOObjectRelease.restype = ctypes.c_int32
+            self.iokit = iokit
+        except Exception:
+            self.iokit = None
 
         self.cf.CFDictionaryGetValue.argtypes = [c_void_p, c_void_p]
         self.cf.CFDictionaryGetValue.restype = c_void_p
 
         self.cf.CFNumberGetValue.argtypes = [c_void_p, ctypes.c_int, c_void_p]
         self.cf.CFNumberGetValue.restype = c_bool
+
+        self.cf.CFDataGetTypeID.argtypes = []
+        self.cf.CFDataGetTypeID.restype = ctypes.c_ulong
+        self.cf.CFDataGetLength.argtypes = [c_void_p]
+        self.cf.CFDataGetLength.restype = c_long
+        self.cf.CFDataGetBytePtr.argtypes = [c_void_p]
+        self.cf.CFDataGetBytePtr.restype = c_void_p
 
         self.objc.objc_getClass.argtypes = [ctypes.c_char_p]
         self.objc.objc_getClass.restype = c_void_p
@@ -1490,8 +1572,10 @@ class _AXLib:
         self.arr_tid = self.cf.CFArrayGetTypeID()
         self.bool_tid = self.cf.CFBooleanGetTypeID()
         self.num_tid = self.cf.CFNumberGetTypeID()
+        self.data_tid = self.cf.CFDataGetTypeID()
         self._const_strings: Dict[str, int] = {}
         self._const_lock = threading.Lock()
+        self._ws_session_cached: Optional[bool] = None
 
     def const_cfstr(self, s: str) -> int:
         with self._const_lock:
@@ -1727,12 +1811,139 @@ class _AXLib:
                     self.release(app)
         return ok
 
+    def _has_windowserver_session(self) -> bool:
+        if self._ws_session_cached is not None:
+            return self._ws_session_cached
+        if not self._has_cg_session_check:
+            self._ws_session_cached = True
+            return True
+        try:
+            sess = self.cg.CGSessionCopyCurrentDictionary()
+            if sess:
+                self.release(sess)
+                self._ws_session_cached = True
+            else:
+                self._ws_session_cached = False
+        except Exception:
+            self._ws_session_cached = False
+        return self._ws_session_cached
+
+    def _iokit_hid_idle_seconds(self) -> Optional[float]:
+        if self.iokit is None:
+            return None
+        entry = 0
+        prop = 0
+        try:
+            matching = self.iokit.IOServiceMatching(b"IOHIDSystem")
+            if not matching:
+                return None
+            # IOServiceGetMatchingService consumes `matching` reference automatically.
+            entry = int(self.iokit.IOServiceGetMatchingService(0, matching) or 0)
+            if not entry:
+                return None
+            key_ref = self.const_cfstr("HIDIdleTime")
+            prop = int(self.iokit.IORegistryEntryCreateCFProperty(entry, key_ref, None, 0) or 0)
+            if not prop:
+                return None
+            tid = self.cf.CFGetTypeID(prop)
+            if tid == self.num_tid:
+                ns = ctypes.c_int64(0)
+                # kCFNumberSInt64Type = 4
+                if self.cf.CFNumberGetValue(prop, 4, ctypes.byref(ns)) and ns.value >= 0:
+                    return float(ns.value) / 1_000_000_000.0
+            elif tid == self.data_tid:
+                length = int(self.cf.CFDataGetLength(prop))
+                if length >= 8:
+                    ptr = self.cf.CFDataGetBytePtr(prop)
+                    if ptr:
+                        raw_ns = ctypes.c_uint64.from_address(int(ptr)).value
+                        return float(raw_ns) / 1_000_000_000.0
+            return None
+        except Exception:
+            return None
+        finally:
+            if prop:
+                try:
+                    self.release(prop)
+                except Exception:
+                    pass
+            if entry:
+                try:
+                    self.iokit.IOObjectRelease(entry)
+                except Exception:
+                    pass
+
+    def _cg_combined_idle_seconds(self) -> Optional[float]:
+        if not self._has_windowserver_session():
+            return None
+        try:
+            # kCGEventSourceStateCombinedSessionState = 0, kCGAnyInputEventType = 0xFFFFFFFF
+            sec = float(self.cg.CGEventSourceSecondsSinceLastEventType(0, 0xFFFFFFFF))
+            if sec >= 0.0:
+                return sec
+        except Exception:
+            pass
+        return None
+
+    def human_idle_seconds(self) -> float:
+        """
+        Return minimum idle time across `CombinedSessionState (0)` and `IOKit IOHIDSystem/HIDIdleTime`,
+        immunizing FocusGuard against the macOS 27 `.hidSystemState` freeze regression.
+        """
+        samples: List[float] = []
+        iokit_sec = self._iokit_hid_idle_seconds()
+        if iokit_sec is not None and iokit_sec >= 0.0:
+            samples.append(iokit_sec)
+        cg_sec = self._cg_combined_idle_seconds()
+        if cg_sec is not None and (cg_sec > 0.0 or not samples):
+            samples.append(cg_sec)
+        if not samples:
+            return 999.0
+        return min(samples)
+
+    def input_event_counter_sum(self) -> int:
+        """
+        Sum hardware/session input counters in `CombinedSessionState (0)` across:
+        leftMouseDown(1) + rightMouseDown(3) + otherMouseDown(25) + keyDown(10) + flagsChanged(12).
+        """
+        if not self._has_windowserver_session():
+            return 0
+        total = 0
+        try:
+            for ev_type in (1, 3, 25, 10, 12):
+                total += int(self.cg.CGEventSourceCounterForEventType(0, ev_type))
+        except Exception:
+            return 0
+        return total
+
+
+def _ax_human_idle_seconds(ax: Any) -> float:
+    fn = getattr(ax, "human_idle_seconds", None)
+    if callable(fn):
+        try:
+            return float(fn())
+        except Exception:
+            return 999.0
+    return 999.0
+
+
+def _ax_input_counter_sum(ax: Any) -> int:
+    fn = getattr(ax, "input_event_counter_sum", None)
+    if callable(fn):
+        try:
+            return int(fn())
+        except Exception:
+            return 0
+    return 0
+
 
 class _FocusGuard:
     """
-    Captures the user's frontmost app and layer-0 window stack above Gemini.app right before
-    touching Gemini.app UI, then immediately restores z-order + keyboard focus — without yanking
-    focus if the user intentionally switched to a third app meanwhile.
+    Causality-verified FocusGuard:
+    Captures the user's frontmost app and layer-0 window stack above Gemini.app before
+    touching Gemini.app UI, tracks actual mutating AX operations (`mutating_op`), and
+    restores z-order + keyboard focus ONLY when an AX mutation causally raised Gemini
+    without concurrent human input — never bouncing a user who manually switched to Gemini.
     """
 
     def __init__(self, ax: _AXLib, gemini_pid: int) -> None:
@@ -1743,7 +1954,13 @@ class _FocusGuard:
         self._prior_win: Optional[int] = None
         # Non-frontmost windows that were strictly above Gemini, top-to-bottom: [(app_ref, win_ref)]
         self._above_windows: List[Tuple[int, int]] = []
+        self._has_mutated: bool = False
+        self._caused_focus_steal: bool = False
+        self._disarmed_by_user: bool = False
+        self._pushed_on_stack: bool = False
         self._capture()
+        if self.prior_front_pid <= 0:
+            self._disarmed_by_user = True
 
     def update_gemini_pid(self, new_pid: int) -> None:
         """Update tracked Gemini PID (e.g. across an app-restarting account switch) without losing `prior_front_pid`."""
@@ -1804,14 +2021,64 @@ class _FocusGuard:
             return gemini_idx == 0
         return gemini_idx < target_idx
 
+    @contextlib.contextmanager
+    def mutating_op(self):
+        """
+        Bracket an AX UI-mutating operation (`AXPress`, `AXSetAttributeValue`, menu open, dialog confirm).
+        Distinguishes manual user switches to Gemini.app from causal AX focus steals.
+        """
+        pre_front = -1
+        pre_ticks = 0
+        if not self._disarmed_by_user and self.prior_front_pid > 0:
+            try:
+                pre_front = self.ax.get_frontmost_pid()
+                pre_ticks = _ax_input_counter_sum(self.ax)
+                if pre_front == self.gemini_pid and not self._caused_focus_steal:
+                    self._disarmed_by_user = True
+            except Exception:
+                pass
+        self._has_mutated = True
+        try:
+            yield self
+        finally:
+            if not self._disarmed_by_user and self.prior_front_pid > 0:
+                try:
+                    post_front = self.ax.get_frontmost_pid()
+                    post_ticks = _ax_input_counter_sum(self.ax)
+                    post_idle = _ax_human_idle_seconds(self.ax)
+                    if post_ticks != pre_ticks and post_front == self.gemini_pid:
+                        self._disarmed_by_user = True
+                    elif pre_front != self.gemini_pid:
+                        wins = self.ax.layer0_windows(limit=16)
+                        gemini_jumped = (
+                            post_front == self.gemini_pid
+                            or self._is_gemini_above_pid(self.prior_front_pid, wins)
+                        )
+                        if gemini_jumped:
+                            if post_ticks == pre_ticks and post_idle >= 0.20:
+                                self._caused_focus_steal = True
+                            elif post_front == self.gemini_pid and post_idle < 0.20:
+                                self._disarmed_by_user = True
+                except Exception:
+                    pass
+
     def restore(self, *, only_if_gemini_raised: bool = False) -> bool:
-        if self.prior_front_pid <= 0:
+        if self._disarmed_by_user or self.prior_front_pid <= 0:
             return False
         try:
             if only_if_gemini_raised:
+                if not self._has_mutated or not self._caused_focus_steal:
+                    return False
+                if self.ax.is_pid_frontmost(self.gemini_pid) and _ax_human_idle_seconds(self.ax) < 0.20:
+                    self._disarmed_by_user = True
+                    return False
                 wins = self.ax.layer0_windows(limit=16)
                 gemini_raised = self._is_gemini_above_pid(self.prior_front_pid, wins)
                 if not gemini_raised and not self.ax.is_pid_frontmost(self.gemini_pid):
+                    return False
+            else:
+                if self.ax.is_pid_frontmost(self.gemini_pid) and _ax_human_idle_seconds(self.ax) < 0.20:
+                    self._disarmed_by_user = True
                     return False
 
             # Never yank the user away if they deliberately switched to a third app during the operation.
@@ -1858,22 +2125,32 @@ class _FocusGuard:
         Restore focus immediately AND guard briefly against macOS AppKit asynchronously re-activating
         Gemini.app's main window on the next runloop tick after closing Settings / NSOpenPanel / AXSheet.
         """
+        if self._disarmed_by_user or self.prior_front_pid <= 0:
+            return False
+        base_ticks = _ax_input_counter_sum(self.ax)
         restored = self.restore(only_if_gemini_raised=only_if_gemini_raised)
-        if self.prior_front_pid <= 0 or settle_sec <= 0:
+        if self._disarmed_by_user or self.prior_front_pid <= 0 or settle_sec <= 0:
             return restored
         deadline = time.monotonic() + float(settle_sec)
         while time.monotonic() < deadline:
+            if self._disarmed_by_user or _ax_input_counter_sum(self.ax) != base_ticks:
+                break
             time.sleep(min(interval_sec, max(0.005, deadline - time.monotonic())))
+            if self._disarmed_by_user or _ax_input_counter_sum(self.ax) != base_ticks:
+                break
             try:
                 prior_front = self.ax.is_pid_frontmost(self.prior_front_pid)
                 gemini_front = self.ax.is_pid_frontmost(self.gemini_pid)
                 if not prior_front and not gemini_front:
                     # User switched to a third app — stop polling immediately
                     break
+                if gemini_front and _ax_human_idle_seconds(self.ax) < 0.20:
+                    self._disarmed_by_user = True
+                    break
                 wins = self.ax.layer0_windows(limit=16)
                 if gemini_front or self._is_gemini_above_pid(self.prior_front_pid, wins):
-                    self.restore(only_if_gemini_raised=False)
-                    restored = True
+                    if self.restore(only_if_gemini_raised=False):
+                        restored = True
             except Exception:
                 break
         return restored
@@ -1889,9 +2166,24 @@ class _FocusGuard:
         self._above_windows.clear()
 
     def __enter__(self) -> "_FocusGuard":
+        stack: Optional[List["_FocusGuard"]] = getattr(_FOCUS_GUARD_LOCAL, "stack", None)
+        if stack is None:
+            stack = []
+            _FOCUS_GUARD_LOCAL.stack = stack
+        if self not in stack:
+            stack.append(self)
+            self._pushed_on_stack = True
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._pushed_on_stack:
+            stack: Optional[List["_FocusGuard"]] = getattr(_FOCUS_GUARD_LOCAL, "stack", None)
+            if stack:
+                if stack[-1] is self:
+                    stack.pop()
+                elif self in stack:
+                    stack.remove(self)
+            self._pushed_on_stack = False
         self.close()
 
 
@@ -1907,6 +2199,21 @@ class _BorrowedFocusGuard:
     @property
     def prior_front_pid(self) -> int:
         return self._inner.prior_front_pid
+
+    @property
+    def _has_mutated(self) -> bool:
+        return self._inner._has_mutated
+
+    @property
+    def _caused_focus_steal(self) -> bool:
+        return self._inner._caused_focus_steal
+
+    @property
+    def _disarmed_by_user(self) -> bool:
+        return self._inner._disarmed_by_user
+
+    def mutating_op(self):
+        return self._inner.mutating_op()
 
     def update_gemini_pid(self, new_pid: int) -> None:
         self._inner.update_gemini_pid(new_pid)
@@ -1969,7 +2276,7 @@ def restore_active_focus_guard(*, only_if_gemini_raised: bool = True, settle_sec
     if active is None:
         return False
     if settle_sec > 0:
-        return active.restore_after_window_close(settle_sec=settle_sec)
+        return active.restore_after_window_close(only_if_gemini_raised=only_if_gemini_raised, settle_sec=settle_sec)
     return active.restore(only_if_gemini_raised=only_if_gemini_raised)
 
 
@@ -2380,9 +2687,10 @@ def confirm_switch_dialog_if_present(pid: int) -> bool:
                         )
                         if btn:
                             try:
-                                if ax.perform_action(btn, "AXPress") == kAXErrorSuccess:
-                                    clicked = True
-                                    break
+                                with fg.mutating_op():
+                                    if ax.perform_action(btn, "AXPress") == kAXErrorSuccess:
+                                        clicked = True
+                                        break
                             finally:
                                 ax.release(btn)
                 finally:
@@ -2563,6 +2871,27 @@ class NativeGeminiSession:
         assert self._win is not None
         return self._win
 
+    @contextlib.contextmanager
+    def _mutating_op(self, fg: Optional[Any] = None):
+        target_fg = fg if fg is not None else _current_session_focus_guard()
+        if target_fg is not None and hasattr(target_fg, "mutating_op"):
+            with target_fg.mutating_op():
+                yield target_fg
+        else:
+            yield target_fg
+
+    def _perform_action(self, el: int, action: str, *, fg: Optional[Any] = None) -> int:
+        with self._mutating_op(fg):
+            return self.ax.perform_action(el, action)
+
+    def _set_str_attr(self, el: int, name: str, value: str, *, fg: Optional[Any] = None) -> int:
+        with self._mutating_op(fg):
+            return self.ax.set_str_attr(el, name, value)
+
+    def _set_bool_attr(self, el: int, name: str, value: bool, *, fg: Optional[Any] = None) -> int:
+        with self._mutating_op(fg):
+            return self.ax.set_bool_attr(el, name, value)
+
     def _ax_equal(self, a: int, b: int) -> bool:
         eq_fn = getattr(self.ax, "equal", None)
         if callable(eq_fn):
@@ -2679,7 +3008,7 @@ class NativeGeminiSession:
         if not menu:
             return False
         try:
-            self.ax.perform_action(menu, "AXCancel")
+            self._perform_action(menu, "AXCancel")
             time.sleep(0.06)
             return True
         finally:
@@ -2697,7 +3026,7 @@ class NativeGeminiSession:
             try:
                 # Cancel innermost (deepest) popover first
                 for pop in reversed(popovers):
-                    self.ax.perform_action(pop, "AXCancel")
+                    self._perform_action(pop, "AXCancel")
             finally:
                 _release_all(self.ax, popovers)
             time.sleep(0.06)
@@ -2711,7 +3040,7 @@ class NativeGeminiSession:
             msel = self._find_button(ids=MODEL_SELECTOR_IDS)
             if msel:
                 try:
-                    self.ax.perform_action(msel, "AXPress")
+                    self._perform_action(msel, "AXPress")
                 finally:
                     self.ax.release(msel)
                 time.sleep(0.08)
@@ -2792,7 +3121,7 @@ class NativeGeminiSession:
         if not rem:
             return
         try:
-            self.ax.perform_action(rem, "AXPress")
+            self._perform_action(rem, "AXPress")
         finally:
             self.ax.release(rem)
         _poll_until(
@@ -2813,7 +3142,7 @@ class NativeGeminiSession:
         if not rem_tool:
             return False
         try:
-            self.ax.perform_action(rem_tool, "AXPress")
+            self._perform_action(rem_tool, "AXPress")
         finally:
             self.ax.release(rem_tool)
         _poll_until(
@@ -2888,7 +3217,7 @@ class NativeGeminiSession:
                 if not sb:
                     raise NativeAXUnavailable("Could not locate Gemini.app sidebar toggle button via native AX.")
                 try:
-                    self.ax.perform_action(sb, "AXPress")
+                    self._perform_action(sb, "AXPress")
                 finally:
                     self.ax.release(sb)
                 fg.restore(only_if_gemini_raised=True)
@@ -2917,7 +3246,7 @@ class NativeGeminiSession:
                 if not new_chat:
                     raise NativeAXUnavailable("Could not locate 'New chat' button via native AX.")
                 try:
-                    self.ax.perform_action(new_chat, "AXPress")
+                    self._perform_action(new_chat, "AXPress")
                 finally:
                     self.ax.release(new_chat)
                 fg.restore(only_if_gemini_raised=True)
@@ -2953,7 +3282,7 @@ class NativeGeminiSession:
                 if chip:
                     self.ax.release(chip)
                 else:
-                    self.ax.perform_action(task_btn, "AXPress")
+                    self._perform_action(task_btn, "AXPress")
                     found_chip = _poll_until(
                         lambda: self._poll_folder_chip_present(),
                         timeout_sec=2.0,
@@ -2983,7 +3312,7 @@ class NativeGeminiSession:
             is_sel = self.ax.attr_bool(ask_btn, "AXSelected")
             has_folder = self._poll_folder_chip_present() is not None
             if is_sel is not True or has_folder:
-                self.ax.perform_action(ask_btn, "AXPress")
+                self._perform_action(ask_btn, "AXPress")
                 _poll_until(
                     lambda: True if self._is_ask_mode_selected() else None,
                     timeout_sec=1.5,
@@ -3031,7 +3360,7 @@ class NativeGeminiSession:
                 sb = self._find_button(ids=self.sidebar_toggle_ids, labels=self.sidebar_toggle_labels)
                 if sb:
                     try:
-                        self.ax.perform_action(sb, "AXPress")
+                        self._perform_action(sb, "AXPress")
                     finally:
                         self.ax.release(sb)
                     fg.restore(only_if_gemini_raised=True)
@@ -3072,20 +3401,22 @@ class NativeGeminiSession:
                 raise RuntimeError(missing_code)
 
             with _acquire_focus_guard(self.ax, self.pid) as focus_guard:
-                # Retain extra ref for worker thread; main thread retains its own ref for trigger-menu search.
-                self.ax.retain(tbtn)
-                press_done = threading.Event()
+                with focus_guard.mutating_op():
+                    # Retain extra ref for worker thread; main thread retains its own ref for trigger-menu search.
+                    self.ax.retain(tbtn)
+                    press_done = threading.Event()
 
-                def _open_worker() -> None:
-                    try:
-                        self.ax.set_timeout(tbtn, 1.5)
-                        self.ax.perform_action(tbtn, "AXPress")
-                    finally:
-                        self.ax.release(tbtn)
-                        press_done.set()
+                    def _open_worker() -> None:
+                        try:
+                            self.ax.set_timeout(tbtn, 1.5)
+                            self.ax.perform_action(tbtn, "AXPress")
+                        finally:
+                            self.ax.release(tbtn)
+                            press_done.set()
 
-                worker = threading.Thread(target=_open_worker, daemon=True)
-                worker.start()
+                    worker = threading.Thread(target=_open_worker, daemon=True)
+                    worker.start()
+                    time.sleep(0.02)
 
                 menu: Optional[int] = None
                 entries: List[Any] = []
@@ -3126,7 +3457,7 @@ class NativeGeminiSession:
                             return res
                         except Exception:
                             try:
-                                self.ax.perform_action(menu, "AXCancel")
+                                self._perform_action(menu, "AXCancel")
                             except Exception:
                                 pass
                             focus_guard.restore(only_if_gemini_raised=False)
@@ -3144,7 +3475,7 @@ class NativeGeminiSession:
                             still_open = self.find_open_menu(trigger=tbtn)
                             if still_open:
                                 try:
-                                    self.ax.perform_action(still_open, "AXCancel")
+                                    self._perform_action(still_open, "AXCancel")
                                 except Exception:
                                     pass
                                 finally:
@@ -3155,7 +3486,7 @@ class NativeGeminiSession:
                         dangling = self.find_open_menu(trigger=tbtn)
                         if dangling:
                             try:
-                                self.ax.perform_action(dangling, "AXCancel")
+                                self._perform_action(dangling, "AXCancel")
                             except Exception:
                                 pass
                             finally:
@@ -3266,7 +3597,7 @@ class NativeGeminiSession:
                         em = ent["email"]
                         if em and em not in all_emails:
                             all_emails.append(em)
-                self.ax.perform_action(menu, "AXCancel")
+                self._perform_action(menu, "AXCancel")
                 return {
                     "active_account": active_email,
                     "accounts": all_emails,
@@ -3311,16 +3642,16 @@ class NativeGeminiSession:
                         target_ref = ent["_ref"]
 
                 if active_email == want:
-                    self.ax.perform_action(menu, "AXCancel")
+                    self._perform_action(menu, "AXCancel")
                     return {"already_active": True, "active_account": active_email, "accounts": available}
 
                 if target_ref is None:
-                    self.ax.perform_action(menu, "AXCancel")
+                    self._perform_action(menu, "AXCancel")
                     raise RuntimeError(f"ACCOUNT_NOT_FOUND:{','.join(available)}")
 
-                rc = self.ax.perform_action(target_ref, "AXPress")
+                rc = self._perform_action(target_ref, "AXPress")
                 if rc != kAXErrorSuccess:
-                    self.ax.perform_action(menu, "AXCancel")
+                    self._perform_action(menu, "AXCancel")
                     raise _RetryableMenuError(f"AXPress on account '{want}' returned {rc}")
                 return {"already_active": False, "previous_account": active_email, "accounts": available}
 
@@ -3489,7 +3820,7 @@ class NativeGeminiSession:
             )
         if close_btn:
             try:
-                self.ax.perform_action(close_btn, "AXPress")
+                self._perform_action(close_btn, "AXPress")
                 time.sleep(0.08)
             finally:
                 self.ax.release(close_btn)
@@ -3530,11 +3861,11 @@ class NativeGeminiSession:
                             if ent["kind"] == "settings" and settings_ref is None:
                                 settings_ref = ent["_ref"]
                         if settings_ref is None:
-                            self.ax.perform_action(menu, "AXCancel")
+                            self._perform_action(menu, "AXCancel")
                             raise RuntimeError("SETTINGS_MENU_ITEM_MISSING")
-                        rc = self.ax.perform_action(settings_ref, "AXPress")
+                        rc = self._perform_action(settings_ref, "AXPress")
                         if rc != kAXErrorSuccess:
-                            self.ax.perform_action(menu, "AXCancel")
+                            self._perform_action(menu, "AXCancel")
                             raise _RetryableMenuError(f"AXPress on Settings returned {rc}")
                         return True
 
@@ -3617,9 +3948,9 @@ class NativeGeminiSession:
                                 break
                         if target_row is None:
                             raise RuntimeError("USAGE_LIMITS_ROW_MISSING")
-                        rc_sel = self.ax.set_bool_attr(target_row, "AXSelected", True)
+                        rc_sel = self._set_bool_attr(target_row, "AXSelected", True)
                         if rc_sel != kAXErrorSuccess:
-                            self.ax.perform_action(target_row, "AXPress")
+                            self._perform_action(target_row, "AXPress")
                     finally:
                         _release_all(self.ax, rows)
                 finally:
@@ -3672,7 +4003,7 @@ class NativeGeminiSession:
                     )
                     if reload_btn:
                         try:
-                            self.ax.perform_action(reload_btn, "AXPress")
+                            self._perform_action(reload_btn, "AXPress")
                         finally:
                             self.ax.release(reload_btn)
                         time.sleep(0.75)
@@ -3732,11 +4063,11 @@ class NativeGeminiSession:
                     target_mi = mi
                     break
             if target_mi is None:
-                self.ax.perform_action(menu, "AXCancel")
+                self._perform_action(menu, "AXCancel")
                 raise RuntimeError("DEEP_RESEARCH_TOOL_MISSING")
-            rc = self.ax.perform_action(target_mi, "AXPress")
+            rc = self._perform_action(target_mi, "AXPress")
             if rc != kAXErrorSuccess:
-                self.ax.perform_action(menu, "AXCancel")
+                self._perform_action(menu, "AXCancel")
                 raise _RetryableMenuError(f"AXPress on Deep Research returned {rc}")
             return True
 
@@ -3778,7 +4109,7 @@ class NativeGeminiSession:
                 raise RuntimeError("MODEL_SELECTOR_MISSING")
             try:
                 trig_desc = self.ax.attr_str(msel, "AXDescription") or self.ax.attr_str(msel, "AXTitle")
-                rc = self.ax.perform_action(msel, "AXPress")
+                rc = self._perform_action(msel, "AXPress")
                 if rc != kAXErrorSuccess:
                     raise RuntimeError(f"MODEL_SELECTOR_PRESS_FAILED:{rc}")
             finally:
@@ -3919,7 +4250,7 @@ class NativeGeminiSession:
 
                         selected_key = matched["key"]
                         if not matched.get("selected"):
-                            rc = self.ax.perform_action(matched["_ref"], "AXPress")
+                            rc = self._perform_action(matched["_ref"], "AXPress")
                             if rc != kAXErrorSuccess:
                                 raise RuntimeError(f"MODEL_CLICK_FAILED:{rc}")
                             switched = _poll_until(
@@ -3989,7 +4320,7 @@ class NativeGeminiSession:
                         applied_thinking = want_thinking
                         if parsed2["thinking_level"] != want_thinking:
                             t_btn_ref = t_btn_info["_ref"]
-                            rc_t = self.ax.perform_action(t_btn_ref, "AXPress")
+                            rc_t = self._perform_action(t_btn_ref, "AXPress")
                             if rc_t != kAXErrorSuccess:
                                 raise RuntimeError(f"THINKING_BTN_CLICK_FAILED:{rc_t}")
 
@@ -4016,7 +4347,7 @@ class NativeGeminiSession:
                                 if not target_opt:
                                     raise RuntimeError("THINKING_LEVEL_UNSUPPORTED")
                                 if not target_opt.get("selected"):
-                                    rc_opt = self.ax.perform_action(target_opt["_ref"], "AXPress")
+                                    rc_opt = self._perform_action(target_opt["_ref"], "AXPress")
                                     if rc_opt != kAXErrorSuccess:
                                         raise RuntimeError(f"THINKING_OPTION_CLICK_FAILED:{rc_opt}")
                                     time.sleep(0.08)
@@ -4125,7 +4456,7 @@ class NativeGeminiSession:
 
         def _read(menu: int, entries: List[Tuple[Dict[str, str], int]]) -> List[Dict[str, str]]:
             folders = [dict(info) for info, _ in entries]
-            self.ax.perform_action(menu, "AXCancel")
+            self._perform_action(menu, "AXCancel")
             return folders
 
         return self._with_open_folder_menu(_read, attempts=2)
@@ -4143,17 +4474,17 @@ class NativeGeminiSession:
             live_folders = [dict(info) for info, _ in entries]
             targets = resolve_targets(live_folders)
             if not targets:
-                self.ax.perform_action(menu, "AXCancel")
+                self._perform_action(menu, "AXCancel")
                 raise RuntimeError("NO_TARGET_FOLDERS")
             want = targets[0]["resolved_path"]
             for info, mi in entries:
                 if info["resolved_path"] == want:
-                    rc = self.ax.perform_action(mi, "AXPress")
+                    rc = self._perform_action(mi, "AXPress")
                     if rc != kAXErrorSuccess:
-                        self.ax.perform_action(menu, "AXCancel")
+                        self._perform_action(menu, "AXCancel")
                         raise _RetryableMenuError(f"AXPress on folder item returned {rc}")
                     return dict(info)
-            self.ax.perform_action(menu, "AXCancel")
+            self._perform_action(menu, "AXCancel")
             raise RuntimeError(f"Target folder disappeared from menu: {want}")
 
         first_mounted = self._with_open_folder_menu(_pick_first, attempts=2)
@@ -4182,12 +4513,12 @@ class NativeGeminiSession:
             def _pick_extra(menu: int, entries: List[Tuple[Dict[str, str], int]]) -> Dict[str, str]:
                 for info, mi in entries:
                     if info["resolved_path"] == want:
-                        rc = self.ax.perform_action(mi, "AXPress")
+                        rc = self._perform_action(mi, "AXPress")
                         if rc != kAXErrorSuccess:
-                            self.ax.perform_action(menu, "AXCancel")
+                            self._perform_action(menu, "AXCancel")
                             raise _RetryableMenuError(f"AXPress on extra folder item returned {rc}")
                         return dict(info)
-                self.ax.perform_action(menu, "AXCancel")
+                self._perform_action(menu, "AXCancel")
                 raise RuntimeError(f"EXTRA_FOLDER_MISSING:{extra['path']}")
 
             picked_extra = self._with_open_folder_menu(_pick_extra, attempts=2)
@@ -4281,7 +4612,7 @@ class NativeGeminiSession:
             )
             if open_menu:
                 try:
-                    self.ax.perform_action(open_menu, "AXCancel")
+                    self._perform_action(open_menu, "AXCancel")
                 finally:
                     self.ax.release(open_menu)
             cancel_btn = _walk_find(
@@ -4299,11 +4630,11 @@ class NativeGeminiSession:
             )
             if cancel_btn:
                 try:
-                    self.ax.perform_action(cancel_btn, "AXPress")
+                    self._perform_action(cancel_btn, "AXPress")
                 finally:
                     self.ax.release(cancel_btn)
             else:
-                self.ax.perform_action(panel, "AXCancel")
+                self._perform_action(panel, "AXCancel")
         finally:
             self.ax.release(panel)
         _poll_until(
@@ -4357,11 +4688,11 @@ class NativeGeminiSession:
             )
             if c_btn:
                 try:
-                    self.ax.perform_action(c_btn, "AXPress")
+                    self._perform_action(c_btn, "AXPress")
                 finally:
                     self.ax.release(c_btn)
             else:
-                self.ax.perform_action(sheet, "AXCancel")
+                self._perform_action(sheet, "AXCancel")
         finally:
             self.ax.release(sheet)
         _poll_until(
@@ -4400,8 +4731,10 @@ class NativeGeminiSession:
                 self.ax.release(trigger_btn)
                 press_done.set()
 
-        t = threading.Thread(target=_worker, daemon=True)
-        t.start()
+        with self._mutating_op(focus_guard):
+            t = threading.Thread(target=_worker, daemon=True)
+            t.start()
+            time.sleep(0.02)
         menu: Optional[int] = None
         mitems: List[int] = []
         clicked = False
@@ -4438,16 +4771,16 @@ class NativeGeminiSession:
                 if chosen_mi is not None:
                     if chosen_mi == -1:
                         # Sentinel meaning already at top/current item; just cancel menu
-                        self.ax.perform_action(menu, "AXCancel")
+                        self._perform_action(menu, "AXCancel")
                         clicked = True
-                    elif self.ax.perform_action(chosen_mi, "AXPress") in (kAXErrorSuccess, -25204, -25205):
+                    elif self._perform_action(chosen_mi, "AXPress") in (kAXErrorSuccess, -25204, -25205):
                         clicked = True
                     else:
-                        self.ax.perform_action(menu, "AXCancel")
+                        self._perform_action(menu, "AXCancel")
                 else:
-                    self.ax.perform_action(menu, "AXCancel")
+                    self._perform_action(menu, "AXCancel")
             elif menu is not None:
-                self.ax.perform_action(menu, "AXCancel")
+                self._perform_action(menu, "AXCancel")
         finally:
             _release_all(self.ax, mitems)
             if menu is not None:
@@ -4502,9 +4835,9 @@ class NativeGeminiSession:
                     # If row is already selected but panel navigated elsewhere, re-trigger via AXPress too
                     if self._read_open_panel_where_value(panel_win) in want_labels:
                         return True
-                    rc = self.ax.set_bool_attr(matched_row, "AXSelected", True)
+                    rc = self._set_bool_attr(matched_row, "AXSelected", True)
                     if rc != kAXErrorSuccess:
-                        rc = self.ax.perform_action(matched_row, "AXPress")
+                        rc = self._perform_action(matched_row, "AXPress")
                     if rc == kAXErrorSuccess:
                         switched = _poll_until(
                             lambda: True
@@ -4516,7 +4849,7 @@ class NativeGeminiSession:
                         if switched:
                             return True
                         # Retry once via AXPress in case AXSelected was already True
-                        if self.ax.perform_action(matched_row, "AXPress") == kAXErrorSuccess:
+                        if self._perform_action(matched_row, "AXPress") == kAXErrorSuccess:
                             switched2 = _poll_until(
                                 lambda: True
                                 if self._read_open_panel_where_value(panel_win) in want_labels
@@ -4855,7 +5188,7 @@ class NativeGeminiSession:
                     live_folders = [dict(e["info"]) for e in entries if e["kind"] == "folder"]
                     existing = next((f for f in live_folders if f["resolved_path"] == str(resolved)), None)
                     if existing is not None:
-                        self.ax.perform_action(menu, "AXCancel")
+                        self._perform_action(menu, "AXCancel")
                         return {
                             "already_authorized": True,
                             "added": False,
@@ -4865,11 +5198,11 @@ class NativeGeminiSession:
                         }
                     add_entry = next((e for e in entries if e["kind"] == "add_new_folder"), None)
                     if add_entry is None:
-                        self.ax.perform_action(menu, "AXCancel")
+                        self._perform_action(menu, "AXCancel")
                         raise RuntimeError("ADD_FOLDER_MENU_ITEM_MISSING")
-                    rc = self.ax.perform_action(add_entry["_ref"], "AXPress")
+                    rc = self._perform_action(add_entry["_ref"], "AXPress")
                     if rc != kAXErrorSuccess and self._find_open_panel_window() is None:
-                        self.ax.perform_action(menu, "AXCancel")
+                        self._perform_action(menu, "AXCancel")
                         raise _RetryableMenuError(f"AXPress on Add new folder returned {rc}")
                     return {"already_authorized": False, "triggered": True}
 
@@ -4932,14 +5265,14 @@ class NativeGeminiSession:
                         try:
                             # Scroll off-screen rows into view so XPC ListView materializes them cleanly
                             try:
-                                self.ax.perform_action(row_ref, "AXScrollToVisible")
+                                self._perform_action(row_ref, "AXScrollToVisible")
                             except Exception:
                                 pass
                             prev_count = self._count_open_panel_listview_rows(panel_win)
                             open_target = tf_ref or cell_ref or row_ref
-                            rc_open = self.ax.perform_action(open_target, "AXOpen")
+                            rc_open = self._perform_action(open_target, "AXOpen")
                             if rc_open != kAXErrorSuccess and cell_ref and open_target != cell_ref:
-                                self.ax.perform_action(cell_ref, "AXOpen")
+                                self._perform_action(cell_ref, "AXOpen")
 
                             entered_dir = _poll_until(
                                 lambda al=seg_aliases: True
@@ -4956,7 +5289,7 @@ class NativeGeminiSession:
                                 continue
 
                             # Fallback: inline tree disclosure via `AXDisclosing = True`
-                            rc_disc = self.ax.set_bool_attr(row_ref, "AXDisclosing", True)
+                            rc_disc = self._set_bool_attr(row_ref, "AXDisclosing", True)
                             if rc_disc != kAXErrorSuccess:
                                 tri = _walk_find(
                                     self.ax,
@@ -4967,7 +5300,7 @@ class NativeGeminiSession:
                                 )
                                 if tri:
                                     try:
-                                        self.ax.perform_action(tri, "AXPress")
+                                        self._perform_action(tri, "AXPress")
                                     finally:
                                         self.ax.release(tri)
 
@@ -5027,15 +5360,15 @@ class NativeGeminiSession:
                         leaf_row, leaf_tf, leaf_cell, _ = found_leaf
                         try:
                             try:
-                                self.ax.perform_action(leaf_row, "AXScrollToVisible")
+                                self._perform_action(leaf_row, "AXScrollToVisible")
                             except Exception:
                                 pass
                             entered_leaf = False
                             if min_row_index == 0 and disclosed_parent_row is None:
                                 open_leaf_target = leaf_tf or leaf_cell or leaf_row
-                                rc_open_leaf = self.ax.perform_action(open_leaf_target, "AXOpen")
+                                rc_open_leaf = self._perform_action(open_leaf_target, "AXOpen")
                                 if rc_open_leaf != kAXErrorSuccess and leaf_cell and open_leaf_target != leaf_cell:
-                                    self.ax.perform_action(leaf_cell, "AXOpen")
+                                    self._perform_action(leaf_cell, "AXOpen")
                                 entered_leaf = bool(
                                     _poll_until(
                                         lambda al=seg_k_aliases: True
@@ -5046,9 +5379,9 @@ class NativeGeminiSession:
                                     )
                                 )
                             if not entered_leaf:
-                                rc_sel = self.ax.set_bool_attr(leaf_row, "AXSelected", True)
+                                rc_sel = self._set_bool_attr(leaf_row, "AXSelected", True)
                                 if rc_sel != kAXErrorSuccess:
-                                    rc_sel = self.ax.perform_action(leaf_row, "AXPress")
+                                    rc_sel = self._perform_action(leaf_row, "AXPress")
                                     if rc_sel != kAXErrorSuccess:
                                         raise RuntimeError(f"OPEN_PANEL_SELECT_FAILED:{seg_k}:{rc_sel}")
                                 # Confirm AXSelected state and allow out-of-process NSOpenPanel XPC commit
@@ -5091,7 +5424,7 @@ class NativeGeminiSession:
                     )
                     if not ok_enabled:
                         raise RuntimeError("OPEN_PANEL_OK_DISABLED")
-                    rc_ok = self.ax.perform_action(ok_btn, "AXPress")
+                    rc_ok = self._perform_action(ok_btn, "AXPress")
                     if rc_ok not in (kAXErrorSuccess, -25204, -25205):
                         raise RuntimeError(f"OPEN_PANEL_OK_PRESS_FAILED:{rc_ok}")
                 finally:
@@ -5176,7 +5509,7 @@ class NativeGeminiSession:
                             )
                             if dismiss:
                                 try:
-                                    self.ax.perform_action(dismiss, "AXPress")
+                                    self._perform_action(dismiss, "AXPress")
                                 finally:
                                     self.ax.release(dismiss)
                             raise RuntimeError(f"FOLDER_NOT_ALLOWED_BY_GEMINI:{resolved}")
@@ -5207,7 +5540,7 @@ class NativeGeminiSession:
                             )
                             if c_btn:
                                 try:
-                                    self.ax.perform_action(c_btn, "AXPress")
+                                    self._perform_action(c_btn, "AXPress")
                                 finally:
                                     self.ax.release(c_btn)
                             raise RuntimeError(f"FOLDER_AUTHORIZE_PATH_MISMATCH:{resolved}")
@@ -5227,7 +5560,7 @@ class NativeGeminiSession:
                         )
                         if allow_btn:
                             try:
-                                rc_allow = self.ax.perform_action(allow_btn, "AXPress")
+                                rc_allow = self._perform_action(allow_btn, "AXPress")
                                 # macOS modal NSAlert sheets frequently tear down synchronously during AXPress,
                                 # returning -25204/-25205 even though Allow succeeded; verify via sheet dismissal.
                                 if rc_allow not in (kAXErrorSuccess, -25204, -25205):
@@ -5325,6 +5658,7 @@ class NativeGeminiSession:
                         desc = self.ax.attr_str(node, "AXDescription") or self.ax.attr_str(node, "AXTitle")
                         sel = self.ax.attr_bool(node, "AXSelected") is True
                         in_prog = any(sfx in desc for sfx in IN_PROGRESS_SUFFIXES)
+                        is_ready = any(sfx in desc for sfx in READY_SUFFIXES)
                         rows.append(
                             {
                                 "conversation_id": conv_id,
@@ -5332,6 +5666,7 @@ class NativeGeminiSession:
                                 "description": desc,
                                 "selected": sel,
                                 "in_progress": in_prog,
+                                "ready": is_ready,
                             }
                         )
                     return
@@ -5413,17 +5748,19 @@ class NativeGeminiSession:
             is_sel = self.ax.attr_bool(btn, "AXSelected") is True
             if not is_sel:
                 with _acquire_focus_guard(self.ax, self.pid) as fg:
-                    self.ax.perform_action(btn, "AXPress")
+                    self._perform_action(btn, "AXPress")
                     time.sleep(0.15)
                     fg.restore(only_if_gemini_raised=True)
             desc = self.ax.attr_str(btn, "AXDescription") or self.ax.attr_str(btn, "AXTitle")
             in_prog = any(sfx in desc for sfx in IN_PROGRESS_SUFFIXES)
+            is_ready = any(sfx in desc for sfx in READY_SUFFIXES)
             row = {
                 "conversation_id": conv_id,
                 "identifier": target_id,
                 "description": desc,
                 "selected": True,
                 "in_progress": in_prog,
+                "ready": is_ready,
                 "_switched": not is_sel,
             }
             return True, row, we_opened
@@ -5544,9 +5881,9 @@ class NativeGeminiSession:
             if not ta:
                 raise RuntimeError("TEXTAREA_MISSING")
             try:
-                rc = self.ax.set_str_attr(ta, "AXValue", prompt)
+                rc = self._set_str_attr(ta, "AXValue", prompt)
                 if rc != kAXErrorSuccess:
-                    rc = self.ax.set_str_attr(ta, "AXSelectedText", prompt)
+                    rc = self._set_str_attr(ta, "AXSelectedText", prompt)
                     if rc != kAXErrorSuccess:
                         raise RuntimeError(f"TEXTAREA_SET_FAILED:{rc}")
                 readback = self.ax.attr_str(ta, "AXValue")
@@ -5563,7 +5900,7 @@ class NativeGeminiSession:
             if not send_btn:
                 raise RuntimeError("SEND_BTN_MISSING")
             try:
-                rc_send = self.ax.perform_action(send_btn, "AXPress")
+                rc_send = self._perform_action(send_btn, "AXPress")
                 if rc_send != kAXErrorSuccess:
                     raise RuntimeError(f"SEND_CLICK_FAILED:{rc_send}")
             finally:
@@ -5592,20 +5929,47 @@ class NativeGeminiSession:
             return None
         return btn
 
+    def is_sidebar_open_readonly(self) -> bool:
+        """Return True if the sidebar is already expanded without toggling any button."""
+        new_chat = self._find_button(labels=self.new_chat_labels, skip_roles=_SKIP_MENUBAR_ONLY)
+        if new_chat:
+            self.ax.release(new_chat)
+            return True
+        acct_btn = self._find_account_menu_button()
+        if acct_btn:
+            self.ax.release(acct_btn)
+            return True
+        conv_btn = _walk_find(
+            self.ax,
+            self.win,
+            lambda e, r: r == "AXButton" and self.ax.attr_str(e, "AXIdentifier").startswith(SIDEBAR_CONV_PREFIX),
+            max_depth=14,
+            skip_roles=_SKIP_MENUBAR_ONLY,
+        )
+        if conv_btn:
+            self.ax.release(conv_btn)
+            return True
+        return False
+
     def inspect_thread_progress(self, *, sidebar_row: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """
         Inspect the currently displayed conversation thread for:
-          - `has_start_research`: `开始研究` / `Start research` plan confirmation button
+          - `has_start_research`: enabled `开始研究` / `Start research` plan confirmation button
           - `has_stop_button`: `stop_button` active
           - `sidebar_in_progress`: sidebar conversation row has `"，进行中"` / `", in progress"`
-          - `progress_phase`: matched Deep Research progress string if visible
+          - `sidebar_ready`: sidebar conversation row has `"，准备就绪"` / `", ready"`
+          - `progress_phase`: matched static or dynamic Deep Research progress string if visible
+          - `is_plan_loading`: True when `progress_phase` is the pre-plan `'正在加载研究计划'` / `'Loading research plan'` phase
           - `has_copy_button`: `copy-button` (`复制回答` / `Copy response`) present
           - `has_open_canvas`: `cua_artifact_open_button` / `打开` (`Opens Canvas`) present
         """
         start_btn = self._find_button(labels=START_RESEARCH_LABELS)
-        has_start = start_btn is not None
+        has_start = False
         if start_btn:
-            self.ax.release(start_btn)
+            try:
+                has_start = self.ax.attr_bool(start_btn, "AXEnabled") is not False
+            finally:
+                self.ax.release(start_btn)
 
         stop_btn = self._find_button(ids=self.stop_btn_ids, labels=self.stop_btn_labels)
         has_stop = stop_btn is not None
@@ -5632,7 +5996,7 @@ class NativeGeminiSession:
         if open_btn:
             self.ax.release(open_btn)
 
-        # Scan static text / group descriptions for Deep Research phase strings
+        # Scan static text / group descriptions for static or dynamic Deep Research phase strings
         phase: Optional[str] = None
         text_nodes: List[int] = []
         _walk_collect(
@@ -5648,28 +6012,121 @@ class NativeGeminiSession:
                     val = self.ax.attr_str(tn, attr).strip()
                     if not val:
                         continue
-                    for p in DEEP_RESEARCH_PROGRESS_PHRASES:
-                        if p in val:
-                            phase = p
-                            break
-                    if phase:
+                    matched_phase = match_deep_research_progress_phase(val)
+                    if matched_phase:
+                        phase = matched_phase
                         break
                 if phase:
                     break
         finally:
             _release_all(self.ax, text_nodes)
 
-        sb_in_prog = bool(sidebar_row and sidebar_row.get("in_progress"))
+        is_plan_loading = bool(phase and _DEEP_RESEARCH_PLAN_LOADING_RE.search(phase))
+        sb_desc = str(sidebar_row.get("description") or "") if sidebar_row else ""
+        sb_in_prog = bool(
+            sidebar_row
+            and (sidebar_row.get("in_progress") or any(sfx in sb_desc for sfx in IN_PROGRESS_SUFFIXES))
+        )
+        sb_ready = bool(
+            sidebar_row
+            and (sidebar_row.get("ready") or any(sfx in sb_desc for sfx in READY_SUFFIXES))
+        )
         return {
             "has_start_research": has_start,
             "has_stop_button": has_stop,
             "sidebar_in_progress": sb_in_prog,
+            "sidebar_ready": sb_ready,
             "progress_phase": phase,
+            "is_plan_loading": is_plan_loading,
             "copy_button_count": copy_count,
             "has_copy_button": copy_count > 0,
             "has_open_canvas": has_open,
             "is_generating": bool(has_stop or sb_in_prog or phase is not None),
         }
+
+    def probe_passive_readonly(
+        self,
+        conversation_id: Optional[str],
+        *,
+        expected_titles: Sequence[str] = (),
+    ) -> Dict[str, Any]:
+        """
+        100% zero-mutation passive inspection of Gemini.app:
+          - NEVER toggles the sidebar (`ensure_sidebar_open` / `restore_sidebar`),
+          - NEVER calls `select_conversation`,
+          - NEVER performs `AXPress` or `AXSetAttributeValue`,
+          - NEVER calls `_FocusGuard.restore()`.
+        Inspects thread progress ONLY when the sidebar is already open and `conversation_id`
+        is selected (or `conversation_id` is None and a row is selected), or when the sidebar
+        is collapsed and the live window title matches one of `expected_titles`.
+        """
+        norm_cid = normalize_conversation_id(conversation_id) if conversation_id else None
+        gemini_frontmost = bool(self.ax.is_pid_frontmost(self.pid))
+        human_idle_sec = _ax_human_idle_seconds(self.ax)
+        sidebar_open = self.is_sidebar_open_readonly()
+        win_title = self.ax.attr_str(self.win, "AXTitle").strip()
+
+        view_matches_target = False
+        sidebar_row: Optional[Dict[str, Any]] = None
+        captured_cid: Optional[str] = None
+        progress: Optional[Dict[str, Any]] = None
+
+        if sidebar_open:
+            rows = self.list_sidebar_conversations()
+            if norm_cid:
+                sidebar_row = next((r for r in rows if r.get("conversation_id") == norm_cid), None)
+                if sidebar_row and sidebar_row.get("selected"):
+                    view_matches_target = True
+            else:
+                sel_row = next((r for r in rows if r.get("selected")), None)
+                if sel_row:
+                    sidebar_row = sel_row
+                    captured_cid = str(sel_row["conversation_id"])
+                    view_matches_target = True
+        else:
+            cleaned_titles = [
+                t.strip()
+                for t in expected_titles
+                if t and t.strip() and t.strip().lower() != "gemini"
+            ]
+            if win_title and cleaned_titles:
+                win_low = win_title.lower()
+                if any(t.lower() in win_low or win_low in t.lower() for t in cleaned_titles):
+                    view_matches_target = True
+
+        if view_matches_target:
+            progress = self.inspect_thread_progress(sidebar_row=sidebar_row)
+
+        sb_desc = str(sidebar_row.get("description") or "") if sidebar_row else ""
+        sidebar_ready = bool(
+            (progress and progress.get("sidebar_ready"))
+            or (
+                sidebar_row
+                and (sidebar_row.get("ready") or any(sfx in sb_desc for sfx in READY_SUFFIXES))
+            )
+        )
+        sidebar_in_progress = bool(
+            (progress and progress.get("sidebar_in_progress"))
+            or (
+                sidebar_row
+                and (sidebar_row.get("in_progress") or any(sfx in sb_desc for sfx in IN_PROGRESS_SUFFIXES))
+            )
+        )
+
+        out: Dict[str, Any] = {
+            "view_matches_target": view_matches_target,
+            "gemini_frontmost": gemini_frontmost,
+            "human_idle_sec": human_idle_sec,
+            "sidebar_open": sidebar_open,
+            "window_title": win_title,
+            "progress": progress,
+            "sidebar_row": sidebar_row,
+            "sidebar_ready": sidebar_ready,
+            "sidebar_in_progress": sidebar_in_progress,
+        }
+        if captured_cid and not norm_cid:
+            out["captured_conversation_id"] = captured_cid
+        return out
 
     def click_start_research_if_present(self) -> bool:
         """Click `开始研究` / `Start research` inside `_FocusGuard` if present."""
@@ -5680,7 +6137,7 @@ class NativeGeminiSession:
             try:
                 if self.ax.attr_bool(btn, "AXEnabled") is False:
                     return False
-                rc = self.ax.perform_action(btn, "AXPress")
+                rc = self._perform_action(btn, "AXPress")
                 return rc == kAXErrorSuccess
             finally:
                 self.ax.release(btn)
@@ -5722,7 +6179,7 @@ class NativeGeminiSession:
                         if open_btns:
                             last_open = open_btns[-1]
                             try:
-                                if self.ax.perform_action(last_open, "AXPress") == kAXErrorSuccess:
+                                if self._perform_action(last_open, "AXPress") == kAXErrorSuccess:
                                     we_opened_canvas = True
                                     time.sleep(0.25)
                             finally:
@@ -5742,7 +6199,7 @@ class NativeGeminiSession:
                         try:
                             if c_btns:
                                 prev_cc = pb_guard.current_change_count()
-                                if self.ax.perform_action(c_btns[-1], "AXPress") == kAXErrorSuccess:
+                                if self._perform_action(c_btns[-1], "AXPress") == kAXErrorSuccess:
                                     copied = pb_guard.wait_and_read_after(prev_cc, timeout_sec=1.0).strip()
                                     if copied:
                                         candidates.append(
@@ -5759,7 +6216,7 @@ class NativeGeminiSession:
                             close_btn = self._find_button(labels=CLOSE_CANVAS_LABELS)
                             if close_btn:
                                 try:
-                                    self.ax.perform_action(close_btn, "AXPress")
+                                    self._perform_action(close_btn, "AXPress")
                                     time.sleep(0.1)
                                 finally:
                                     self.ax.release(close_btn)
@@ -5778,7 +6235,7 @@ class NativeGeminiSession:
                 try:
                     if thread_copy_btns:
                         prev_cc = pb_guard.current_change_count()
-                        if self.ax.perform_action(thread_copy_btns[-1], "AXPress") == kAXErrorSuccess:
+                        if self._perform_action(thread_copy_btns[-1], "AXPress") == kAXErrorSuccess:
                             copied = pb_guard.wait_and_read_after(prev_cc, timeout_sec=1.0).strip()
                             if copied:
                                 candidates.append((copied, "copy_button"))

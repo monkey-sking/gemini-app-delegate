@@ -38,11 +38,13 @@ import contextlib
 import fcntl
 import json
 import os
+import queue
 import re
 import secrets
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -323,6 +325,13 @@ def _resolve_max_concurrent(explicit: Optional[int], config: Dict[str, Any]) -> 
     return DEFAULT_MAX_CONCURRENT_TASKS
 
 
+def _safe_path_exists(path: Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
 def resolve_cua_driver_bin(explicit: Optional[str] = None) -> Optional[str]:
     """Locate the `cua-driver` binary without hardcoding any username."""
     candidates: List[Optional[str]] = [
@@ -335,8 +344,13 @@ def resolve_cua_driver_bin(explicit: Optional[str] = None) -> Optional[str]:
         "/usr/local/bin/cua-driver",
     ]
     for cand in candidates:
-        if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
-            return str(Path(cand))
+        if not cand:
+            continue
+        try:
+            if Path(cand).is_file() and os.access(cand, os.X_OK):
+                return str(Path(cand))
+        except OSError:
+            continue
     return None
 
 
@@ -4826,8 +4840,420 @@ def _resolve_unique_folders(
 
 
 # ---------------------------------------------------------------------------
+# macOS `usernoted` Unified Log Event Watcher (Edge-Triggered Wakeup Hint)
+# ---------------------------------------------------------------------------
+
+LOG_BINARY = "/usr/bin/log"
+USERNOTED_LOG_PREDICATE = (
+    'process == "usernoted" '
+    'AND subsystem == "com.apple.unc" '
+    'AND eventMessage CONTAINS "com.google.GeminiMacOS"'
+)
+_USERNOTED_LOCAL_REQ_RE = re.compile(r"^c_[0-9a-fA-Z_-]+(?::r_[0-9a-fA-Z_-]+)?$")
+_USERNOTED_REQ_FIELD_RE = re.compile(r'req:"([^"]+)"')
+_USERNOTED_UUID_FIELD_RE = re.compile(r'uuid:"([^"]*)"')
+_USERNOTED_IDENT_FIELD_RE = re.compile(r'ident:"([^"]*)"')
+_USERNOTED_ALERT_STYLE_RE = re.compile(r'alertStyle:"([^"]*)"')
+_USERNOTED_COMPACT_TS_RE = re.compile(
+    r"^\s*(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?)\s+"
+)
+_USERNOTED_ACCEPTED_MARKERS = (
+    "successfully processed by pipeline",
+    "Delivering <NotificationRecord",
+    "Presenting <NotificationRecord",
+)
+_USERNOTED_EXCLUDED_MARKERS = (
+    "_removeDelivered",
+    "_removeDisplayed",
+    "[com.apple.unc:push]",
+)
+
+
+def parse_usernoted_notification_line(line: str) -> Optional[Dict[str, Any]]:
+    """
+    Parse a single `usernoted` compact unified log line for `com.google.GeminiMacOS`.
+
+    Host cross-verification invariants:
+      - `req:"c_<hex>"` and `req:"c_<hex>:r_<hex>"` are BOTH valid local Gemini notification IDs,
+        and DO NOT share the AX `sidebar.conversation.c_...` ID space (0/20 match on real hardware).
+      - APNs pushes use random 8-4-4-4-12 UUIDs and/or `[com.apple.unc:push]` and MUST be rejected.
+      - Removal events (`_removeDelivered`, `_removeDisplayed`) MUST be rejected.
+      - Accepts `successfully processed by pipeline`, `Delivering <NotificationRecord`, and
+        `Presenting <NotificationRecord` so Focus/DND, `alertStyle:"none"`, and foreground
+        `askBeforePresenting: true` all wake the waiter reliably.
+    """
+    if not line or 'app:"com.google.GeminiMacOS"' not in line:
+        return None
+    if any(excl in line for excl in _USERNOTED_EXCLUDED_MARKERS):
+        return None
+    if not any(acc in line for acc in _USERNOTED_ACCEPTED_MARKERS):
+        return None
+
+    req_m = _USERNOTED_REQ_FIELD_RE.search(line)
+    if not req_m:
+        return None
+    req = req_m.group(1).strip()
+    if not _USERNOTED_LOCAL_REQ_RE.match(req):
+        return None
+
+    uuid_m = _USERNOTED_UUID_FIELD_RE.search(line)
+    ident_m = _USERNOTED_IDENT_FIELD_RE.search(line)
+    style_m = _USERNOTED_ALERT_STYLE_RE.search(line)
+    uuid_val = uuid_m.group(1).strip() if uuid_m else ""
+    ident_val = ident_m.group(1).strip() if ident_m else ""
+    alert_style = style_m.group(1).strip() if style_m else ""
+
+    log_ts: Optional[float] = None
+    ts_m = _USERNOTED_COMPACT_TS_RE.match(line)
+    if ts_m:
+        raw_ts = ts_m.group(1).strip()
+        for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+            try:
+                dt_local = datetime.strptime(raw_ts, fmt).astimezone()
+                log_ts = dt_local.timestamp()
+                break
+            except Exception:
+                continue
+
+    return {
+        "req": req,
+        "uuid": uuid_val,
+        "ident": ident_val,
+        "alert_style": alert_style,
+        "log_ts": log_ts,
+        "raw_line": line.strip(),
+    }
+
+
+def probe_usernoted_log_watch(*, timeout_sec: float = 1.5) -> Tuple[bool, str]:
+    """
+    Non-destructive diagnostic probe for `run_doctor()` checking whether `/usr/bin/log`
+    can query `usernoted` unified logs or is blocked by macOS Seatbelt sandbox / permissions.
+    """
+    if sys.platform != "darwin":
+        return False, "unsupported_platform: unified log watcher requires macOS"
+    if os.environ.get("GEMINI_DELEGATE_DISABLE_NOTIF_WATCH", "").strip().lower() in ("1", "true", "yes"):
+        return False, "disabled_by_env: GEMINI_DELEGATE_DISABLE_NOTIF_WATCH=1"
+    if not os.path.exists(LOG_BINARY) or not os.access(LOG_BINARY, os.X_OK):
+        return False, f"binary_missing: {LOG_BINARY} is not executable"
+    try:
+        proc = subprocess.run(
+            [
+                LOG_BINARY,
+                "show",
+                "--last",
+                "1s",
+                "--style",
+                "compact",
+                "--no-backtrace",
+                "--predicate",
+                'process == "usernoted"',
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+        combined = "\n".join((proc.stdout or "", proc.stderr or "")).strip()
+        if "Cannot run while sandboxed" in combined:
+            return False, "sandboxed: /usr/bin/log blocked by Seatbelt sandbox (passive AX fallback active)"
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or f"exit_code={proc.returncode}").strip().splitlines()[0]
+            return False, f"log_exit_{proc.returncode}: {detail}"
+        return True, "ready: /usr/bin/log stream & show available for usernoted edge wakeups"
+    except subprocess.TimeoutExpired:
+        return True, "ready: /usr/bin/log accessible (probe timed out after 1.5s)"
+    except Exception as exc:
+        return False, f"probe_error: {exc}"
+
+
+class UsernotedNotificationWatcher:
+    """
+    Streams local `com.google.GeminiMacOS` delivery events from `usernoted` via `/usr/bin/log stream`
+    with one-shot `/usr/bin/log show --start` race-condition backfill.
+
+    CRITICAL: Never filters events by `event["req"] == conversation_id` because `usernoted` `req` IDs
+    and AX `sidebar.conversation.c_...` IDs live in disjoint ID spaces on macOS Gemini.app. Any new
+    deduplicated `(req, uuid)` local delivery acts as an edge-triggered wakeup hint.
+    """
+
+    def __init__(self) -> None:
+        self.available: bool = False
+        self.unavailable_reason: str = ""
+        self._proc: Optional[subprocess.Popen[str]] = None
+        self._queue: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+        self._seen: set[Tuple[str, str]] = set()
+        self._lock = threading.Lock()
+        self._closed = threading.Event()
+        self._stdout_thread: Optional[threading.Thread] = None
+        self._stderr_thread: Optional[threading.Thread] = None
+
+    def _ingest_event(self, ev: Dict[str, Any], *, min_ts: Optional[float] = None) -> bool:
+        if min_ts is not None and ev.get("log_ts") is not None:
+            if float(ev["log_ts"]) < float(min_ts):
+                return False
+        dedup_key = (str(ev.get("req") or ""), str(ev.get("uuid") or ev.get("ident") or ""))
+        with self._lock:
+            if dedup_key in self._seen:
+                return False
+            self._seen.add(dedup_key)
+        self._queue.put(ev)
+        return True
+
+    def _stdout_loop(self, pipe: Any) -> None:
+        try:
+            for line in iter(pipe.readline, ""):
+                if self._closed.is_set():
+                    break
+                if "Cannot run while sandboxed" in line:
+                    self.available = False
+                    self.unavailable_reason = "sandboxed"
+                    break
+                ev = parse_usernoted_notification_line(line)
+                if ev is not None:
+                    self._ingest_event(ev)
+        except Exception:
+            pass
+        finally:
+            if not self._closed.is_set() and self._proc is not None:
+                rc = self._proc.poll()
+                if rc is not None and rc != 0:
+                    self.available = False
+
+    def _stderr_loop(self, pipe: Any) -> None:
+        try:
+            for line in iter(pipe.readline, ""):
+                if self._closed.is_set():
+                    break
+                if "Cannot run while sandboxed" in line or "not authorized" in line.lower():
+                    self.available = False
+                    self.unavailable_reason = line.strip()
+                    break
+        except Exception:
+            pass
+        finally:
+            if not self._closed.is_set() and self._proc is not None:
+                rc = self._proc.poll()
+                if rc is not None and rc != 0:
+                    self.available = False
+
+    def __enter__(self) -> "UsernotedNotificationWatcher":
+        if sys.platform != "darwin":
+            self.available = False
+            self.unavailable_reason = "non_darwin"
+            return self
+        if os.environ.get("GEMINI_DELEGATE_DISABLE_NOTIF_WATCH", "").strip().lower() in ("1", "true", "yes"):
+            self.available = False
+            self.unavailable_reason = "disabled_by_env"
+            return self
+        if not os.path.exists(LOG_BINARY) or not os.access(LOG_BINARY, os.X_OK):
+            self.available = False
+            self.unavailable_reason = "binary_missing"
+            return self
+
+        try:
+            self._proc = subprocess.Popen(
+                [
+                    LOG_BINARY,
+                    "stream",
+                    "--style",
+                    "compact",
+                    "--no-backtrace",
+                    "--predicate",
+                    USERNOTED_LOG_PREDICATE,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+                start_new_session=True,
+            )
+            self.available = True
+            if self._proc.stdout is not None:
+                self._stdout_thread = threading.Thread(
+                    target=self._stdout_loop, args=(self._proc.stdout,), daemon=True
+                )
+                self._stdout_thread.start()
+            if self._proc.stderr is not None:
+                self._stderr_thread = threading.Thread(
+                    target=self._stderr_loop, args=(self._proc.stderr,), daemon=True
+                )
+                self._stderr_thread.start()
+
+            # Brief settle window (~40ms) to catch instant Seatbelt sandbox / non-zero exit
+            time.sleep(0.04)
+            if self._proc.poll() is not None:
+                self.available = False
+                if not self.unavailable_reason:
+                    self.unavailable_reason = f"exit_{self._proc.returncode}"
+        except Exception as exc:
+            self.available = False
+            self.unavailable_reason = str(exc)
+            self.close()
+        return self
+
+    def backfill(self, since_ts: float, *, lookback_margin_sec: float = 3.0) -> int:
+        """
+        Run `/usr/bin/log show --start ...` once after `log stream` starts, filtering out compact
+        log entries older than `since_ts - lookback_margin_sec` and feeding the shared `(req, uuid)`
+        deduplicator into the wakeup queue.
+        """
+        if not self.available:
+            return 0
+        cutoff_ts = float(since_ts) - float(lookback_margin_sec)
+        start_str = datetime.fromtimestamp(cutoff_ts).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            res = subprocess.run(
+                [
+                    LOG_BINARY,
+                    "show",
+                    "--start",
+                    start_str,
+                    "--style",
+                    "compact",
+                    "--no-backtrace",
+                    "--predicate",
+                    USERNOTED_LOG_PREDICATE,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3.5,
+            )
+            combined_err = "\n".join((res.stderr or "", res.stdout or ""))
+            if "Cannot run while sandboxed" in combined_err:
+                self.available = False
+                self.unavailable_reason = "sandboxed"
+                return 0
+            if res.returncode != 0:
+                self.available = False
+                self.unavailable_reason = f"show_exit_{res.returncode}"
+                return 0
+            added = 0
+            for line in (res.stdout or "").splitlines():
+                ev = parse_usernoted_notification_line(line)
+                if ev is not None and self._ingest_event(ev, min_ts=cutoff_ts):
+                    added += 1
+            return added
+        except subprocess.TimeoutExpired:
+            return 0
+        except Exception:
+            self.available = False
+            return 0
+
+    def wait_for_wakeup(self, timeout_sec: float) -> Optional[Dict[str, Any]]:
+        """
+        Block up to `timeout_sec` for any new deduplicated Gemini local notification wakeup hint.
+        Drains coalesced bursts so a single burst triggers one clean inspection pass.
+        """
+        wait_sec = max(0.0, float(timeout_sec))
+        if not self.available and self._queue.empty():
+            if wait_sec > 0:
+                time.sleep(wait_sec)
+            return None
+        try:
+            ev = self._queue.get(timeout=wait_sec)
+        except queue.Empty:
+            return None
+        # Drain any other events already buffered in the same millisecond burst
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        return ev
+
+    def close(self) -> None:
+        self._closed.set()
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=0.35)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        try:
+                            proc.wait(timeout=0.35)
+                        except Exception:
+                            pass
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+        for t in (self._stdout_thread, self._stderr_thread):
+            if t is not None and t.is_alive():
+                t.join(timeout=0.2)
+        self._stdout_thread = None
+        self._stderr_thread = None
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+
+# ---------------------------------------------------------------------------
 # Deep Research Plan Confirmation & CUA Thread Sync Fallback
 # ---------------------------------------------------------------------------
+
+
+def _is_deep_research_report_ready(
+    meta: Dict[str, Any],
+    *,
+    has_open_canvas: bool,
+    copy_button_count: int,
+    has_body_text: bool = False,
+) -> bool:
+    """
+    Determine whether a Deep Research final report is ready for extraction even if the historical
+    plan card's `tab_stop_开始研究` button remains enabled in the AX tree.
+    """
+    if has_open_canvas:
+        return True
+    plan_confirmed = bool(meta.get("plan_confirmed", False))
+    raw_baseline = meta.get("plan_copy_button_count")
+    if raw_baseline is not None:
+        baseline = int(raw_baseline)
+        if copy_button_count > baseline:
+            return True
+    elif copy_button_count > 1:
+        return True
+    if plan_confirmed and (
+        (copy_button_count > 0 and (raw_baseline is None or copy_button_count > int(raw_baseline)))
+        or (has_body_text and not has_open_canvas and raw_baseline is None)
+    ):
+        return True
+    return False
+
+
+def _persist_deep_research_step_meta(meta: Dict[str, Any], step: Dict[str, Any]) -> bool:
+    """Apply monotonic `plan_confirmed`, `plan_confirmed_ts`, and `plan_copy_button_count` updates from `step`."""
+    dirty = False
+    if not meta.get("conversation_id") and step.get("captured_conversation_id"):
+        meta["conversation_id"] = step["captured_conversation_id"]
+        dirty = True
+    if step.get("plan_copy_button_count") is not None:
+        new_cnt = int(step["plan_copy_button_count"])
+        if meta.get("plan_copy_button_count") != new_cnt:
+            meta["plan_copy_button_count"] = new_cnt
+            dirty = True
+    if step.get("action") == "confirmed_plan" or step.get("inferred_plan_confirmed"):
+        if not meta.get("plan_confirmed"):
+            meta["plan_confirmed"] = True
+            dirty = True
+        if "plan_confirmed_at" not in meta:
+            meta["plan_confirmed_at"] = datetime.now(timezone.utc).isoformat()
+            dirty = True
+        if "plan_confirmed_ts" not in meta:
+            meta["plan_confirmed_ts"] = time.time()
+            dirty = True
+    return dirty
 
 
 def _cua_inspect_and_sync_thread(
@@ -4839,23 +5265,51 @@ def _cua_inspect_and_sync_thread(
     mode: str,
     auto_confirm: bool,
     allow_extract: bool,
+    meta: Optional[Dict[str, Any]] = None,
+    respect_foreground_user: bool = True,
+    restore_previous_conversation: bool = True,
 ) -> Dict[str, Any]:
+    meta_ref = meta if meta is not None else {}
+    plan_confirmed = bool(meta_ref.get("plan_confirmed", False))
+    ax = native_ax._get_ax()
+    gemini_frontmost = bool(ax.is_pid_frontmost(pid)) if ax is not None else False
+    human_idle_sec = float(ax.human_idle_seconds()) if ax is not None else 999.0
+
     cua.disable_cursor_overlay()
     we_opened_sb, sb_els = _cua_ensure_sidebar_open(cua, pid, window_id)
     sidebar_row: Optional[Dict[str, Any]] = None
     captured_cid: Optional[str] = None
+    prev_selected_token: Optional[str] = None
+    prev_selected_cid: Optional[str] = None
+    switched_away = False
     try:
         rows = _cua_list_sidebar_conversations(sb_els)
+        prev_sel = next((r for r in rows if r.get("selected")), None)
+        if prev_sel:
+            prev_selected_cid = str(prev_sel.get("conversation_id") or "") or None
+            prev_selected_token = prev_sel.get("element_token")
+
         if conversation_id:
             sidebar_row = next((r for r in rows if r["conversation_id"] == conversation_id), None)
-            if sidebar_row and not sidebar_row.get("selected") and sidebar_row.get("element_token"):
-                cua.click_token(pid, window_id, sidebar_row["element_token"], post_action_wait="none")
-                time.sleep(0.2)
+            if sidebar_row and not sidebar_row.get("selected"):
+                if respect_foreground_user and gemini_frontmost:
+                    return {
+                        "action": "deferred_user_active",
+                        "ui_hint": "deferred_user_active: user is viewing another conversation in Gemini.app",
+                    }
+                if sidebar_row.get("element_token"):
+                    cua.click_token(pid, window_id, sidebar_row["element_token"], post_action_wait="none")
+                    switched_away = True
+                    time.sleep(0.2)
+            elif sidebar_row is None and respect_foreground_user and gemini_frontmost and prev_selected_cid and prev_selected_cid != conversation_id:
+                return {
+                    "action": "deferred_user_active",
+                    "ui_hint": "deferred_user_active: target conversation off-screen while user is active in Gemini.app",
+                }
         else:
-            sel_row = next((r for r in rows if r.get("selected")), None)
-            if sel_row:
-                sidebar_row = sel_row
-                captured_cid = str(sel_row["conversation_id"])
+            if prev_sel:
+                sidebar_row = prev_sel
+                captured_cid = str(prev_sel["conversation_id"])
 
         st = cua.get_elements(pid, window_id, max_depth=18, max_elements=1200, timeout_ms=5000)
         els = st["elements"]
@@ -4871,21 +5325,7 @@ def _cua_inspect_and_sync_thread(
             return payload
 
         start_btn = find_element(els, roles=("AXButton",), labels=START_RESEARCH_LABELS)
-        if mode == "deep-research" and start_btn and start_btn.get("enabled") is not False:
-            if auto_confirm:
-                cua.click_token(pid, window_id, start_btn["element_token"], post_action_wait="none")
-                time.sleep(0.15)
-                return _attach_cid(
-                    {"action": "confirmed_plan", "status": "researching", "ui_hint": "Start research clicked"}
-                )
-            return _attach_cid(
-                {
-                    "action": "awaiting_confirmation",
-                    "status": "awaiting_plan_confirmation",
-                    "ui_hint": "Research Plan ready (awaiting Start research confirmation)",
-                }
-            )
-
+        has_start_research = bool(start_btn and start_btn.get("enabled") is not False)
         has_stop = find_element(els, roles=("AXButton",), ids=STOP_BTN_IDS, labels=STOP_BTN_LABELS) is not None
         sb_in_prog = bool(sidebar_row and sidebar_row.get("in_progress"))
         phase: Optional[str] = None
@@ -4893,38 +5333,115 @@ def _cua_inspect_and_sync_thread(
             for txt in _el_texts(el)[1:] + (str(el.get("value") or ""),):
                 if not txt:
                     continue
-                for p in native_ax.DEEP_RESEARCH_PROGRESS_PHRASES:
-                    if p in txt:
-                        phase = p
-                        break
-                if phase:
+                matched_phase = native_ax.match_deep_research_progress_phase(txt)
+                if matched_phase:
+                    phase = matched_phase
                     break
             if phase:
                 break
 
+        is_plan_loading = bool(phase and native_ax._DEEP_RESEARCH_PLAN_LOADING_RE.search(phase))
         copy_btns = find_all_elements(els, roles=("AXButton",), ids=COPY_RESPONSE_IDS, labels=COPY_RESPONSE_LABELS)
         open_btns = find_all_elements(els, roles=("AXButton",), ids=ARTIFACT_OPEN_IDS, labels=ARTIFACT_OPEN_LABELS)
+        copy_count = len(copy_btns)
+        has_open_canvas = bool(open_btns)
+        is_generating = bool(has_stop or sb_in_prog or phase is not None)
 
-        if has_stop or sb_in_prog or phase is not None:
+        # Priority 1: `is_generating` ALWAYS takes precedence (never click persistent `开始研究` while generating!)
+        if is_generating:
+            inferred_confirmed = bool(mode == "deep-research" and phase is not None and not is_plan_loading)
+            payload: Dict[str, Any] = {
+                "action": "generating",
+                "is_generating": True,
+                "progress_phase": phase,
+                "is_plan_loading": is_plan_loading,
+                "copy_button_count": copy_count,
+                "has_copy_button": copy_count > 0,
+                "has_open_canvas": has_open_canvas,
+                "ui_hint": phase or ("in_progress" if sb_in_prog else "generating"),
+            }
+            if inferred_confirmed:
+                payload["inferred_plan_confirmed"] = True
+            return _attach_cid(payload)
+
+        ta_preview = _cua_read_non_composer_textareas(els)
+        report_ready = (
+            _is_deep_research_report_ready(
+                meta_ref,
+                has_open_canvas=has_open_canvas,
+                copy_button_count=copy_count,
+                has_body_text=bool(ta_preview) and not has_start_research,
+            )
+            if mode == "deep-research"
+            else (copy_count > 0 or bool(ta_preview))
+        )
+
+        # Priority 2: For Deep Research, if report is NOT ready yet and plan has NOT been confirmed, handle `开始研究`
+        if mode == "deep-research" and not report_ready and not plan_confirmed and not has_open_canvas and has_start_research:
+            if auto_confirm:
+                if respect_foreground_user and gemini_frontmost and human_idle_sec < 2.5:
+                    return _attach_cid(
+                        {
+                            "action": "deferred_user_active",
+                            "ui_hint": "deferred_user_active: waiting for brief user idle before clicking Start research",
+                        }
+                    )
+                assert start_btn is not None
+                cua.click_token(pid, window_id, start_btn["element_token"], post_action_wait="none")
+                time.sleep(0.15)
+                return _attach_cid(
+                    {
+                        "action": "confirmed_plan",
+                        "status": "researching",
+                        "plan_copy_button_count": copy_count,
+                        "ui_hint": "Start research clicked",
+                    }
+                )
             return _attach_cid(
                 {
-                    "action": "generating",
-                    "is_generating": True,
-                    "progress_phase": phase,
-                    "has_copy_button": bool(copy_btns),
-                    "has_open_canvas": bool(open_btns),
-                    "ui_hint": phase or ("in_progress" if sb_in_prog else "generating"),
+                    "action": "awaiting_confirmation",
+                    "status": "awaiting_plan_confirmation",
+                    "plan_copy_button_count": copy_count,
+                    "ui_hint": "Research Plan ready (awaiting Start research confirmation)",
                 }
             )
 
         if not allow_extract:
+            idle_payload: Dict[str, Any] = {
+                "action": "idle",
+                "is_generating": False,
+                "copy_button_count": copy_count,
+                "has_copy_button": copy_count > 0,
+                "has_open_canvas": has_open_canvas,
+                "report_ready": report_ready,
+                "ui_hint": "idle",
+            }
+            if mode == "deep-research" and report_ready:
+                idle_payload["inferred_plan_confirmed"] = True
+            return _attach_cid(idle_payload)
+
+        if mode == "deep-research" and not report_ready:
+            if not plan_confirmed:
+                return _attach_cid(
+                    {
+                        "action": "awaiting_plan",
+                        "is_generating": False,
+                        "ui_hint": "Waiting for Deep Research plan",
+                    }
+                )
             return _attach_cid(
                 {
-                    "action": "idle",
+                    "action": "empty",
                     "is_generating": False,
-                    "has_copy_button": bool(copy_btns),
-                    "has_open_canvas": bool(open_btns),
-                    "ui_hint": "idle",
+                    "ui_hint": "Waiting for Deep Research final report",
+                }
+            )
+
+        if respect_foreground_user and gemini_frontmost and human_idle_sec < 2.5 and (has_open_canvas or copy_count > 0):
+            return _attach_cid(
+                {
+                    "action": "deferred_user_active",
+                    "ui_hint": "deferred_user_active: waiting for brief user idle before clipboard extraction",
                 }
             )
 
@@ -4985,16 +5502,29 @@ def _cua_inspect_and_sync_thread(
                 candidates,
                 key=lambda item: (len(item[0]), 1 if "copy_button" in item[1] else 0),
             )
-            return _attach_cid(
-                {
-                    "action": "extracted",
-                    "markdown": best_text,
-                    "extracted_via": best_via,
-                }
-            )
+            ext_payload: Dict[str, Any] = {
+                "action": "extracted",
+                "markdown": best_text,
+                "extracted_via": best_via,
+            }
+            if mode == "deep-research":
+                ext_payload["inferred_plan_confirmed"] = True
+            return _attach_cid(ext_payload)
 
         return _attach_cid({"action": "empty", "is_generating": False, "ui_hint": "awaiting_response"})
     finally:
+        if switched_away and restore_previous_conversation and prev_selected_cid and prev_selected_cid != conversation_id:
+            try:
+                rows_restore = _cua_list_sidebar_conversations(
+                    cua.get_elements(pid, window_id, max_depth=16, max_elements=900, timeout_ms=3000)["elements"]
+                )
+                prev_row_now = next((r for r in rows_restore if r.get("conversation_id") == prev_selected_cid), None)
+                tok = (prev_row_now or {}).get("element_token") or prev_selected_token
+                if tok:
+                    cua.click_token(pid, window_id, tok, post_action_wait="none")
+                    time.sleep(0.1)
+            except Exception:
+                pass
         _restore_sidebar(cua, pid, window_id, not we_opened_sb)
 
 
@@ -5017,20 +5547,73 @@ def _cua_read_non_composer_textareas(elements: Sequence[Dict[str, Any]]) -> str:
     return longest if len(longest) > len(chunks[-1]) * 1.5 else chunks[-1]
 
 
+def _probe_job_passive_readonly(meta: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Zero-mutation passive probe of Gemini.app for `wait_for_job`:
+    Does NOT acquire `session_focus_guard` restore, does NOT toggle sidebar, does NOT switch
+    conversations, and does NOT touch clipboard or buttons.
+    """
+    conv_id = meta.get("conversation_id")
+    expected_titles = [
+        str(t).strip()
+        for t in (meta.get("window_title"), meta.get("title"))
+        if t and str(t).strip()
+    ]
+    cua = CuaClient()
+    try:
+        pid, _, win_info = _find_gemini_window_waiting_lease(cua, timeout_sec=3.0)
+        if not _can_use_native_ax(win_info):
+            ax = native_ax._get_ax()
+            return {
+                "available": False,
+                "reason": "cross_space_or_native_ax_unavailable",
+                "gemini_frontmost": bool(ax.is_pid_frontmost(pid)) if ax is not None else False,
+                "human_idle_sec": float(ax.human_idle_seconds()) if ax is not None else 999.0,
+                "view_matches_target": False,
+            }
+        with _make_native_session(pid) as nax:
+            res = nax.probe_passive_readonly(
+                str(conv_id) if conv_id else None,
+                expected_titles=expected_titles,
+            )
+            res["available"] = True
+            return res
+    except Exception as exc:
+        return {
+            "available": False,
+            "reason": str(exc),
+            "gemini_frontmost": False,
+            "human_idle_sec": 999.0,
+            "view_matches_target": False,
+        }
+    finally:
+        cua.end_session()
+
+
 def _sync_single_ui_step(
     meta: Dict[str, Any],
     *,
     auto_confirm: bool,
     allow_extract: bool,
+    respect_foreground_user: bool = True,
+    restore_previous_conversation: bool = True,
 ) -> Dict[str, Any]:
     """
     Acquire `dispatch_lock` briefly (~100ms on native AX) to inspect a single `ask` or
     `deep-research` job's thread, lazily capture `conversation_id` if still `None`,
-    optionally click `开始研究` / `Start research`, or extract the finished response.
+    optionally click `开始研究` / `Start research` (at most once per job), or extract the
+    finished response while yielding to active foreground users (`deferred_user_active`).
     """
     cua = CuaClient()
     mode = str(meta.get("mode") or "ask")
     conv_id = meta.get("conversation_id")
+    norm_conv_id = native_ax.normalize_conversation_id(str(conv_id)) if conv_id else None
+    plan_confirmed = bool(meta.get("plan_confirmed", False))
+    expected_titles = [
+        str(t).strip()
+        for t in (meta.get("window_title"), meta.get("title"))
+        if t and str(t).strip()
+    ]
 
     try:
         with dispatch_lock(timeout_sec=10.0):
@@ -5042,14 +5625,83 @@ def _sync_single_ui_step(
                             we_opened_sb = False
                             sidebar_row: Optional[Dict[str, Any]] = None
                             captured_cid: Optional[str] = None
+                            prev_selected_cid: Optional[str] = None
+                            switched_conversation = False
                             try:
-                                if conv_id:
-                                    _, sidebar_row, we_opened_sb = nax.select_conversation(str(conv_id))
+                                gemini_frontmost = bool(nax.ax.is_pid_frontmost(pid))
+                                human_idle_sec = native_ax._ax_human_idle_seconds(nax.ax)
+
+                                # Before mutating sidebar or switching conversations, yield if user is
+                                # actively viewing a different conversation in foreground Gemini.app!
+                                if respect_foreground_user and gemini_frontmost:
+                                    passive = nax.probe_passive_readonly(
+                                        norm_conv_id,
+                                        expected_titles=expected_titles,
+                                    )
+                                    if norm_conv_id and not passive.get("view_matches_target"):
+                                        return {
+                                            "action": "deferred_user_active",
+                                            "ui_hint": "deferred_user_active: user is actively using Gemini.app on another conversation",
+                                        }
+                                    if not norm_conv_id and not passive.get("view_matches_target") and human_idle_sec < 2.5:
+                                        return {
+                                            "action": "deferred_user_active",
+                                            "ui_hint": "deferred_user_active: user is actively interacting with Gemini.app",
+                                        }
+
+                                # Record currently selected conversation before switching (if sidebar is open or once opened)
+                                if norm_conv_id:
+                                    if nax.is_sidebar_open_readonly():
+                                        cur_rows = nax.list_sidebar_conversations()
+                                        cur_sel = next((r for r in cur_rows if r.get("selected")), None)
+                                        if cur_sel:
+                                            prev_selected_cid = str(cur_sel["conversation_id"])
+                                        target_vis = next(
+                                            (r for r in cur_rows if r.get("conversation_id") == norm_conv_id),
+                                            None,
+                                        )
+                                        if target_vis and target_vis.get("selected"):
+                                            sidebar_row = target_vis
+                                        else:
+                                            if respect_foreground_user and gemini_frontmost:
+                                                return {
+                                                    "action": "deferred_user_active",
+                                                    "ui_hint": "deferred_user_active: deferring conversation switch while Gemini.app is frontmost",
+                                                }
+                                            _, sidebar_row, we_opened_sb = nax.select_conversation(norm_conv_id)
+                                            switched_conversation = bool(sidebar_row and sidebar_row.get("_switched"))
+                                    else:
+                                        # Sidebar is collapsed: check passive window title match first when foreground
+                                        if respect_foreground_user and gemini_frontmost:
+                                            # Reaching here means passive.view_matches_target was True via window title
+                                            sidebar_row = None
+                                        else:
+                                            we_opened_sb = nax.ensure_sidebar_open()
+                                            cur_rows = nax.list_sidebar_conversations()
+                                            cur_sel = next((r for r in cur_rows if r.get("selected")), None)
+                                            if cur_sel:
+                                                prev_selected_cid = str(cur_sel["conversation_id"])
+                                            _, sidebar_row, extra_opened = nax.select_conversation(norm_conv_id)
+                                            we_opened_sb = we_opened_sb or extra_opened
+                                            switched_conversation = bool(
+                                                sidebar_row
+                                                and (
+                                                    sidebar_row.get("_switched")
+                                                    or (prev_selected_cid and prev_selected_cid != norm_conv_id)
+                                                )
+                                            )
                                 else:
-                                    sel_row, we_opened_sb = nax.get_selected_conversation()
-                                    if sel_row:
-                                        sidebar_row = sel_row
-                                        captured_cid = str(sel_row["conversation_id"])
+                                    if nax.is_sidebar_open_readonly():
+                                        cur_rows = nax.list_sidebar_conversations()
+                                        sel_row = next((r for r in cur_rows if r.get("selected")), None)
+                                        if sel_row:
+                                            sidebar_row = sel_row
+                                            captured_cid = str(sel_row["conversation_id"])
+                                    elif not (respect_foreground_user and gemini_frontmost and human_idle_sec < 2.5):
+                                        sel_row, we_opened_sb = nax.get_selected_conversation()
+                                        if sel_row:
+                                            sidebar_row = sel_row
+                                            captured_cid = str(sel_row["conversation_id"])
 
                                 def _with_cid(payload: Dict[str, Any]) -> Dict[str, Any]:
                                     if captured_cid and not conv_id:
@@ -5057,13 +5709,75 @@ def _sync_single_ui_step(
                                     return payload
 
                                 prog = nax.inspect_thread_progress(sidebar_row=sidebar_row)
-                                if mode == "deep-research" and prog["has_start_research"]:
+
+                                # Priority 1: `is_generating` FIRST (never click persistent `开始研究` while generating!)
+                                if prog["is_generating"]:
+                                    is_plan_loading = bool(prog.get("is_plan_loading", False))
+                                    inferred_confirmed = bool(
+                                        mode == "deep-research"
+                                        and prog.get("progress_phase")
+                                        and not is_plan_loading
+                                    )
+                                    gen_payload: Dict[str, Any] = {
+                                        "action": "generating",
+                                        "is_generating": True,
+                                        "progress_phase": prog["progress_phase"],
+                                        "is_plan_loading": is_plan_loading,
+                                        "copy_button_count": prog.get("copy_button_count", 0),
+                                        "has_copy_button": prog["has_copy_button"],
+                                        "has_open_canvas": prog["has_open_canvas"],
+                                        "sidebar_ready": prog.get("sidebar_ready", False),
+                                        "ui_hint": prog["progress_phase"]
+                                        or ("in_progress" if prog["sidebar_in_progress"] else "generating"),
+                                    }
+                                    if inferred_confirmed:
+                                        gen_payload["inferred_plan_confirmed"] = True
+                                    return _with_cid(gen_payload)
+
+                                copy_count = int(prog.get("copy_button_count", 1 if prog.get("has_copy_button") else 0))
+                                has_open_canvas = bool(prog.get("has_open_canvas", False))
+                                has_start_research = bool(prog.get("has_start_research", False))
+
+                                ta_body = ""
+                                if mode == "deep-research" and plan_confirmed and not has_open_canvas and copy_count == 0:
+                                    rd_fn = getattr(nax, "_read_non_composer_textareas", None)
+                                    if callable(rd_fn):
+                                        ta_body = str(rd_fn() or "").strip()
+
+                                report_ready = (
+                                    _is_deep_research_report_ready(
+                                        meta,
+                                        has_open_canvas=has_open_canvas,
+                                        copy_button_count=copy_count,
+                                        has_body_text=bool(ta_body),
+                                    )
+                                    if mode == "deep-research"
+                                    else True
+                                )
+
+                                # Priority 2: Report ready -> extract (never hijacked by persistent `tab_stop_开始研究`!)
+                                # Priority 3: Only when `not plan_confirmed and not is_generating and not has_open_canvas and has_start_research`
+                                if (
+                                    mode == "deep-research"
+                                    and not report_ready
+                                    and not plan_confirmed
+                                    and not has_open_canvas
+                                    and has_start_research
+                                ):
                                     if auto_confirm:
+                                        if respect_foreground_user and gemini_frontmost and human_idle_sec < 2.5:
+                                            return _with_cid(
+                                                {
+                                                    "action": "deferred_user_active",
+                                                    "ui_hint": "deferred_user_active: waiting for brief user idle before clicking Start research",
+                                                }
+                                            )
                                         if nax.click_start_research_if_present():
                                             return _with_cid(
                                                 {
                                                     "action": "confirmed_plan",
                                                     "status": "researching",
+                                                    "plan_copy_button_count": copy_count,
                                                     "ui_hint": "Start research clicked",
                                                 }
                                             )
@@ -5071,56 +5785,82 @@ def _sync_single_ui_step(
                                         {
                                             "action": "awaiting_confirmation",
                                             "status": "awaiting_plan_confirmation",
+                                            "plan_copy_button_count": copy_count,
                                             "ui_hint": "Research Plan ready (awaiting Start research confirmation)",
                                         }
                                     )
 
-                                if prog["is_generating"]:
-                                    return _with_cid(
-                                        {
-                                            "action": "generating",
-                                            "is_generating": True,
-                                            "progress_phase": prog["progress_phase"],
-                                            "has_copy_button": prog["has_copy_button"],
-                                            "has_open_canvas": prog["has_open_canvas"],
-                                            "ui_hint": prog["progress_phase"]
-                                            or ("in_progress" if prog["sidebar_in_progress"] else "generating"),
-                                        }
-                                    )
-
                                 if not allow_extract:
+                                    idle_out: Dict[str, Any] = {
+                                        "action": "idle",
+                                        "is_generating": False,
+                                        "copy_button_count": copy_count,
+                                        "has_copy_button": prog["has_copy_button"],
+                                        "has_open_canvas": has_open_canvas,
+                                        "report_ready": report_ready,
+                                        "ui_hint": "idle",
+                                    }
+                                    if mode == "deep-research" and report_ready:
+                                        idle_out["inferred_plan_confirmed"] = True
+                                    return _with_cid(idle_out)
+
+                                if mode == "deep-research" and not report_ready:
+                                    if not plan_confirmed:
+                                        return _with_cid(
+                                            {
+                                                "action": "awaiting_plan",
+                                                "is_generating": False,
+                                                "ui_hint": "Waiting for Deep Research plan",
+                                            }
+                                        )
                                     return _with_cid(
                                         {
-                                            "action": "idle",
+                                            "action": "empty",
                                             "is_generating": False,
-                                            "has_copy_button": prog["has_copy_button"],
-                                            "has_open_canvas": prog["has_open_canvas"],
-                                            "ui_hint": "idle",
+                                            "ui_hint": "Waiting for Deep Research final report",
                                         }
                                     )
 
-                                if mode == "deep-research" and not meta.get("plan_confirmed") and not (
-                                    prog["has_copy_button"] or prog["has_open_canvas"]
+                                # Same-conversation foreground yield: if Gemini is frontmost and extraction
+                                # needs button clicks / pasteboard while the user is actively typing/clicking (<2.5s), yield!
+                                if (
+                                    respect_foreground_user
+                                    and gemini_frontmost
+                                    and human_idle_sec < 2.5
+                                    and (has_open_canvas or prog["has_copy_button"])
                                 ):
                                     return _with_cid(
                                         {
-                                            "action": "awaiting_plan",
-                                            "is_generating": False,
-                                            "ui_hint": "Waiting for Deep Research plan",
+                                            "action": "deferred_user_active",
+                                            "ui_hint": "deferred_user_active: waiting for brief user idle before extracting response",
                                         }
                                     )
 
                                 md_text, via = nax.extract_finished_response(mode=mode)
                                 if md_text:
-                                    return _with_cid(
-                                        {
-                                            "action": "extracted",
-                                            "markdown": md_text,
-                                            "extracted_via": via,
-                                        }
-                                    )
-                                return _with_cid({"action": "empty", "is_generating": False, "ui_hint": "awaiting_response"})
+                                    ext_out: Dict[str, Any] = {
+                                        "action": "extracted",
+                                        "markdown": md_text,
+                                        "extracted_via": via,
+                                    }
+                                    if mode == "deep-research":
+                                        ext_out["inferred_plan_confirmed"] = True
+                                    return _with_cid(ext_out)
+                                return _with_cid(
+                                    {"action": "empty", "is_generating": False, "ui_hint": "awaiting_response"}
+                                )
                             finally:
+                                if (
+                                    switched_conversation
+                                    and restore_previous_conversation
+                                    and prev_selected_cid
+                                    and prev_selected_cid != norm_conv_id
+                                    and not bool(nax.ax.is_pid_frontmost(pid))
+                                ):
+                                    try:
+                                        nax.select_conversation(prev_selected_cid)
+                                    except Exception:
+                                        pass
                                 nax.restore_sidebar(we_opened_sb)
                     except native_ax.NativeAXUnavailable:
                         pass
@@ -5129,10 +5869,13 @@ def _sync_single_ui_step(
                     cua,
                     pid,
                     window_id,
-                    conversation_id=str(conv_id) if conv_id else None,
+                    conversation_id=norm_conv_id,
                     mode=mode,
                     auto_confirm=auto_confirm,
                     allow_extract=allow_extract,
+                    meta=meta,
+                    respect_foreground_user=respect_foreground_user,
+                    restore_previous_conversation=restore_previous_conversation,
                 )
     finally:
         cua.end_session()
@@ -5153,21 +5896,26 @@ def _poll_deep_research_plan_confirmation(
     deadline = time.monotonic() + plan_confirm_timeout
     while True:
         try:
-            step = _sync_single_ui_step(meta, auto_confirm=auto_confirm, allow_extract=False)
+            step = _sync_single_ui_step(
+                meta,
+                auto_confirm=auto_confirm,
+                allow_extract=False,
+                respect_foreground_user=True,
+                restore_previous_conversation=False,
+            )
         except DelegateError as exc:
             if exc.code == "LOCK_TIMEOUT":
                 step = {"action": "lock_busy"}
             else:
                 raise
 
-        if not meta.get("conversation_id") and step.get("captured_conversation_id"):
-            meta["conversation_id"] = step["captured_conversation_id"]
+        dirty = _persist_deep_research_step_meta(meta, step)
+        if dirty:
             save_job(meta)
 
         act = step.get("action")
         if act == "confirmed_plan":
             meta["plan_confirmed"] = True
-            meta["plan_confirmed_at"] = datetime.now(timezone.utc).isoformat()
             meta["status"] = "researching"
             save_job(meta)
             return meta
@@ -5180,21 +5928,25 @@ def _poll_deep_research_plan_confirmation(
 
         phase = str(step.get("progress_phase") or "")
         is_post_plan_phase = bool(
-            phase
-            and phase
-            not in (
-                "正在加载研究计划…",
-                "正在加载研究计划...",
-                "Loading research plan…",
-                "Loading research plan...",
-            )
+            step.get("inferred_plan_confirmed")
+            or (phase and not native_ax._DEEP_RESEARCH_PLAN_LOADING_RE.search(phase))
         )
-        has_finished_report = (
+        has_finished_report = bool(
             not step.get("is_generating")
-            and (step.get("has_open_canvas") or step.get("has_copy_button"))
+            and (
+                step.get("report_ready")
+                or step.get("has_open_canvas")
+                or (
+                    step.get("copy_button_count", 0) > int(meta.get("plan_copy_button_count", 1))
+                )
+            )
         )
         if is_post_plan_phase or has_finished_report:
             meta["plan_confirmed"] = True
+            if "plan_confirmed_ts" not in meta:
+                meta["plan_confirmed_ts"] = time.time()
+            if "plan_confirmed_at" not in meta:
+                meta["plan_confirmed_at"] = datetime.now(timezone.utc).isoformat()
             meta["status"] = "researching" if is_post_plan_phase else "running"
             save_job(meta)
             return meta
@@ -6590,37 +7342,34 @@ def inspect_job_status(
             try:
                 auto_conf = bool(meta.get("auto_confirm", True))
                 step = _sync_single_ui_step(meta, auto_confirm=auto_conf, allow_extract=True)
-                # Lazily persist newly captured `conversation_id` if it was still `None` at dispatch time
-                if not meta.get("conversation_id") and step.get("captured_conversation_id"):
-                    meta["conversation_id"] = step["captured_conversation_id"]
+                if _persist_deep_research_step_meta(meta, step):
                     meta_dirty = True
                 act = step.get("action")
                 ui_hint = step.get("ui_hint")
                 if act == "confirmed_plan":
                     meta["plan_confirmed"] = True
-                    meta["plan_confirmed_at"] = datetime.now(timezone.utc).isoformat()
                     status = "researching"
+                    meta_dirty = True
                 elif act == "awaiting_confirmation":
                     meta["plan_confirmed"] = False
                     status = "awaiting_plan_confirmation"
                 elif act == "awaiting_plan":
                     status = "awaiting_plan"
+                elif act == "deferred_user_active":
+                    # Preserve current job status while yielding foreground focus to user
+                    pass
                 elif act == "generating":
                     phase = str(step.get("progress_phase") or "")
                     if mode == "deep-research" and (
                         meta.get("plan_confirmed")
-                        or (
-                            phase
-                            and phase
-                            not in (
-                                "正在加载研究计划…",
-                                "正在加载研究计划...",
-                                "Loading research plan…",
-                                "Loading research plan...",
-                            )
-                        )
+                        or step.get("inferred_plan_confirmed")
+                        or (phase and not native_ax._DEEP_RESEARCH_PLAN_LOADING_RE.search(phase))
                     ):
-                        meta["plan_confirmed"] = True
+                        if not meta.get("plan_confirmed"):
+                            meta["plan_confirmed"] = True
+                            meta["plan_confirmed_ts"] = time.time()
+                            meta["plan_confirmed_at"] = datetime.now(timezone.utc).isoformat()
+                            meta_dirty = True
                         status = "researching"
                     else:
                         status = "researching" if (mode == "deep-research" and meta.get("plan_confirmed")) else "running"
@@ -6682,28 +7431,247 @@ def inspect_job_status(
     return res
 
 
+PASSIVE_PROBE_INTERVAL_SEC = 8.0
+BACKGROUND_VERIFY_INTERVAL_SEC = 35.0
+DEFERRED_USER_POLL_INTERVAL_SEC = 3.0
+
+
+def _passive_probe_indicates_action_needed(meta: Dict[str, Any], probe: Dict[str, Any]) -> bool:
+    """
+    Evaluate a pure read-only `probe_passive_readonly` snapshot and return True when a mutating
+    confirmation click or final extraction should be attempted.
+    """
+    mode = str(meta.get("mode") or "ask")
+    if not probe.get("available"):
+        return False
+
+    if probe.get("sidebar_ready") and not probe.get("gemini_frontmost"):
+        return True
+
+    if not probe.get("view_matches_target"):
+        return False
+
+    prog = probe.get("progress") or {}
+    if prog.get("is_generating"):
+        return False
+
+    if mode == "ask":
+        return bool(prog.get("has_copy_button"))
+
+    # mode == "deep-research"
+    plan_confirmed = bool(meta.get("plan_confirmed", False))
+    has_open_canvas = bool(prog.get("has_open_canvas", False))
+    copy_count = int(prog.get("copy_button_count", 1 if prog.get("has_copy_button") else 0))
+    if _is_deep_research_report_ready(
+        meta,
+        has_open_canvas=has_open_canvas,
+        copy_button_count=copy_count,
+    ):
+        return True
+    if not plan_confirmed and not has_open_canvas and prog.get("has_start_research"):
+        return True
+    return False
+
+
+def _sync_and_inspect_for_wait(job_id: str) -> Tuple[Dict[str, Any], Optional[str]]:
+    """Run one foreground-safe UI sync via `inspect_job_status` and return `(status_info, ui_hint)`."""
+    info = inspect_job_status(job_id, check_ui=False, sync_ui=True)
+    return info, info.get("ui_hint")
+
+
 def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: float = 5.0) -> Dict[str, Any]:
-    deadline = time.monotonic() + timeout_sec
-    while True:
-        info = inspect_job_status(job_id, check_ui=False, sync_ui=True)
-        if info["status"] in ("completed", "completed_no_sentinel"):
-            _prune_in_flight_job(job_id)
-            return info
-        if info.get("mode") == "deep-research" and not info.get("auto_confirm", True):
-            if info["status"] == "awaiting_plan_confirmation":
-                return info
-        if time.monotonic() >= deadline:
-            info = inspect_job_status(job_id, check_ui=True, sync_ui=True)
+    deadline = time.monotonic() + float(timeout_sec)
+    meta = load_job(job_id)
+    mode = str(meta.get("mode") or "task")
+
+    # 1. Task mode: 100% pure local result.md polling — NEVER spawns `log stream` or touches UI!
+    if mode == "task":
+        task_sleep = max(0.2, min(float(poll_interval), 5.0))
+        while True:
+            info = inspect_job_status(job_id, check_ui=False, sync_ui=False)
             if info["status"] in ("completed", "completed_no_sentinel"):
                 _prune_in_flight_job(job_id)
                 return info
-            info["status"] = "timeout"
-            meta = load_job(job_id)
-            meta["status"] = "timeout"
+            now = time.monotonic()
+            if now >= deadline:
+                info = inspect_job_status(job_id, check_ui=True, sync_ui=False)
+                if info["status"] in ("completed", "completed_no_sentinel"):
+                    _prune_in_flight_job(job_id)
+                    return info
+                info["status"] = "timeout"
+                meta_to = load_job(job_id)
+                meta_to["status"] = "timeout"
+                save_job(meta_to)
+                _prune_in_flight_job(job_id)
+                return info
+            time.sleep(min(task_sleep, max(0.05, deadline - now)))
+
+    # 2. Ask / Deep Research mode: fast local file check first
+    fast_info = inspect_job_status(job_id, check_ui=False, sync_ui=False)
+    if fast_info["status"] in ("completed", "completed_no_sentinel"):
+        _prune_in_flight_job(job_id)
+        return fast_info
+    if mode == "deep-research" and not fast_info.get("auto_confirm", True):
+        if fast_info["status"] == "awaiting_plan_confirmation":
+            return fast_info
+
+    # Initial zero-mutation passive probe before starting log stream
+    meta = load_job(job_id)
+    init_probe = _probe_job_passive_readonly(meta)
+    if init_probe.get("captured_conversation_id") and not meta.get("conversation_id"):
+        meta["conversation_id"] = init_probe["captured_conversation_id"]
+        save_job(meta)
+    if mode == "deep-research" and init_probe.get("view_matches_target"):
+        init_prog = init_probe.get("progress") or {}
+        init_phase = str(init_prog.get("progress_phase") or "")
+        if init_phase and not init_prog.get("is_plan_loading") and not meta.get("plan_confirmed"):
+            meta["plan_confirmed"] = True
+            meta["plan_confirmed_ts"] = time.time()
+            meta["plan_confirmed_at"] = datetime.now(timezone.utc).isoformat()
+            meta["status"] = "researching"
             save_job(meta)
+
+    pending_extract_after_notif = False
+    if _passive_probe_indicates_action_needed(meta, init_probe):
+        info, hint = _sync_and_inspect_for_wait(job_id)
+        if info["status"] in ("completed", "completed_no_sentinel"):
             _prune_in_flight_job(job_id)
             return info
-        time.sleep(max(1.0, poll_interval))
+        if mode == "deep-research" and not info.get("auto_confirm", True):
+            if info["status"] == "awaiting_plan_confirmation":
+                return info
+        if hint and str(hint).startswith("deferred_user_active"):
+            pending_extract_after_notif = True
+
+    meta = load_job(job_id)
+    anchor_ts = float(meta.get("plan_confirmed_ts") or meta.get("created_ts") or time.time())
+    passive_interval = PASSIVE_PROBE_INTERVAL_SEC
+    bg_verify_interval = BACKGROUND_VERIFY_INTERVAL_SEC
+    deferred_interval = DEFERRED_USER_POLL_INTERVAL_SEC
+    if 0 < float(poll_interval) < 1.0:
+        # Allow unit tests passing sub-second poll_interval to run deterministically & fast
+        passive_interval = max(0.05, float(poll_interval))
+        bg_verify_interval = max(0.15, float(poll_interval) * 4.0)
+        deferred_interval = max(0.04, float(poll_interval))
+
+    last_bg_verify = time.monotonic()
+
+    with UsernotedNotificationWatcher() as watcher:
+        watcher.backfill(anchor_ts)
+        while True:
+            # Quick local file check in case external inspect_job_status already extracted it
+            local_info = inspect_job_status(job_id, check_ui=False, sync_ui=False)
+            if local_info["status"] in ("completed", "completed_no_sentinel"):
+                _prune_in_flight_job(job_id)
+                return local_info
+
+            now = time.monotonic()
+            if now >= deadline:
+                info = inspect_job_status(job_id, check_ui=True, sync_ui=True)
+                if info["status"] in ("completed", "completed_no_sentinel"):
+                    _prune_in_flight_job(job_id)
+                    return info
+                info["status"] = "timeout"
+                meta_to = load_job(job_id)
+                meta_to["status"] = "timeout"
+                save_job(meta_to)
+                _prune_in_flight_job(job_id)
+                return info
+
+            wait_slice = deferred_interval if pending_extract_after_notif else passive_interval
+            wait_slice = min(wait_slice, max(0.02, deadline - now))
+            wakeup_ev = watcher.wait_for_wakeup(wait_slice)
+
+            if wakeup_ev is not None:
+                # Notification wakeup signal -> brief 0.25s settle, then foreground-safe sync
+                settle_sleep = min(0.25, max(0.0, deadline - time.monotonic()))
+                if settle_sleep > 0 and poll_interval >= 1.0:
+                    time.sleep(settle_sleep)
+                prev_plan_confirmed = bool(load_job(job_id).get("plan_confirmed", False))
+                info, hint = _sync_and_inspect_for_wait(job_id)
+                last_bg_verify = time.monotonic()
+                if info["status"] in ("completed", "completed_no_sentinel"):
+                    _prune_in_flight_job(job_id)
+                    return info
+                if mode == "deep-research" and not info.get("auto_confirm", True):
+                    if info["status"] == "awaiting_plan_confirmation":
+                        return info
+                if hint and str(hint).startswith("deferred_user_active"):
+                    pending_extract_after_notif = True
+                else:
+                    pending_extract_after_notif = False
+                    cur_meta = load_job(job_id)
+                    if not prev_plan_confirmed and cur_meta.get("plan_confirmed"):
+                        anchor_ts = float(cur_meta.get("plan_confirmed_ts") or time.time())
+                continue
+
+            # No notification arrived during slice:
+            meta = load_job(job_id)
+            probe = _probe_job_passive_readonly(meta)
+            if probe.get("captured_conversation_id") and not meta.get("conversation_id"):
+                meta["conversation_id"] = probe["captured_conversation_id"]
+                save_job(meta)
+            if mode == "deep-research" and probe.get("view_matches_target"):
+                p_prog = probe.get("progress") or {}
+                p_phase = str(p_prog.get("progress_phase") or "")
+                if p_phase and not p_prog.get("is_plan_loading") and not meta.get("plan_confirmed"):
+                    meta["plan_confirmed"] = True
+                    meta["plan_confirmed_ts"] = time.time()
+                    meta["plan_confirmed_at"] = datetime.now(timezone.utc).isoformat()
+                    meta["status"] = "researching"
+                    save_job(meta)
+
+            gemini_frontmost = bool(probe.get("gemini_frontmost", False))
+            human_idle_sec = float(probe.get("human_idle_sec", 999.0))
+
+            if pending_extract_after_notif:
+                # Lightweight 3.0s read-only observation until user leaves Gemini or becomes idle on target view
+                can_try_now = (not gemini_frontmost) or (
+                    bool(probe.get("view_matches_target")) and human_idle_sec >= 2.5
+                )
+                if can_try_now:
+                    info, hint = _sync_and_inspect_for_wait(job_id)
+                    last_bg_verify = time.monotonic()
+                    if info["status"] in ("completed", "completed_no_sentinel"):
+                        _prune_in_flight_job(job_id)
+                        return info
+                    if mode == "deep-research" and not info.get("auto_confirm", True):
+                        if info["status"] == "awaiting_plan_confirmation":
+                            return info
+                    pending_extract_after_notif = bool(hint and str(hint).startswith("deferred_user_active"))
+                continue
+
+            # Every 8.0s: if zero-mutation passive probe sees plan-ready or completion on target view
+            if _passive_probe_indicates_action_needed(meta, probe):
+                info, hint = _sync_and_inspect_for_wait(job_id)
+                last_bg_verify = time.monotonic()
+                if info["status"] in ("completed", "completed_no_sentinel"):
+                    _prune_in_flight_job(job_id)
+                    return info
+                if mode == "deep-research" and not info.get("auto_confirm", True):
+                    if info["status"] == "awaiting_plan_confirmation":
+                        return info
+                if hint and str(hint).startswith("deferred_user_active"):
+                    pending_extract_after_notif = True
+                continue
+
+            # Every 35.0s: low-frequency background verification ONLY when Gemini is in background
+            # and target view was not already directly readable via passive probe.
+            now_after = time.monotonic()
+            if (now_after - last_bg_verify) >= bg_verify_interval:
+                if not gemini_frontmost and not probe.get("view_matches_target"):
+                    info, hint = _sync_and_inspect_for_wait(job_id)
+                    last_bg_verify = time.monotonic()
+                    if info["status"] in ("completed", "completed_no_sentinel"):
+                        _prune_in_flight_job(job_id)
+                        return info
+                    if mode == "deep-research" and not info.get("auto_confirm", True):
+                        if info["status"] == "awaiting_plan_confirmation":
+                            return info
+                    if hint and str(hint).startswith("deferred_user_active"):
+                        pending_extract_after_notif = True
+                else:
+                    last_bg_verify = now_after
 
 
 def read_job_result(job_id: str) -> Dict[str, Any]:
@@ -6725,13 +7693,16 @@ def run_doctor(cua: CuaClient) -> Dict[str, Any]:
     acct_state = load_accounts_state()
     cached_folders = _read_cached_folders(account=acct_state.get("active_account"))
     ax_trusted = native_ax.is_trusted()
+    notif_ready, notif_detail = probe_usernoted_log_watch()
     report: Dict[str, Any] = {
         "version": __version__,
         "cua_driver_bin": cua.binary,
         "cua_driver_found": bool(cua.binary),
         "native_ax_trusted": ax_trusted,
         "fast_path_ready": False,
-        "gemini_app_installed": GEMINI_APP_BUNDLE.exists(),
+        "usernoted_log_watch_ready": notif_ready,
+        "usernoted_log_watch_detail": notif_detail,
+        "gemini_app_installed": _safe_path_exists(GEMINI_APP_BUNDLE),
         "default_handoff_root": str(choose_default_handoff_root(cached_folders)),
         "jobs_dir": str(JOBS_DIR),
         "lock_file": str(LOCK_FILE),
@@ -6755,7 +7726,7 @@ def run_doctor(cua: CuaClient) -> Dict[str, Any]:
             "Install cua-driver: brew install --cask cuadriver  (or: curl -fsSL https://cua.ai/driver/install.sh | bash)"
         )
         next_steps.append("Grant Accessibility permission: cua-driver permissions grant")
-    if not GEMINI_APP_BUNDLE.exists():
+    if not report["gemini_app_installed"]:
         next_steps.append("Install the native macOS Gemini app from https://gemini.google/mac")
 
     if cua.binary:
