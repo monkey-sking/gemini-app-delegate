@@ -152,8 +152,61 @@ MODEL_QUOTA_PHRASES = (
     "limit reached",
     "已达到用量限额",
     "usage limit reached",
+    "用量限额重置时间",
+    "usage limit resets",
+    "limit resets",
     "upgrade to unlock",
     "升级即可解锁",
+)
+
+_MODEL_QUOTA_RESET_SUFFIX_RE = re.compile(
+    r"(?:用量限额重置时间|usage\s+limit\s+resets(?:\s+(?:at|on|in))?|limit\s+resets(?:\s+(?:at|on|in))?).*$",
+    re.IGNORECASE,
+)
+
+MODEL_ROLE_DESCRIPTION_MAP: Tuple[Tuple[Tuple[str, ...], Tuple[str, str]], ...] = (
+    (
+        (
+            "代码和复杂工作",
+            "coding & complex work",
+            "coding and complex work",
+        ),
+        ("carbon", "Carbon"),
+    ),
+    (
+        (
+            "更深入的分析",
+            "deeper analysis",
+            "complex reasoning",
+        ),
+        ("neon", "Neon"),
+    ),
+    (
+        (
+            "日常帮助",
+            "everyday help",
+        ),
+        ("helium", "Helium"),
+    ),
+)
+
+_SYSTEM_DISPLAY_ASSERTION_DAEMONS = frozenset(
+    {
+        "powerd",
+        "windowserver",
+        "loginwindow",
+        "corebrightnessd",
+        "useractivityd",
+        "sharingd",
+        "caffeinate",
+    }
+)
+
+_VIDEO_DISPLAY_ASSERTION_TYPES = frozenset(
+    {
+        "PreventUserIdleDisplaySleep",
+        "NoDisplaySleepAssertion",
+    }
 )
 
 COMPOSER_QUOTA_DIRECT_PHRASES = (
@@ -434,7 +487,7 @@ def is_model_quota_reached(
 
 
 def _strip_quota_phrases_for_key_extraction(raw: str) -> str:
-    cleaned = raw
+    cleaned = _MODEL_QUOTA_RESET_SUFFIX_RE.sub(" ", raw or "")
     for phrase in (
         "已达到用量限额",
         "已达到上限",
@@ -447,20 +500,36 @@ def _strip_quota_phrases_for_key_extraction(raw: str) -> str:
         "upgrade to unlock",
     ):
         cleaned = re.sub(re.escape(phrase), " ", cleaned, flags=re.IGNORECASE)
-    return cleaned.strip()
+    return cleaned.strip(" \t\r\n,，、;；:：-·")
+
+
+def _infer_model_from_role_description(text: str) -> Optional[Tuple[str, str]]:
+    low = re.sub(r"\s+", " ", (text or "").strip().lower())
+    if not low:
+        return None
+    for phrases, canonical in MODEL_ROLE_DESCRIPTION_MAP:
+        for p in phrases:
+            if p.lower() in low:
+                return canonical
+    return None
 
 
 def extract_model_key_and_name(label: str) -> Tuple[str, str]:
     """
     Extract normalized `(key, display_name)` from a model button's `AXDescription` / `AXTitle`.
-    Handles trailing quota suffixes cleanly (e.g. `"代码和复杂工作、Carbon，已达到上限"` -> `("carbon", "Carbon")`).
+    Handles trailing quota suffixes and reset-timestamp replacements cleanly (e.g.
+    `"代码和复杂工作、Carbon，已达到上限"` or `"代码和复杂工作、用量限额重置时间：12月28日 20:06"`
+    -> `("carbon", "Carbon")`).
     """
-    raw = _strip_quota_phrases_for_key_extraction((label or "").strip())
+    orig = (label or "").strip()
+    raw = _strip_quota_phrases_for_key_extraction(orig)
     if not raw:
-        return "", ""
+        inferred_empty = _infer_model_from_role_description(orig)
+        return inferred_empty if inferred_empty is not None else ("", "")
     tokens = [t for t in _TOKEN_SPLIT_RE.split(raw) if t]
     if not tokens:
-        return "", ""
+        inferred_tok = _infer_model_from_role_description(raw)
+        return inferred_tok if inferred_tok is not None else ("", "")
     low_tokens = [t.lower() for t in tokens]
 
     if "auto" in low_tokens or any(t == "自动" or t.startswith("自动") for t in tokens):
@@ -470,11 +539,19 @@ def extract_model_key_and_name(label: str) -> Tuple[str, str]:
         if known in low_tokens:
             return known, known.capitalize()
 
+    inferred = _infer_model_from_role_description(raw)
+    if inferred is not None:
+        return inferred
+
     for tok, ltok in zip(reversed(tokens), reversed(low_tokens)):
         if re.fullmatch(r"[a-zA-Z][a-zA-Z0-9._-]*", tok):
             return ltok, tok
 
-    return tokens[-1].lower(), tokens[-1]
+    for tok, ltok in zip(reversed(tokens), reversed(low_tokens)):
+        if not tok.isdigit():
+            return ltok, tok
+
+    return "", ""
 
 
 def _looks_like_disabled_model_row(label: str, key: str) -> bool:
@@ -483,6 +560,8 @@ def _looks_like_disabled_model_row(label: str, key: str) -> bool:
         return False
     low = label.lower()
     if key == "auto" or key in KNOWN_PERIODIC_MODELS:
+        return True
+    if _infer_model_from_role_description(label) is not None:
         return True
     if any(p.lower() in low for p in MODEL_QUOTA_PHRASES):
         return True
@@ -1446,6 +1525,7 @@ class _AXLib:
             self._has_cg_session_check = False
 
         self.iokit: Optional[ctypes.CDLL] = None
+        self._iopm_copy_assertions_by_process: Optional[Any] = None
         try:
             iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
             iokit.IOServiceMatching.argtypes = [ctypes.c_char_p]
@@ -1461,15 +1541,112 @@ class _AXLib:
             iokit.IORegistryEntryCreateCFProperty.restype = c_void_p
             iokit.IOObjectRelease.argtypes = [ctypes.c_uint32]
             iokit.IOObjectRelease.restype = ctypes.c_int32
+            try:
+                iokit.IOPMCopyAssertionsByProcess.argtypes = [ctypes.POINTER(c_void_p)]
+                iokit.IOPMCopyAssertionsByProcess.restype = c_int32
+                self._iopm_copy_assertions_by_process = iokit.IOPMCopyAssertionsByProcess
+            except Exception:
+                self._iopm_copy_assertions_by_process = None
             self.iokit = iokit
         except Exception:
             self.iokit = None
+            self._iopm_copy_assertions_by_process = None
 
+        self._ax_get_window: Optional[Any] = None
+        try:
+            self.app_svc._AXUIElementGetWindow.argtypes = [c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+            self.app_svc._AXUIElementGetWindow.restype = c_int32
+            self._ax_get_window = self.app_svc._AXUIElementGetWindow
+        except Exception:
+            self._ax_get_window = None
+
+        self.skylight: Optional[ctypes.CDLL] = None
+        self._cgs_main_conn: Optional[Any] = None
+        self._cgs_copy_spaces_for_windows: Optional[Any] = None
+        self._cgs_copy_managed_display_spaces: Optional[Any] = None
+        self._cgs_get_current_space: Optional[Any] = None
+        self._cg_display_create_uuid: Optional[Any] = None
+        try:
+            sl = ctypes.CDLL("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight")
+            for sym_name in ("CGSMainConnectionID", "SLSMainConnectionID"):
+                if hasattr(sl, sym_name):
+                    fn = getattr(sl, sym_name)
+                    fn.argtypes = []
+                    fn.restype = c_int32
+                    self._cgs_main_conn = fn
+                    break
+            for sym_name in ("CGSCopySpacesForWindows", "SLSCopySpacesForWindows"):
+                if hasattr(sl, sym_name):
+                    fn = getattr(sl, sym_name)
+                    fn.argtypes = [c_int32, c_int32, c_void_p]
+                    fn.restype = c_void_p
+                    self._cgs_copy_spaces_for_windows = fn
+                    break
+            for sym_name in ("CGSCopyManagedDisplaySpaces", "SLSCopyManagedDisplaySpaces"):
+                if hasattr(sl, sym_name):
+                    fn = getattr(sl, sym_name)
+                    fn.argtypes = [c_int32]
+                    fn.restype = c_void_p
+                    self._cgs_copy_managed_display_spaces = fn
+                    break
+            if hasattr(sl, "CGSManagedDisplayGetCurrentSpace"):
+                fn_cur = sl.CGSManagedDisplayGetCurrentSpace
+                fn_cur.argtypes = [c_int32, c_void_p]
+                fn_cur.restype = ctypes.c_uint64
+                self._cgs_get_current_space = fn_cur
+            if hasattr(sl, "CGDisplayCreateUUIDFromDisplayID"):
+                fn_uuid = sl.CGDisplayCreateUUIDFromDisplayID
+                fn_uuid.argtypes = [ctypes.c_uint32]
+                fn_uuid.restype = c_void_p
+                self._cg_display_create_uuid = fn_uuid
+            self.skylight = sl
+        except Exception:
+            self.skylight = None
+
+        try:
+            self.cg.CGMainDisplayID.argtypes = []
+            self.cg.CGMainDisplayID.restype = ctypes.c_uint32
+        except Exception:
+            pass
+
+        self.cf.CFDictionaryGetTypeID.argtypes = []
+        self.cf.CFDictionaryGetTypeID.restype = ctypes.c_ulong
+        self.cf.CFDictionaryGetCount.argtypes = [c_void_p]
+        self.cf.CFDictionaryGetCount.restype = c_long
+        self.cf.CFDictionaryGetKeysAndValues.argtypes = [
+            c_void_p,
+            ctypes.POINTER(c_void_p),
+            ctypes.POINTER(c_void_p),
+        ]
+        self.cf.CFDictionaryGetKeysAndValues.restype = None
         self.cf.CFDictionaryGetValue.argtypes = [c_void_p, c_void_p]
         self.cf.CFDictionaryGetValue.restype = c_void_p
 
+        self.cf.CFNumberCreate.argtypes = [c_void_p, ctypes.c_int, c_void_p]
+        self.cf.CFNumberCreate.restype = c_void_p
         self.cf.CFNumberGetValue.argtypes = [c_void_p, ctypes.c_int, c_void_p]
         self.cf.CFNumberGetValue.restype = c_bool
+
+        self.cf.CFArrayCreate.argtypes = [
+            c_void_p,
+            ctypes.POINTER(c_void_p),
+            c_long,
+            c_void_p,
+        ]
+        self.cf.CFArrayCreate.restype = c_void_p
+        self._cf_type_array_callbacks: Optional[int] = None
+        try:
+            self._cf_type_array_callbacks = ctypes.addressof(
+                c_void_p.in_dll(self.cf, "kCFTypeArrayCallBacks")
+            )
+        except Exception:
+            self._cf_type_array_callbacks = None
+
+        try:
+            self.cf.CFUUIDCreateString.argtypes = [c_void_p, c_void_p]
+            self.cf.CFUUIDCreateString.restype = c_void_p
+        except Exception:
+            pass
 
         self.cf.CFDataGetTypeID.argtypes = []
         self.cf.CFDataGetTypeID.restype = ctypes.c_ulong
@@ -1570,6 +1747,7 @@ class _AXLib:
 
         self.str_tid = self.cf.CFStringGetTypeID()
         self.arr_tid = self.cf.CFArrayGetTypeID()
+        self.dict_tid = self.cf.CFDictionaryGetTypeID()
         self.bool_tid = self.cf.CFBooleanGetTypeID()
         self.num_tid = self.cf.CFNumberGetTypeID()
         self.data_tid = self.cf.CFDataGetTypeID()
@@ -1916,6 +2094,327 @@ class _AXLib:
             return 0
         return total
 
+    def _cf_to_py(self, ref: Optional[int], *, _depth: int = 0) -> Any:
+        """Convert nested CoreFoundation plist containers (String/Number/Boolean/Array/Dict) into Python values."""
+        if not ref or _depth > 8:
+            return None
+        tid = self.cf.CFGetTypeID(ref)
+        if tid == self.str_tid:
+            length = int(self.cf.CFStringGetLength(ref))
+            if length <= 0:
+                return ""
+            max_bytes = int(self.cf.CFStringGetMaximumSizeForEncoding(length, kCFStringEncodingUTF8)) + 1
+            buf = ctypes.create_string_buffer(max(64, max_bytes))
+            if self.cf.CFStringGetCString(ref, buf, len(buf), kCFStringEncodingUTF8):
+                return buf.value.decode("utf-8", errors="replace")
+            return ""
+        if tid == self.bool_tid:
+            return bool(self.cf.CFBooleanGetValue(ref))
+        if tid == self.num_tid:
+            val = ctypes.c_int64(0)
+            if self.cf.CFNumberGetValue(ref, 4, ctypes.byref(val)):
+                return int(val.value)
+            return 0
+        if tid == self.arr_tid:
+            cnt = int(self.cf.CFArrayGetCount(ref))
+            return [
+                self._cf_to_py(self.cf.CFArrayGetValueAtIndex(ref, idx), _depth=_depth + 1)
+                for idx in range(max(0, cnt))
+            ]
+        if tid == self.dict_tid:
+            cnt = int(self.cf.CFDictionaryGetCount(ref))
+            if cnt <= 0:
+                return {}
+            keys = (ctypes.c_void_p * cnt)()
+            vals = (ctypes.c_void_p * cnt)()
+            self.cf.CFDictionaryGetKeysAndValues(ref, keys, vals)
+            out: Dict[Any, Any] = {}
+            for idx in range(cnt):
+                k = self._cf_to_py(keys[idx], _depth=_depth + 1)
+                if k is not None:
+                    out[k] = self._cf_to_py(vals[idx], _depth=_depth + 1)
+            return out
+        return None
+
+    def window_id_for_element(self, win_ref: int) -> Optional[int]:
+        """
+        Resolve `CGWindowID` for an `AXWindow` element in O(1):
+          1. Query `AXWindowNumber` attribute via Accessibility;
+          2. Fall back to `ApplicationServices._AXUIElementGetWindow`.
+        """
+        if not win_ref:
+            return None
+        try:
+            wnum = self.attr_int(win_ref, "AXWindowNumber")
+            if wnum is not None and int(wnum) > 0:
+                return int(wnum)
+        except Exception:
+            pass
+        if self._ax_get_window is not None:
+            try:
+                wid = ctypes.c_uint32(0)
+                if int(self._ax_get_window(win_ref, ctypes.byref(wid))) == kAXErrorSuccess and wid.value > 0:
+                    return int(wid.value)
+            except Exception:
+                pass
+        return None
+
+    def _query_managed_display_spaces(self) -> Optional[List[Dict[str, Any]]]:
+        """Query SkyLight `CGSCopyManagedDisplaySpaces(conn)` and decode into Python dicts."""
+        if not self._has_windowserver_session():
+            return None
+        if self._cgs_main_conn is None or self._cgs_copy_managed_display_spaces is None:
+            return None
+        arr_ref = 0
+        try:
+            conn = int(self._cgs_main_conn())
+            if conn <= 0:
+                return None
+            arr_ref = int(self._cgs_copy_managed_display_spaces(conn) or 0)
+            if not arr_ref:
+                return None
+            parsed = self._cf_to_py(arr_ref)
+            if isinstance(parsed, list):
+                return [d for d in parsed if isinstance(d, dict)]
+            return None
+        except Exception:
+            return None
+        finally:
+            if arr_ref:
+                try:
+                    self.release(arr_ref)
+                except Exception:
+                    pass
+
+    def _query_active_space_ids_and_fullscreen(self) -> Tuple[Optional[set[int]], List[Dict[str, Any]]]:
+        """
+        Return `(active_space_ids, active_fullscreen_spaces)` across all managed displays.
+        `active_fullscreen_spaces` records displays currently showing a `type == 4` Fullscreen Space.
+        """
+        displays = self._query_managed_display_spaces()
+        active_ids: set[int] = set()
+        fullscreen_spaces: List[Dict[str, Any]] = []
+
+        if displays:
+            conn = int(self._cgs_main_conn()) if self._cgs_main_conn is not None else 0
+            for disp in displays:
+                cur_sid = 0
+                cur_obj = disp.get("Current Space")
+                if isinstance(cur_obj, dict):
+                    raw_id = cur_obj.get("id64") or cur_obj.get("ManagedSpaceID")
+                    if isinstance(raw_id, int) and raw_id > 0:
+                        cur_sid = int(raw_id)
+                disp_uuid = str(disp.get("Display Identifier") or "").strip()
+                if cur_sid <= 0 and conn > 0 and disp_uuid and self._cgs_get_current_space is not None:
+                    cf_uuid = self.make_cfstr(disp_uuid)
+                    if cf_uuid:
+                        try:
+                            cur_sid = int(self._cgs_get_current_space(conn, cf_uuid) or 0)
+                        finally:
+                            self.release(cf_uuid)
+                if cur_sid > 0:
+                    active_ids.add(cur_sid)
+                spaces_list = disp.get("Spaces")
+                if isinstance(spaces_list, list):
+                    for sp in spaces_list:
+                        if not isinstance(sp, dict):
+                            continue
+                        sid = sp.get("id64") or sp.get("ManagedSpaceID")
+                        sp_type = sp.get("type")
+                        if sp_type == 4 and isinstance(sid, int) and sid > 0 and (cur_sid <= 0 or sid == cur_sid):
+                            fullscreen_spaces.append(
+                                {
+                                    "space_id": int(sid),
+                                    "display_uuid": disp_uuid,
+                                    "pid": sp.get("pid"),
+                                    "owner": sp.get("owner"),
+                                }
+                            )
+            if active_ids:
+                return active_ids, fullscreen_spaces
+
+        # Fallback: main display UUID -> CGSManagedDisplayGetCurrentSpace
+        if (
+            self._has_windowserver_session()
+            and self._cgs_main_conn is not None
+            and self._cgs_get_current_space is not None
+            and self._cg_display_create_uuid is not None
+        ):
+            uuid_ref = 0
+            uuid_str_ref = 0
+            try:
+                conn = int(self._cgs_main_conn())
+                if conn > 0:
+                    main_did = int(self.cg.CGMainDisplayID())
+                    uuid_ref = int(self._cg_display_create_uuid(main_did) or 0)
+                    if uuid_ref:
+                        uuid_str_ref = int(self.cf.CFUUIDCreateString(None, uuid_ref) or 0)
+                        if uuid_str_ref:
+                            sid = int(self._cgs_get_current_space(conn, uuid_str_ref) or 0)
+                            if sid > 0:
+                                return {sid}, fullscreen_spaces
+            except Exception:
+                pass
+            finally:
+                if uuid_str_ref:
+                    self.release(uuid_str_ref)
+                if uuid_ref:
+                    self.release(uuid_ref)
+        return None, fullscreen_spaces
+
+    def is_window_on_current_space(self, window_id: int) -> Optional[bool]:
+        """
+        Pure in-process Space membership check via SkyLight `CGSCopySpacesForWindows(conn, 0x17, [window_id])`.
+        Passes mask `0x17` (`0x7 | 0x10`) so Fullscreen Spaces (`type == 4`) are included.
+        Returns `None` if SkyLight is unavailable or inconclusive so callers fall back to `cua-driver`.
+        """
+        wid_int = int(window_id or 0)
+        if wid_int <= 0 or not self._has_windowserver_session():
+            return None
+        if (
+            self._cgs_main_conn is None
+            or self._cgs_copy_spaces_for_windows is None
+            or self._cf_type_array_callbacks is None
+        ):
+            return None
+        active_spaces, _ = self._query_active_space_ids_and_fullscreen()
+        if not active_spaces:
+            return None
+        num_ref = 0
+        wids_arr = 0
+        spaces_ref = 0
+        try:
+            conn = int(self._cgs_main_conn())
+            if conn <= 0:
+                return None
+            c_wid = ctypes.c_int32(wid_int)
+            # kCFNumberSInt32Type = 3
+            num_ref = int(self.cf.CFNumberCreate(None, 3, ctypes.byref(c_wid)) or 0)
+            if not num_ref:
+                return None
+            items = (ctypes.c_void_p * 1)(num_ref)
+            wids_arr = int(self.cf.CFArrayCreate(None, items, 1, self._cf_type_array_callbacks) or 0)
+            if not wids_arr:
+                return None
+
+            window_spaces: List[int] = []
+            for mask in (0x17, 0x7):
+                spaces_ref = int(self._cgs_copy_spaces_for_windows(conn, mask, wids_arr) or 0)
+                if spaces_ref:
+                    try:
+                        parsed = self._cf_to_py(spaces_ref)
+                        if isinstance(parsed, list):
+                            window_spaces = [int(x) for x in parsed if isinstance(x, int) and x > 0]
+                    finally:
+                        self.release(spaces_ref)
+                        spaces_ref = 0
+                if window_spaces:
+                    break
+
+            if not window_spaces:
+                return None
+            return any(sid in active_spaces for sid in window_spaces)
+        except Exception:
+            return None
+        finally:
+            if spaces_ref:
+                self.release(spaces_ref)
+            if wids_arr:
+                self.release(wids_arr)
+            if num_ref:
+                self.release(num_ref)
+
+    def _copy_assertions_by_process_dict(self) -> Optional[Dict[Any, Any]]:
+        """Invoke public IOKit `IOPMCopyAssertionsByProcess` and safely release the returned `CFDictionary`."""
+        if self._iopm_copy_assertions_by_process is None:
+            return None
+        out_dict = ctypes.c_void_p()
+        try:
+            rc = int(self._iopm_copy_assertions_by_process(ctypes.byref(out_dict)))
+            if rc != 0 or not out_dict.value:
+                return None
+            parsed = self._cf_to_py(int(out_dict.value))
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None
+        finally:
+            if out_dict.value:
+                try:
+                    self.release(int(out_dict.value))
+                except Exception:
+                    pass
+
+    def is_display_sleep_prevented(self) -> Tuple[bool, Optional[str]]:
+        """
+        Inspect public IOKit `IOPMCopyAssertionsByProcess` (zero TCC, zero private API) for active
+        `PreventUserIdleDisplaySleep` or `NoDisplaySleepAssertion` assertions held by media/user apps
+        (excluding unrelated system background daemons).
+        """
+        try:
+            by_proc = self._copy_assertions_by_process_dict()
+            if not by_proc:
+                return False, None
+            my_pid = os.getpid()
+            for raw_pid, assertions in by_proc.items():
+                if not isinstance(assertions, list):
+                    continue
+                owner_pid = 0
+                try:
+                    owner_pid = int(raw_pid)
+                except Exception:
+                    owner_pid = 0
+                if owner_pid == my_pid:
+                    continue
+                for item in assertions:
+                    if not isinstance(item, dict):
+                        continue
+                    atype = str(item.get("AssertType") or item.get("AssertionType") or "").strip()
+                    true_type = str(item.get("AssertionTrueType") or "").strip()
+                    if atype not in _VIDEO_DISPLAY_ASSERTION_TYPES and true_type not in _VIDEO_DISPLAY_ASSERTION_TYPES:
+                        continue
+                    level = item.get("AssertLevel")
+                    if level is None:
+                        level = item.get("AssertionLevel")
+                    if isinstance(level, int) and level <= 0:
+                        continue
+                    proc_name = str(item.get("Process Name") or item.get("AssertProcessName") or "").strip()
+                    aname = str(item.get("AssertName") or item.get("AssertionName") or "").strip()
+                    on_behalf = item.get("AssertionOnBehalfOfPID") or item.get("CreatedForPID")
+                    proc_low = proc_name.lower()
+                    if proc_low in _SYSTEM_DISPLAY_ASSERTION_DAEMONS and not on_behalf:
+                        continue
+                    eff_type = atype if atype in _VIDEO_DISPLAY_ASSERTION_TYPES else true_type
+                    who = proc_name or (f"pid:{owner_pid}" if owner_pid > 0 else "unknown")
+                    detail = f"{who} ({eff_type}: {aname})" if aname else f"{who} ({eff_type})"
+                    return True, detail
+            return False, None
+        except Exception:
+            return False, None
+
+    def is_fullscreen_video_active(self) -> Tuple[bool, Optional[str]]:
+        """
+        Detect active fullscreen video playback preventing display sleep via public IOKit
+        `IOPMCopyAssertionsByProcess` cross-checked against active SkyLight `type == 4`
+        Fullscreen Spaces (so desktop apps holding `NoDisplaySleepAssertion` on a regular
+        Desktop Space do not false-positive; falls back to assertion-only if SkyLight is unavailable).
+        """
+        prevented, reason = self.is_display_sleep_prevented()
+        if not prevented:
+            return False, None
+        try:
+            active_spaces, fs_spaces = self._query_active_space_ids_and_fullscreen()
+            if fs_spaces:
+                owners = [str(s.get("owner") or s.get("pid") or "").strip() for s in fs_spaces]
+                owners = [o for o in owners if o]
+                fs_tag = f"fullscreen_space={','.join(owners)}" if owners else "fullscreen_space=type4"
+                return True, f"{reason} [{fs_tag}]" if reason else fs_tag
+            if active_spaces:
+                # SkyLight topology succeeded and confirmed no display is in an active type==4 Fullscreen Space.
+                return False, None
+        except Exception:
+            pass
+        return True, reason
+
 
 def _ax_human_idle_seconds(ax: Any) -> float:
     fn = getattr(ax, "human_idle_seconds", None)
@@ -2091,25 +2590,38 @@ class _FocusGuard:
                 if new_front > 0 and new_front != self.gemini_pid and self._is_gemini_above_pid(new_front, wins):
                     new_app, new_win = self._capture_app_window(new_front, prefer_focused=True)
                     try:
-                        if new_win:
-                            self.ax.perform_action(new_win, "AXRaise")
                         self.ax.activate_pid(new_front)
+                        if new_win:
+                            set_bool_fn = getattr(self.ax, "set_bool_attr", None)
+                            if callable(set_bool_fn):
+                                try:
+                                    set_bool_fn(new_win, "AXMain", True)
+                                except Exception:
+                                    pass
+                            self.ax.perform_action(new_win, "AXRaise")
                     finally:
                         self.ax.release(new_win)
                         self.ax.release(new_app)
                 return False
 
-            # Restore non-frontmost windows that were strictly above Gemini (bottom-to-top, no activation).
+            # 1. Restore non-frontmost windows that were strictly above Gemini (bottom-to-top, no activation).
             for _, win_ref in reversed(self._above_windows):
                 try:
                     self.ax.perform_action(win_ref, "AXRaise")
                 except Exception:
                     pass
 
-            # Restore the user's frontmost window to z=0 and hand keyboard focus straight back.
-            if self._prior_win:
-                self.ax.perform_action(self._prior_win, "AXRaise")
+            # 2. Activate target app FIRST, then promote `_prior_win` (`AXMain = True` + `AXRaise`)
+            #    so multi-window apps never bring a sibling non-target window in front.
             self.ax.activate_pid(self.prior_front_pid)
+            if self._prior_win:
+                set_bool_fn = getattr(self.ax, "set_bool_attr", None)
+                if callable(set_bool_fn):
+                    try:
+                        set_bool_fn(self._prior_win, "AXMain", True)
+                    except Exception:
+                        pass
+                self.ax.perform_action(self._prior_win, "AXRaise")
             return True
         except Exception:
             return False
@@ -2348,6 +2860,39 @@ def is_trusted() -> bool:
         return ax.is_trusted()
     except Exception:
         return False
+
+
+def is_display_sleep_prevented() -> Tuple[bool, Optional[str]]:
+    """Module-level helper querying `_AXLib.is_display_sleep_prevented()` safely."""
+    ax = _get_ax()
+    if ax is None:
+        return False, None
+    try:
+        return ax.is_display_sleep_prevented()
+    except Exception:
+        return False, None
+
+
+def is_fullscreen_video_active() -> Tuple[bool, Optional[str]]:
+    """Module-level helper querying `_AXLib.is_fullscreen_video_active()` safely."""
+    ax = _get_ax()
+    if ax is None:
+        return False, None
+    try:
+        return ax.is_fullscreen_video_active()
+    except Exception:
+        return False, None
+
+
+def is_window_on_current_space(window_id: int) -> Optional[bool]:
+    """Module-level helper querying SkyLight `CGSCopySpacesForWindows(0x17)` in-process."""
+    ax = _get_ax()
+    if ax is None:
+        return None
+    try:
+        return ax.is_window_on_current_space(int(window_id))
+    except Exception:
+        return None
 
 
 def _release_all(ax: _AXLib, refs: Sequence[int]) -> None:
@@ -2749,6 +3294,7 @@ class NativeGeminiSession:
         self,
         pid: int,
         *,
+        window_id: Optional[int] = None,
         sidebar_toggle_ids: Tuple[str, ...],
         sidebar_toggle_labels: Tuple[str, ...],
         new_chat_labels: Tuple[str, ...],
@@ -2764,6 +3310,7 @@ class NativeGeminiSession:
         remove_btn_labels: Tuple[str, ...],
     ) -> None:
         self.pid = int(pid)
+        self.window_id: Optional[int] = int(window_id) if (window_id is not None and int(window_id) > 0) else None
         self.sidebar_toggle_ids = sidebar_toggle_ids
         self.sidebar_toggle_labels = sidebar_toggle_labels
         self.new_chat_labels = new_chat_labels
@@ -2801,41 +3348,54 @@ class NativeGeminiSession:
 
         chosen: Optional[int] = None
         try:
-            standard = [w for w in windows if ax.attr_str(w, "AXSubrole") == "AXStandardWindow"]
-            pool = standard or windows
-            # Prefer a window that actually hosts the Gemini chat controls (ignores Settings, open-panel, or popovers).
-            for w in pool:
-                if ax.attr_str(w, "AXIdentifier") == OPEN_PANEL_WINDOW_ID:
-                    continue
-                # Skip Settings window if open
-                settings_sf = _walk_find(
-                    ax,
-                    w,
-                    lambda e, r: ax.attr_str(e, "AXIdentifier") in SETTINGS_SEARCH_FIELD_IDS,
-                    max_depth=6,
-                )
-                if settings_sf:
-                    ax.release(settings_sf)
-                    continue
-                marker = _walk_find(
-                    ax,
-                    w,
-                    lambda e, r: _button_matches(
-                        ax,
-                        e,
-                        r,
-                        ids=self.sidebar_toggle_ids + self.task_mode_ids + self.ask_mode_ids,
-                        labels=self.sidebar_toggle_labels + self.new_chat_labels,
-                    )
-                    or r == "AXTextArea",
-                    max_depth=10,
-                )
-                if marker:
-                    ax.release(marker)
-                    chosen = w
-                    break
+            # O(1) exact CGWindowID match fast path when caller supplies `window_id`:
+            if self.window_id is not None:
+                wid_fn = getattr(ax, "window_id_for_element", None)
+                if callable(wid_fn):
+                    for w in windows:
+                        try:
+                            if wid_fn(w) == self.window_id:
+                                chosen = w
+                                break
+                        except Exception:
+                            continue
+
             if chosen is None:
-                chosen = pool[0]
+                standard = [w for w in windows if ax.attr_str(w, "AXSubrole") == "AXStandardWindow"]
+                pool = standard or windows
+                # Prefer a window that actually hosts the Gemini chat controls (ignores Settings, open-panel, or popovers).
+                for w in pool:
+                    if ax.attr_str(w, "AXIdentifier") == OPEN_PANEL_WINDOW_ID:
+                        continue
+                    # Skip Settings window if open
+                    settings_sf = _walk_find(
+                        ax,
+                        w,
+                        lambda e, r: ax.attr_str(e, "AXIdentifier") in SETTINGS_SEARCH_FIELD_IDS,
+                        max_depth=6,
+                    )
+                    if settings_sf:
+                        ax.release(settings_sf)
+                        continue
+                    marker = _walk_find(
+                        ax,
+                        w,
+                        lambda e, r: _button_matches(
+                            ax,
+                            e,
+                            r,
+                            ids=self.sidebar_toggle_ids + self.task_mode_ids + self.ask_mode_ids,
+                            labels=self.sidebar_toggle_labels + self.new_chat_labels,
+                        )
+                        or r == "AXTextArea",
+                        max_depth=10,
+                    )
+                    if marker:
+                        ax.release(marker)
+                        chosen = w
+                        break
+                if chosen is None:
+                    chosen = pool[0]
             ax.retain(chosen)
         finally:
             _release_all(ax, windows)

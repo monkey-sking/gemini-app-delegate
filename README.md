@@ -22,7 +22,10 @@ No OAuth token extraction. No cookie scraping. No private API reverse engineerin
   - **Cross-Process In-Flight Registry (`in_flight.json`)**: Tracks every active delegated job across processes (lazily pruned on completion sentinel or after 2h) and merges with UI sidebar checks to block account switches (`ACCOUNT_SWITCH_BLOCKED_BY_ACTIVE_TASK`) even during the gap before `Gemini.app`'s sidebar renders `"in progress"`.
   - **One-Shot Multi-Account Init (`accounts init --scan`)**: Scans all signed-in accounts, classifies badge-free footer pills as `free` (`vision_ocr_no_badge`), enables `auto_switch: true`, and pins discovered tiers in `~/.config/gemini-app-delegate/accounts.json`.
   - **Optional `peer-bus` Broadcasts**: When `peer-bus` is on `PATH` and active in the workspace, broadcasts non-blocking `[FYI|NO_REPLY]` notices on account switches, quota cooldowns, and failovers.
-  - **Cross-Space Menu Fallback & Safe Thread Reuse (`--reuse-conversation <cid|auto>`)**: Expands `AXMenu` lookup across `AXApplication` windows/children, degrades native `FOLDER_MENU_EMPTY` to `cua-driver`, and falls back to a verified idle same-workdir Task thread (checking idle state, mounted folder chip, and non-conflicting window/row title) to bypass `NSMenu` issues off-Space.
+  - **3-Layer Fullscreen Video & Cross-Space Zero-Interruption Dispatch (`display on|off|status` + `--virtual-display off|auto|persistent`)**:
+    1. **Layer 1 — All-Layer Popup Scan & Concurrent Async `NSMenu` Polling**: Queries `cua-driver list_windows({"pid": pid})` to capture layer-101 (`NSPopUpMenuWindowLevel`) standalone `NSMenu` popup windows while polling concurrently alongside an async background `AXPress` (reading items immediately without waiting for AppKit `NSEventTrackingRunLoopMode` `-25204` timeout, plus transient `user_busy` backoff retry).
+    2. **Layer 2 — Parent-Mount & History-Enriched Zero-Menu Thread Reuse (`--reuse-conversation <cid|auto>`)**: When macOS WindowServer suppresses off-Space `NSMenu` instantiation (`FOLDER_MENU_EMPTY`), automatically matches idle Task threads whose `workdir` or narrowest-first `mounted_folders` already cover `--workdir` (enriched from recent job history with sibling-project title anti-cross-contamination guards).
+    3. **Layer 3 — Background Virtual Display Workspace & Rescue (`cua-driver agent_display` / `CGVirtualDisplay`)**: Run `gemini-app-delegate display on` once before fullscreen video (with automatic 180s TTL keepalive, non-mirrored `(0, 0)` safety check, and `display off` window restoration), or opt into `--virtual-display auto|persistent` (`accounts config --virtual-display` / `GEMINI_DELEGATE_VIRTUAL_DISPLAY`, default `off` for strict zero-flicker).
 - **Workdir-Aware Routing, Cooldown-Free Folder Failover & Atomic Dual-Ledger Sync**:
   - Within the same subscription tier, `rank_accounts()` prefers accounts that already authorize `--workdir` (`True > unknown > False`) and prepares handoff artifacts inside `dispatch.lock` using the selected target account's folder cache.
   - When a Task Mode account lacks `--workdir`: `--auto-authorize-folder` authorizes it in place and retries on the highest-tier account; otherwise `dispatch_task` fails over to the next eligible account **without** falsely putting the skipped account into quota cooldown.
@@ -129,12 +132,18 @@ This scans every signed-in account when idle (`Ultra` / `Pro` / `Plus` / `Free` 
 ## CLI Quick Start
 
 ```bash
-# 0. One-shot multi-account setup & pure-AX Connected Folder authorization
+# 0. One-shot multi-account setup, pure-AX folder auth & optional Fullscreen Video virtual display
 gemini-app-delegate accounts init --scan
 gemini-app-delegate folders add ~/dev/my-app
 gemini-app-delegate accounts switch user-a@example.com
 gemini-app-delegate accounts set-tier user-a@example.com ultra --priority 1
-gemini-app-delegate accounts config --quota-threshold 95 --auto-switch on --auto-authorize-folders off --lazy-quota on
+gemini-app-delegate accounts config --quota-threshold 95 --auto-switch on --auto-authorize-folders off --lazy-quota on --virtual-display off
+
+# Optional: park Gemini.app on a persistent background virtual display before watching Fullscreen Video
+gemini-app-delegate display on
+gemini-app-delegate display status
+# Restore Gemini.app to your main display when done:
+gemini-app-delegate display off
 
 # 1. Task Mode + workdir-aware Ultra > Pro > Plus > Free routing + readable sidebar title + auto folder auth
 gemini-app-delegate run \
@@ -185,14 +194,15 @@ gemini-app-delegate jobs
 
 ## MCP Integration (Claude Code / Codex / Antigravity / Cursor)
 
-`gemini-app-delegate --mcp` exposes **11 MCP tools**:
-- `gemini_app_doctor` — diagnose `cua-driver`, `Gemini.app` window, native AX fast path, accounts state, and folder cache
+`gemini-app-delegate --mcp` exposes **12 MCP tools**:
+- `gemini_app_doctor` — diagnose `cua-driver`, `Gemini.app` window, native AX fast path, accounts state, virtual display mode, and folder cache
 - `gemini_app_folders` — list pre-authorized Connected Folders and match a `workdir`
 - `gemini_app_add_folder` — programmatically authorize a local directory in `Gemini.app` Connected Folders via pure-AX `NSOpenPanel` (`path`, `allow_home`, `account`)
 - `gemini_app_models` — inspect available models (`enabled`, `quota_reached`) and Thinking level support (`mode`: `"ask"` | `"task"`)
-- `gemini_app_accounts` — `list`, `quota`, `scan`, `init`, `set_tier`, and `config` across signed-in accounts
+- `gemini_app_accounts` — `list`, `quota`, `scan`, `init`, `set_tier`, and `config` across signed-in accounts (including `virtual_display_mode`)
+- `gemini_app_display` — manage a persistent background `CGVirtualDisplay` workspace (`action`: `"on"` | `"status"` | `"off"`, `width`, `height`, `name`) so `Gemini.app` stays `on_current_space: true` during Fullscreen Video
 - `gemini_app_switch_account` — safely switch active `Gemini.app` account (guarded by `in_flight.json` + UI Active-Task Safety Lock)
-- `gemini_app_delegate` — dispatch `task`, `ask`, or `deep-research` jobs (`mode`, `model`, `thinking`, `title`, `account`, `quota_threshold`, `force_switch`, `failover`, `auto_authorize_folder`, `reuse_conversation`, `max_concurrent`, `auto_confirm`, `plan_confirm_timeout`)
+- `gemini_app_delegate` — dispatch `task`, `ask`, or `deep-research` jobs (`mode`, `model`, `thinking`, `title`, `account`, `quota_threshold`, `force_switch`, `failover`, `auto_authorize_folder`, `reuse_conversation`, `max_concurrent`, `virtual_display`, `auto_confirm`, `plan_confirm_timeout`)
 - `gemini_app_status`, `gemini_app_wait`, `gemini_app_read_result`, `gemini_app_jobs`
 
 Add to your MCP config (`claude_desktop_config.json`, `.mcp.json`, `~/.codex/config.toml`, Cursor MCP settings, or Antigravity `mcp_config.json`):

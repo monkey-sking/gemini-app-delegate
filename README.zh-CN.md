@@ -22,7 +22,10 @@
   - **跨进程在途任务账本（`in_flight.json`）**：跨会话实时登记已派发任务（检测到完成标记或超过 2 小时自动清理），与侧边栏 `"进行中"` / `stop_button` 联合判定，堵住任务刚提交、侧边栏尚未刷出 `"进行中"` 标签前被另一会话误切号重启的窗口期（`ACCOUNT_SWITCH_BLOCKED_BY_ACTIVE_TASK`）。
   - **一条命令完成多账号固化初始化（`accounts init --scan`）**：空闲时一键扫描所有已登录账号（新增左下角无徽标胶囊自动识别为 `free` / `vision_ocr_no_badge`），自动开启 `auto_switch: true` 并将已识别等级固化写入 `~/.config/gemini-app-delegate/accounts.json`，让多会话共享确定性等级表。
   - **可选 `peer-bus` 协同广播**：当环境安装且工作区启用 `peer-bus` 时，切号、配额冷却与故障转移会自动发送 `[FYI|NO_REPLY]` 非阻塞通知。
-  - **跨 Space 菜单兜底与安全线程复用（`--reuse-conversation <cid|auto>`）**：扩大 `AXMenu` 查找至 `AXApplication` 顶层窗口与子节点，原生 `FOLDER_MENU_EMPTY` 自动降级到 `cua-driver`，并在必要时回退到已校验空闲、已挂载目标目录且标题无冲突的同目录任务线程，彻底绕开非当前 Space 的 `NSMenu` 渲染缺陷。
+  - **全屏看视频 / 跨 Space 无打扰派发三层架构（`display on|off|status` + `--virtual-display off|auto|persistent`）**：
+    1. **Layer 1 — 全图层独立弹窗扫描与并发异步 `NSMenu` 轮询**：通过 `cua-driver list_windows({"pid": pid})` 扫描全部图层（优先命中 `layer=101` `NSPopUpMenuWindowLevel` 独立菜单窗），并在后台线程发起异步 `AXPress` 的同时主线程高频并发轮询菜单项，无需苦等 AppKit `NSEventTrackingRunLoopMode` 的 `-25204` 阻塞返回（内置瞬时 `user_busy` 自动退避重试）。
+    2. **Layer 2 — 父目录挂载匹配与历史增强零菜单线程复用（`--reuse-conversation <cid|auto>`）**：当 macOS WindowServer 在全屏视频 Space 彻底抑制后台 Space 实例化 `NSMenu`（`FOLDER_MENU_EMPTY`）时，自动从最近任务历史补全 `mounted_folders`，按“精确同目录 → 最窄已挂载父目录优先”匹配空闲线程并执行兄弟项目标题防串台校验，零菜单完成派发。
+    3. **Layer 3 — 后台虚拟扩展屏常驻与按需救援（`cua-driver agent_display` / `CGVirtualDisplay`）**：看全屏视频前执行一次 `gemini-app-delegate display on`（内置 180 秒 TTL 自动保活、`(0, 0)` 镜像屏安全熔断与 `display off` 原坐标归位），让 `Gemini.app` 在独立虚拟屏拥有常驻活跃 Space（`on_current_space: true`）；或按需开启 `--virtual-display auto|persistent`（支持 `accounts config --virtual-display` 与 `GEMINI_DELEGATE_VIRTUAL_DISPLAY`，默认 `off` 确保零闪屏）。
 - **目录感知路由、免误伤冷却的目录故障转移与双账本原子同步**：
   - 同等级账号间，`rank_accounts()` 自动优先选择已授权当前 `--workdir` 的账号（`True > unknown > False`），并在 `dispatch.lock` 锁内基于最终目标账号生成交接目录。
   - 任务模式下遇到账号未授权 `--workdir` 时：若开启 `--auto-authorize-folder`（或 `auto_authorize_folders: true`），直接在当前高等级账号原地完成纯 AX 授权并重试；否则自动切往下一个已授权账号，且**绝不会把前一个账号误标为配额耗尽冷却**。
@@ -95,7 +98,12 @@ gemini-app-delegate accounts init --scan
 gemini-app-delegate folders add ~/dev/my-app
 gemini-app-delegate accounts switch user-a@example.com
 gemini-app-delegate accounts set-tier user-a@example.com ultra --priority 1
-gemini-app-delegate accounts config --quota-threshold 95 --auto-switch on --auto-authorize-folders off --lazy-quota on
+gemini-app-delegate accounts config --quota-threshold 95 --auto-switch on --auto-authorize-folders off --lazy-quota on --virtual-display off
+
+# 可选：全屏看视频前一键开启零打扰后台虚拟屏（结束后 display off 自动归位主屏）
+gemini-app-delegate display on
+gemini-app-delegate display status
+gemini-app-delegate display off
 
 # 1. 任务模式 + 目录感知 Ultra > Pro > Plus > Free 自动路由 + 可读侧边栏标题 + 缺目录自动纯 AX 授权
 gemini-app-delegate run \
@@ -137,14 +145,15 @@ gemini-app-delegate jobs
 
 ## 接入 MCP（Claude Code / Codex / Antigravity / Cursor）
 
-`gemini-app-delegate --mcp` 暴露 **11 个 MCP 工具**：
-- `gemini_app_doctor` — 检查 `cua-driver`、`Gemini.app` 窗口、原生 AX 极速通道、账号状态及目录缓存
+`gemini-app-delegate --mcp` 暴露 **12 个 MCP 工具**：
+- `gemini_app_doctor` — 检查 `cua-driver`、`Gemini.app` 窗口、原生 AX 极速通道、账号状态、虚拟屏策略及目录缓存
 - `gemini_app_folders` — 查看已预授权关联文件夹并测试 `workdir` 最小权限匹配
 - `gemini_app_add_folder` — 通过纯 AX `NSOpenPanel` 自动在 `Gemini.app` 中添加关联文件夹（`path`、`allow_home`、`account`）
 - `gemini_app_models` — 查看 `ask` 或 `task` 模式下的可用模型（含 `enabled` / `quota_reached` 状态）与思考等级选项
-- `gemini_app_accounts` — 多账号 `list`、`quota`、`scan`、`init`、`set_tier` 与 `config`
+- `gemini_app_accounts` — 多账号 `list`、`quota`、`scan`、`init`、`set_tier` 与 `config`（含 `virtual_display_mode`）
+- `gemini_app_display` — 管理后台 `CGVirtualDisplay` 虚拟扩展屏（`action`: `"on"` | `"status"` | `"off"`、`width`、`height`、`name`），全屏看视频时保持 `Gemini.app` 拥有独立活跃 Space
 - `gemini_app_switch_account` — 安全切换 `Gemini.app` 当前登录账号（带 `in_flight.json` + UI 在途任务安全锁）
-- `gemini_app_delegate` — 后台派发 `task` / `ask` / `deep-research` 任务（支持 `title`、`account`、`auto_authorize_folder`、`reuse_conversation`、`max_concurrent`、`quota_threshold`、`force_switch`、`failover`、`mode`、`model`、`thinking`）
+- `gemini_app_delegate` — 后台派发 `task` / `ask` / `deep-research` 任务（支持 `title`、`account`、`auto_authorize_folder`、`reuse_conversation`、`max_concurrent`、`virtual_display`、`quota_threshold`、`force_switch`、`failover`、`mode`、`model`、`thinking`）
 - `gemini_app_status`、`gemini_app_wait`、`gemini_app_read_result`、`gemini_app_jobs`
 
 ```json

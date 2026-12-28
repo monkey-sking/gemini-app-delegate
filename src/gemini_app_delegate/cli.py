@@ -39,16 +39,19 @@ import fcntl
 import json
 import os
 import queue
+import atexit
 import re
 import secrets
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from . import __version__, native_ax
 
@@ -65,6 +68,7 @@ SWITCH_LEASE_FILE = CACHE_DIR / "switch.lease"
 SWITCH_LEASE_TTL_SEC = 35.0
 IN_FLIGHT_FILE = CACHE_DIR / "in_flight.json"
 IN_FLIGHT_STALE_SEC = 7200
+VIRTUAL_DISPLAY_STATE_FILE = CACHE_DIR / "virtual_display.json"
 FOLDERS_CACHE_TTL_SEC = 600
 QUOTA_CACHE_TTL_SEC = 300
 QUOTA_MID_WATER_TTL_SEC = 900
@@ -76,8 +80,26 @@ DEFAULT_MAX_CONCURRENT_TASKS = 15  # Google Help: up to 15 concurrent running Ge
 DEFAULT_COOLDOWN_FALLBACK_SEC = 3600
 MENU_READ_MAX_ELEMENTS = 1500
 MENU_READ_FALLBACK_MAX_ELEMENTS = 2000
+SIDEBAR_READ_MAX_ELEMENTS = 1600
+SIDEBAR_READ_FALLBACK_MAX_ELEMENTS = 2400
+REUSE_HISTORY_SCAN_LIMIT = 80
+CUA_USER_BUSY_MAX_RETRIES = 2
+CUA_USER_BUSY_RETRY_DELAY_SEC = 0.35
+DEFAULT_AGENT_DISPLAY_SESSION = "gemini-agent-display"
+DEFAULT_AGENT_DISPLAY_WIDTH = 1440
+DEFAULT_AGENT_DISPLAY_HEIGHT = 900
+DEFAULT_AGENT_DISPLAY_NAME = "Gemini Agent Display"
+AGENT_DISPLAY_KEEPALIVE_INTERVAL_SEC = 180.0
+VALID_VIRTUAL_DISPLAY_MODES = ("off", "auto", "persistent")
+DEFAULT_VIRTUAL_DISPLAY_MODE = "off"
 INLINE_CONTEXT_BUDGET_CHARS = 48_000
 GEMINI_APP_BUNDLE = Path("/Applications/Gemini.app")
+GEMINI_APP_BUNDLE_ID = "com.google.GeminiMacOS"
+APP_LEASE_SOCKET_ENV = "GEMINI_DELEGATE_APP_LEASE_SOCKET"
+APP_LEASE_DEFAULT_REL_PARTS = ("Library", "Application Support", "Aion", "ipc", "ai-protection.sock")
+APP_LEASE_DEFAULT_SECONDS = 1800
+APP_LEASE_RENEW_INTERVAL_SEC = 900.0
+APP_LEASE_SOCKET_TIMEOUT_SEC = 0.5
 SENTINEL_PREFIX = "<!-- GEMINI_DELEGATE_DONE:"
 SENTINEL_SUFFIX = " -->"
 
@@ -90,6 +112,7 @@ _DEFAULT_LOCK_FILE = LOCK_FILE
 _DEFAULT_FOLDERS_CACHE_FILE = FOLDERS_CACHE_FILE
 _DEFAULT_SWITCH_LEASE_FILE = SWITCH_LEASE_FILE
 _DEFAULT_IN_FLIGHT_FILE = IN_FLIGHT_FILE
+_DEFAULT_VIRTUAL_DISPLAY_STATE_FILE = VIRTUAL_DISPLAY_STATE_FILE
 
 
 def _resolve_accounts_config_file() -> Path:
@@ -146,6 +169,14 @@ def _resolve_in_flight_file() -> Path:
     if CACHE_DIR != _DEFAULT_CACHE_DIR:
         return CACHE_DIR / "in_flight.json"
     return IN_FLIGHT_FILE
+
+
+def _resolve_virtual_display_state_file() -> Path:
+    if VIRTUAL_DISPLAY_STATE_FILE != _DEFAULT_VIRTUAL_DISPLAY_STATE_FILE:
+        return VIRTUAL_DISPLAY_STATE_FILE
+    if CACHE_DIR != _DEFAULT_CACHE_DIR:
+        return CACHE_DIR / "virtual_display.json"
+    return VIRTUAL_DISPLAY_STATE_FILE
 
 
 def _maybe_emit_peer_bus_event(summary: str, *, workdir: Optional[Path] = None) -> bool:
@@ -254,12 +285,38 @@ def validate_quota_threshold(quota_threshold: Optional[int]) -> int:
     return val
 
 
+def validate_virtual_display_mode(mode: Optional[str]) -> str:
+    if mode is None:
+        return DEFAULT_VIRTUAL_DISPLAY_MODE
+    norm = str(mode).strip().lower()
+    if norm not in VALID_VIRTUAL_DISPLAY_MODES:
+        raise DelegateError(
+            f"Invalid virtual display mode '{mode}'. Choose from: {', '.join(VALID_VIRTUAL_DISPLAY_MODES)}.",
+            code="INVALID_VIRTUAL_DISPLAY_MODE",
+            details={"virtual_display_mode": mode, "valid_modes": list(VALID_VIRTUAL_DISPLAY_MODES)},
+        )
+    return norm
+
+
+def _resolve_virtual_display_mode(explicit: Optional[str], config: Dict[str, Any]) -> str:
+    if explicit is not None:
+        return validate_virtual_display_mode(explicit)
+    env_raw = os.environ.get("GEMINI_DELEGATE_VIRTUAL_DISPLAY", "").strip()
+    if env_raw:
+        return validate_virtual_display_mode(env_raw)
+    cfg_raw = config.get("virtual_display_mode")
+    if cfg_raw is not None:
+        return validate_virtual_display_mode(str(cfg_raw))
+    return DEFAULT_VIRTUAL_DISPLAY_MODE
+
+
 def validate_mode_options(
     *,
     mode: str,
     direct_edit: bool = False,
     thinking: Optional[str] = None,
     quota_threshold: Optional[int] = None,
+    virtual_display: Optional[str] = None,
 ) -> None:
     """Fail fast on unsupported mode/option combinations before touching Gemini.app UI."""
     if mode not in VALID_MODES:
@@ -292,6 +349,8 @@ def validate_mode_options(
             )
     if quota_threshold is not None:
         validate_quota_threshold(quota_threshold)
+    if virtual_display is not None:
+        validate_virtual_display_mode(virtual_display)
 
 
 def validate_max_concurrent(max_concurrent: Optional[int]) -> int:
@@ -899,6 +958,7 @@ def _default_accounts_config() -> Dict[str, Any]:
         "prefer_highest_tier_when_idle": True,
         "lazy_quota_check": True,
         "max_concurrent_tasks": DEFAULT_MAX_CONCURRENT_TASKS,
+        "virtual_display_mode": DEFAULT_VIRTUAL_DISPLAY_MODE,
         "accounts": {},
     }
 
@@ -920,6 +980,7 @@ def load_accounts_config(path: Optional[Path] = None) -> Dict[str, Any]:
             "prefer_highest_tier_when_idle",
             "lazy_quota_check",
             "max_concurrent_tasks",
+            "virtual_display_mode",
         ):
             if k in raw:
                 base[k] = raw[k]
@@ -931,6 +992,10 @@ def load_accounts_config(path: Optional[Path] = None) -> Dict[str, Any]:
             )
         except Exception:
             base["max_concurrent_tasks"] = DEFAULT_MAX_CONCURRENT_TASKS
+        raw_vdm = str(base.get("virtual_display_mode") or DEFAULT_VIRTUAL_DISPLAY_MODE).strip().lower()
+        base["virtual_display_mode"] = (
+            raw_vdm if raw_vdm in VALID_VIRTUAL_DISPLAY_MODES else DEFAULT_VIRTUAL_DISPLAY_MODE
+        )
         accts_raw = raw.get("accounts")
         if isinstance(accts_raw, dict):
             norm_accts: Dict[str, Dict[str, Any]] = {}
@@ -1562,12 +1627,62 @@ def choose_account_for_dispatch(
 # ---------------------------------------------------------------------------
 
 
+def _is_cua_user_busy_payload(res: Any) -> bool:
+    if not isinstance(res, dict):
+        return False
+    code = str(res.get("code") or res.get("status") or "").strip().lower()
+    if code == "user_busy":
+        return True
+    err_obj = res.get("error")
+    if isinstance(err_obj, dict) and str(err_obj.get("code") or "").strip().lower() == "user_busy":
+        return True
+    if isinstance(err_obj, str) and "user_busy" in err_obj.lower():
+        return True
+    return False
+
+
+def _is_cua_user_busy_error(exc: BaseException) -> bool:
+    if isinstance(exc, DelegateError):
+        if exc.code == "CUA_USER_BUSY":
+            return True
+        det = exc.details or {}
+        if "user_busy" in str(det.get("stderr") or "").lower() or "user_busy" in str(det.get("stdout") or "").lower():
+            return True
+    return "user_busy" in str(exc).lower()
+
+
 class CuaClient:
     def __init__(self, binary: Optional[str] = None, session: Optional[str] = None):
         self.binary = resolve_cua_driver_bin(binary)
         self.session = session or f"gemini-delegate-{os.getpid()}-{secrets.token_hex(3)}"
+        self._preserve_session = self.session == DEFAULT_AGENT_DISPLAY_SESSION
         self._cursor_disabled = False
         self._supports_post_action_wait = True
+        self._pending_menu_click_threads: List[threading.Thread] = []
+        self._pending_lock = threading.Lock()
+
+    def register_pending_menu_click(self, thread: threading.Thread) -> None:
+        with self._pending_lock:
+            self._pending_menu_click_threads = [
+                t for t in self._pending_menu_click_threads if t.is_alive()
+            ]
+            self._pending_menu_click_threads.append(thread)
+
+    def cleanup_pending_menu_clicks(self, *, timeout: float = 0.25) -> int:
+        with self._pending_lock:
+            threads = list(self._pending_menu_click_threads)
+        joined = 0
+        remaining: List[threading.Thread] = []
+        for t in threads:
+            if t.is_alive():
+                t.join(timeout=max(0.0, float(timeout)))
+            if t.is_alive():
+                remaining.append(t)
+            else:
+                joined += 1
+        with self._pending_lock:
+            self._pending_menu_click_threads = [t for t in remaining if t.is_alive()]
+        return joined
 
     def _require_binary(self) -> str:
         if not self.binary:
@@ -1612,12 +1727,94 @@ class CuaClient:
             pass
         self._cursor_disabled = True
 
-    def end_session(self) -> None:
-        """Best-effort cleanup of the cua-driver lifecycle session."""
+    def end_session(self, *, force: bool = False) -> None:
+        """Best-effort cleanup of the cua-driver lifecycle session (preserves named virtual-display session unless forced)."""
+        self.cleanup_pending_menu_clicks(timeout=0.15)
+        if self._preserve_session and not force:
+            return
         try:
             self.call("end_session", {}, timeout=5.0)
         except Exception:
             pass
+
+    def list_agent_displays(self, *, session: Optional[str] = None) -> List[Dict[str, Any]]:
+        payload: Dict[str, Any] = {"action": "list"}
+        if session:
+            payload["session"] = session
+        res = self.call("agent_display", payload, timeout=10.0)
+        if isinstance(res, dict):
+            if isinstance(res.get("displays"), list):
+                return [dict(d) for d in res["displays"] if isinstance(d, dict)]
+            if "display_id" in res:
+                return [dict(res)]
+        if isinstance(res, list):
+            return [dict(d) for d in res if isinstance(d, dict)]
+        return []
+
+    def create_agent_display(
+        self,
+        width: int = DEFAULT_AGENT_DISPLAY_WIDTH,
+        height: int = DEFAULT_AGENT_DISPLAY_HEIGHT,
+        name: str = DEFAULT_AGENT_DISPLAY_NAME,
+        *,
+        session: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "action": "create",
+            "width": int(width),
+            "height": int(height),
+            "name": str(name),
+        }
+        if session:
+            payload["session"] = session
+        res = self.call("agent_display", payload, timeout=15.0)
+        if isinstance(res, dict):
+            inner = res.get("display") if isinstance(res.get("display"), dict) else res
+            if "display_id" in inner:
+                return dict(inner)
+        raise DelegateError(
+            f"Unexpected agent_display create response: {str(res)[:300]}",
+            code="VIRTUAL_DISPLAY_CREATE_FAILED",
+            details={"response": res},
+        )
+
+    def remove_agent_display(self, display_id: int, *, session: Optional[str] = None) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "action": "remove",
+            "display_id": int(display_id),
+        }
+        if session:
+            payload["session"] = session
+        res = self.call("agent_display", payload, timeout=10.0)
+        return dict(res) if isinstance(res, dict) else {"ok": True}
+
+    def set_window_frame(
+        self,
+        pid: int,
+        window_id: int,
+        x: float,
+        y: float,
+        width: float,
+        height: float,
+        *,
+        session: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        def _num(v: float) -> Any:
+            fv = float(v)
+            return int(round(fv)) if fv.is_integer() else round(fv, 2)
+
+        payload: Dict[str, Any] = {
+            "pid": int(pid),
+            "window_id": int(window_id),
+            "x": _num(x),
+            "y": _num(y),
+            "width": _num(max(1.0, float(width))),
+            "height": _num(max(1.0, float(height))),
+        }
+        if session:
+            payload["session"] = session
+        res = self.call("set_window_frame", payload, timeout=12.0)
+        return dict(res) if isinstance(res, dict) else {"ok": True}
 
     def find_gemini_window(self) -> Tuple[int, int, Dict[str, Any]]:
         res = self.call("list_windows", {"app": "Gemini"})
@@ -1627,8 +1824,10 @@ class CuaClient:
                 "Gemini.app window not found. Open /Applications/Gemini.app so its main window exists.",
                 code="GEMINI_WINDOW_NOT_FOUND",
             )
-        layer0 = [w for w in windows if w.get("layer", 0) == 0]
-        pool = layer0 or windows
+        non_indicator = [w for w in windows if w.get("kind") != "window_sharing_indicator"]
+        candidates = non_indicator or windows
+        layer0 = [w for w in candidates if w.get("layer", 0) == 0]
+        pool = layer0 or candidates
         pool.sort(
             key=lambda w: float((w.get("bounds") or {}).get("w", 0)) * float((w.get("bounds") or {}).get("h", 0)),
             reverse=True,
@@ -1720,6 +1919,8 @@ class CuaClient:
         action: Optional[str] = None,
         allow_ax_25204: bool = False,
         post_action_wait: Optional[str] = "none",
+        user_busy_retries: int = CUA_USER_BUSY_MAX_RETRIES,
+        user_busy_retry_delay: float = CUA_USER_BUSY_RETRY_DELAY_SEC,
     ) -> Any:
         args: Dict[str, Any] = {
             "pid": pid,
@@ -1729,12 +1930,35 @@ class CuaClient:
         }
         if action:
             args["action"] = action
-        try:
-            return self._call_with_optional_post_wait("click", args, post_action_wait=post_action_wait)
-        except DelegateError as exc:
-            if allow_ax_25204 and "-25204" in str(exc):
-                return {"warning": "ax_25204_ignored"}
-            raise
+        max_tries = max(0, int(user_busy_retries)) + 1
+        for try_idx in range(max_tries):
+            try:
+                res = self._call_with_optional_post_wait("click", args, post_action_wait=post_action_wait)
+                if _is_cua_user_busy_payload(res):
+                    if try_idx + 1 < max_tries:
+                        time.sleep(max(0.0, float(user_busy_retry_delay)))
+                        continue
+                    raise DelegateError(
+                        "cua-driver refused background click due to user_busy.",
+                        code="CUA_USER_BUSY",
+                        details={"response": res},
+                    )
+                return res
+            except DelegateError as exc:
+                if allow_ax_25204 and "-25204" in str(exc):
+                    return {"warning": "ax_25204_ignored"}
+                if _is_cua_user_busy_error(exc):
+                    if try_idx + 1 < max_tries:
+                        time.sleep(max(0.0, float(user_busy_retry_delay)))
+                        continue
+                    if exc.code != "CUA_USER_BUSY":
+                        raise DelegateError(
+                            str(exc),
+                            code="CUA_USER_BUSY",
+                            details=dict(exc.details or {}),
+                        ) from exc
+                raise
+        return {}
 
     def type_into(
         self,
@@ -2129,6 +2353,42 @@ def _clear_switch_lease() -> None:
         pass
 
 
+_CACHED_GEMINI_WINDOW: Optional[Tuple[int, int]] = None
+_CACHED_GEMINI_WINDOW_LOCK = threading.Lock()
+
+
+def _cache_gemini_window(pid: Optional[int], window_id: Optional[int]) -> None:
+    try:
+        p = int(pid or 0)
+        w = int(window_id or 0)
+    except Exception:
+        return
+    if p <= 0 or w <= 0:
+        return
+    global _CACHED_GEMINI_WINDOW
+    with _CACHED_GEMINI_WINDOW_LOCK:
+        _CACHED_GEMINI_WINDOW = (p, w)
+
+
+def _clear_cached_gemini_window() -> None:
+    global _CACHED_GEMINI_WINDOW
+    with _CACHED_GEMINI_WINDOW_LOCK:
+        _CACHED_GEMINI_WINDOW = None
+
+
+def _get_cached_gemini_window(meta: Optional[Dict[str, Any]] = None) -> Optional[Tuple[int, int]]:
+    if isinstance(meta, dict):
+        try:
+            mp = int(meta.get("gemini_pid") or meta.get("pid") or 0)
+            mw = int(meta.get("window_id") or 0)
+            if mp > 0 and mw > 0:
+                return (mp, mw)
+        except Exception:
+            pass
+    with _CACHED_GEMINI_WINDOW_LOCK:
+        return _CACHED_GEMINI_WINDOW
+
+
 def _find_gemini_window_waiting_lease(
     cua: CuaClient,
     *,
@@ -2144,10 +2404,13 @@ def _find_gemini_window_waiting_lease(
     saw_active_lease = _read_active_switch_lease() is not None
     while True:
         try:
-            return cua.find_gemini_window()
+            pid, wid, win_info = cua.find_gemini_window()
+            _cache_gemini_window(pid, wid)
+            return pid, wid, win_info
         except DelegateError as exc:
             if exc.code != "GEMINI_WINDOW_NOT_FOUND":
                 raise
+            _clear_cached_gemini_window()
             if _read_active_switch_lease() is not None:
                 saw_active_lease = True
             if saw_active_lease and time.monotonic() < deadline:
@@ -2182,6 +2445,231 @@ def _save_raw_in_flight_map(jobs_map: Dict[str, Dict[str, Any]]) -> Path:
     return inf_path
 
 
+class AppLeaseClient:
+    """
+    Optional pure-stdlib `socket.AF_UNIX` client for local App-Lease AutoQuit protection daemons.
+
+    Socket resolution order:
+      1. `GEMINI_DELEGATE_APP_LEASE_SOCKET`: if set to `'off'`/`'0'`/`'false'`/`'no'`, disabled;
+         if set to a non-empty path, uses that path when it exists.
+      2. Default `~/Library/Application Support/Aion/ipc/ai-protection.sock` when present.
+      3. Missing socket / connection failure / malformed reply / `not_entitled` degrades 100% silently.
+
+    Keeps authenticated per-`holderId` UNIX socket connections alive while a job is in flight inside
+    this process (since the server router releases a holder's lease upon socket EOF), and cleanly
+    issues `lease.end` before closing.
+    """
+
+    def __init__(
+        self,
+        socket_path: Optional[Union[str, Path]] = None,
+        *,
+        timeout_sec: float = APP_LEASE_SOCKET_TIMEOUT_SEC,
+        app_key: str = GEMINI_APP_BUNDLE_ID,
+        client_name: str = "gemini-app-delegate",
+    ) -> None:
+        self._explicit_socket_path = Path(socket_path).expanduser() if socket_path is not None else None
+        self.timeout_sec = max(0.05, float(timeout_sec))
+        self.app_key = app_key
+        self.client_name = client_name
+        self._lock = threading.Lock()
+        self._connections: Dict[str, Tuple[socket.socket, Path]] = {}
+
+    @staticmethod
+    def holder_id_for_job(job_id: str) -> str:
+        return f"gemini-app-delegate:{job_id}"
+
+    def resolve_socket_path(self) -> Optional[Path]:
+        if self._explicit_socket_path is not None:
+            return self._explicit_socket_path if self._explicit_socket_path.exists() else None
+        raw_env = os.environ.get(APP_LEASE_SOCKET_ENV)
+        if raw_env is not None:
+            trimmed = raw_env.strip()
+            if trimmed.lower() in ("", "0", "off", "false", "no", "none", "disable", "disabled"):
+                return None
+            cand = Path(trimmed).expanduser()
+            return cand if cand.exists() else None
+        default_sock = Path.home().joinpath(*APP_LEASE_DEFAULT_REL_PARTS)
+        return default_sock if default_sock.exists() else None
+
+    @staticmethod
+    def _send_ndjson(sock: socket.socket, payload: Dict[str, Any]) -> None:
+        line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+        sock.sendall(line)
+
+    @staticmethod
+    def _recv_ndjson(sock: socket.socket, *, max_bytes: int = 65536) -> Optional[Dict[str, Any]]:
+        buf = bytearray()
+        while len(buf) < max_bytes:
+            chunk = sock.recv(min(4096, max_bytes - len(buf)))
+            if not chunk:
+                return None
+            nl = chunk.find(b"\n")
+            if nl >= 0:
+                buf.extend(chunk[:nl])
+                raw_line = bytes(buf).decode("utf-8", errors="replace").strip()
+                if not raw_line:
+                    return None
+                obj = json.loads(raw_line)
+                return obj if isinstance(obj, dict) else None
+            buf.extend(chunk)
+        return None
+
+    def _drop_conn_unlocked(self, holder_id: str) -> None:
+        entry = self._connections.pop(holder_id, None)
+        if entry is not None:
+            try:
+                entry[0].close()
+            except Exception:
+                pass
+
+    def close_all(self) -> None:
+        with self._lock:
+            holders = list(self._connections.keys())
+            for hid in holders:
+                self._drop_conn_unlocked(hid)
+
+    def _connect_unix_socket(self, sock_path: Path) -> socket.socket:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(self.timeout_sec)
+            sock.connect(str(sock_path))
+            return sock
+        except Exception:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            raise
+
+    def _open_authenticated_unlocked(self, holder_id: str, sock_path: Path) -> Optional[socket.socket]:
+        existing = self._connections.get(holder_id)
+        if existing is not None:
+            if existing[1] == sock_path:
+                return existing[0]
+            self._drop_conn_unlocked(holder_id)
+        sock: Optional[socket.socket] = None
+        try:
+            sock = self._connect_unix_socket(sock_path)
+            sock.settimeout(self.timeout_sec)
+            hello = {
+                "action": "session.hello",
+                "protocolVersion": 1,
+                "holderId": holder_id,
+                "clientName": self.client_name,
+                "pid": int(os.getpid()),
+            }
+            self._send_ndjson(sock, hello)
+            ready = self._recv_ndjson(sock)
+            if not isinstance(ready, dict) or ready.get("action") != "session.ready":
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+                return None
+            self._connections[holder_id] = (sock, sock_path)
+            return sock
+        except Exception:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            return None
+
+    def _request(
+        self,
+        action: str,
+        job_id: str,
+        *,
+        lease_seconds: Optional[int] = None,
+        close_after: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        if not job_id or not hasattr(socket, "AF_UNIX"):
+            return None
+        try:
+            sock_path = self.resolve_socket_path()
+            if sock_path is None:
+                if close_after:
+                    with self._lock:
+                        self._drop_conn_unlocked(self.holder_id_for_job(job_id))
+                return None
+            holder_id = self.holder_id_for_job(job_id)
+            envelope: Dict[str, Any] = {
+                "action": action,
+                "requestId": secrets.token_hex(8),
+                "holderId": holder_id,
+                "appKey": self.app_key,
+            }
+            if lease_seconds is not None:
+                envelope["leaseSeconds"] = int(lease_seconds)
+
+            with self._lock:
+                for attempt in range(2):
+                    sock = self._open_authenticated_unlocked(holder_id, sock_path)
+                    if sock is None:
+                        return None
+                    try:
+                        sock.settimeout(self.timeout_sec)
+                        self._send_ndjson(sock, envelope)
+                        resp = self._recv_ndjson(sock)
+                        # Drain optional inbound close-check request cleanly if one was queued before reply
+                        if isinstance(resp, dict) and resp.get("action") == "lease.can_close.request":
+                            req_id = str(resp.get("requestId") or "")
+                            if req_id and not close_after:
+                                self._send_ndjson(
+                                    sock,
+                                    {
+                                        "action": "lease.can_close.reply",
+                                        "requestId": req_id,
+                                        "holderId": holder_id,
+                                        "appKey": self.app_key,
+                                        "result": "extend_lease",
+                                        "leaseSeconds": int(lease_seconds or APP_LEASE_DEFAULT_SECONDS),
+                                    },
+                                )
+                                _ = self._recv_ndjson(sock)
+                            resp = self._recv_ndjson(sock)
+                        if resp is None:
+                            self._drop_conn_unlocked(holder_id)
+                            if attempt == 0:
+                                continue
+                            return None
+                        if close_after or resp.get("code") != "accepted":
+                            self._drop_conn_unlocked(holder_id)
+                        return resp
+                    except Exception:
+                        self._drop_conn_unlocked(holder_id)
+                        if attempt == 0:
+                            continue
+                        return None
+        except Exception:
+            return None
+        return None
+
+    def begin_lease(
+        self,
+        job_id: str,
+        *,
+        lease_seconds: int = APP_LEASE_DEFAULT_SECONDS,
+    ) -> Optional[Dict[str, Any]]:
+        return self._request("lease.begin", job_id, lease_seconds=int(lease_seconds), close_after=False)
+
+    def renew_lease(
+        self,
+        job_id: str,
+        *,
+        lease_seconds: int = APP_LEASE_DEFAULT_SECONDS,
+    ) -> Optional[Dict[str, Any]]:
+        return self._request("lease.renew", job_id, lease_seconds=int(lease_seconds), close_after=False)
+
+    def end_lease(self, job_id: str) -> Optional[Dict[str, Any]]:
+        return self._request("lease.end", job_id, lease_seconds=None, close_after=True)
+
+
+_APP_LEASE_CLIENT = AppLeaseClient()
+atexit.register(_APP_LEASE_CLIENT.close_all)
+
+
 def _load_active_in_flight_jobs(
     *,
     account: Optional[str] = None,
@@ -2196,12 +2684,14 @@ def _load_active_in_flight_jobs(
         return []
     ref_now = float(now_ts if now_ts is not None else time.time())
     kept: Dict[str, Dict[str, Any]] = {}
+    pruned_ids: List[str] = []
     dirty = False
 
     for jid, rec in jobs_map.items():
         started_at = float(rec.get("started_at") or 0.0)
         if started_at > 0 and (ref_now - started_at) > IN_FLIGHT_STALE_SEC:
             dirty = True
+            pruned_ids.append(jid)
             continue
         res_raw = rec.get("result_file")
         sentinel = str(rec.get("sentinel") or "")
@@ -2212,6 +2702,7 @@ def _load_active_in_flight_jobs(
                     txt = res_path.read_text(encoding="utf-8", errors="replace")
                     if sentinel in txt:
                         dirty = True
+                        pruned_ids.append(jid)
                         continue
             except Exception:
                 pass
@@ -2219,6 +2710,8 @@ def _load_active_in_flight_jobs(
 
     if dirty:
         _save_raw_in_flight_map(kept)
+        for p_jid in pruned_ids:
+            _APP_LEASE_CLIENT.end_lease(p_jid)
 
     norm_acct = account.strip().lower() if account else None
     out: List[Dict[str, Any]] = []
@@ -2243,7 +2736,7 @@ def _register_in_flight_job(
     title: Optional[str] = None,
     started_at: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Atomically register a newly dispatched job in shared `in_flight.json`."""
+    """Atomically register a newly dispatched job in shared `in_flight.json` and acquire optional App-Lease."""
     # Trigger lazy pruning first
     _load_active_in_flight_jobs()
     jobs_map = _load_raw_in_flight_map()
@@ -2261,11 +2754,13 @@ def _register_in_flight_job(
         rec["title"] = title
     jobs_map[job_id] = rec
     _save_raw_in_flight_map(jobs_map)
+    _APP_LEASE_CLIENT.begin_lease(job_id, lease_seconds=APP_LEASE_DEFAULT_SECONDS)
     return rec
 
 
 def _prune_in_flight_job(job_id: str) -> bool:
-    """Remove `job_id` from shared `in_flight.json` upon completion or timeout."""
+    """Remove `job_id` from shared `in_flight.json` upon completion or timeout and release App-Lease."""
+    _APP_LEASE_CLIENT.end_lease(job_id)
     inf_path = _resolve_in_flight_file()
     if not inf_path.exists():
         return False
@@ -2321,9 +2816,14 @@ def _folder_chip_label(el: Optional[Dict[str, Any]]) -> str:
     return ""
 
 
-def _make_native_session(pid: int) -> native_ax.NativeGeminiSession:
+def _make_native_session(
+    pid: int,
+    *,
+    window_id: Optional[int] = None,
+) -> native_ax.NativeGeminiSession:
     return native_ax.NativeGeminiSession(
         pid,
+        window_id=window_id,
         sidebar_toggle_ids=SIDEBAR_TOGGLE_IDS,
         sidebar_toggle_labels=SIDEBAR_TOGGLE_LABELS,
         new_chat_labels=NEW_CHAT_LABELS,
@@ -2338,6 +2838,16 @@ def _make_native_session(pid: int) -> native_ax.NativeGeminiSession:
         stop_btn_labels=STOP_BTN_LABELS,
         remove_btn_labels=REMOVE_BTN_LABELS,
     )
+
+
+def _open_native_session(pid: int, window_id: Optional[int] = None) -> native_ax.NativeGeminiSession:
+    """Open `_make_native_session` forwarding `window_id` while staying backwards-compatible with 1-arg test mocks."""
+    if window_id is not None and int(window_id) > 0:
+        try:
+            return _make_native_session(pid, window_id=int(window_id))
+        except TypeError:
+            return _make_native_session(pid)
+    return _make_native_session(pid)
 
 
 def _map_native_runtime_error(exc: RuntimeError, *, requested_model: Optional[str] = None) -> DelegateError:
@@ -2591,6 +3101,7 @@ def _dismiss_open_menu_if_any(
         if existing_elements is not None:
             menu = find_element(existing_elements, roles=("AXMenu",))
             if not menu:
+                cua.cleanup_pending_menu_clicks(timeout=0.1)
                 return
         else:
             state = cua.get_elements(
@@ -2611,6 +3122,7 @@ def _dismiss_open_menu_if_any(
                 post_action_wait="none",
             )
             time.sleep(0.15)
+        cua.cleanup_pending_menu_clicks(timeout=0.2)
     except Exception:
         pass
 
@@ -2717,19 +3229,107 @@ def _raise_if_concurrency_limit_reached(
     )
 
 
+def _enrich_folders_from_job_history(
+    authorized_folders: Sequence[Dict[str, str]],
+    recent_jobs: Optional[Sequence[Dict[str, Any]]] = None,
+    *,
+    target_workdir: Optional[Path] = None,
+) -> List[Dict[str, str]]:
+    """
+    Merge verified `mounted_folders` from recent job history (plus disjoint historical `workdir`s
+    for sibling-project title conflict detection) into `authorized_folders` without allowing
+    unmounted ancestor `workdir`s to masquerade as mounted Connected Folders.
+    """
+    merged: List[Dict[str, str]] = []
+    seen_resolved: set[str] = set()
+    resolved_target = target_workdir.resolve() if target_workdir is not None else None
+
+    for item in authorized_folders or ():
+        raw_p = str(item.get("resolved_path") or item.get("path") or "").strip()
+        if not raw_p:
+            continue
+        try:
+            fp = Path(os.path.expanduser(raw_p)).resolve()
+        except Exception:
+            continue
+        key = str(fp)
+        if key in seen_resolved:
+            continue
+        seen_resolved.add(key)
+        merged.append(
+            {
+                "name": str(item.get("name") or fp.name).strip() or fp.name,
+                "path": str(item.get("path") or raw_p),
+                "resolved_path": key,
+            }
+        )
+
+    jobs_iter = recent_jobs if recent_jobs is not None else list_all_jobs(limit=REUSE_HISTORY_SCAN_LIMIT)
+    for job in jobs_iter:
+        if not isinstance(job, dict):
+            continue
+        for mf in job.get("mounted_folders") or ():
+            if not isinstance(mf, dict):
+                continue
+            raw_mp = str(mf.get("resolved_path") or mf.get("path") or "").strip()
+            if not raw_mp:
+                continue
+            try:
+                mfp = Path(os.path.expanduser(raw_mp)).resolve()
+            except Exception:
+                continue
+            mkey = str(mfp)
+            if mkey in seen_resolved:
+                continue
+            seen_resolved.add(mkey)
+            merged.append(
+                {
+                    "name": str(mf.get("name") or mfp.name).strip() or mfp.name,
+                    "path": str(mf.get("path") or raw_mp),
+                    "resolved_path": mkey,
+                }
+            )
+
+        if resolved_target is not None:
+            raw_jwd = str(job.get("workdir") or "").strip()
+            if raw_jwd:
+                try:
+                    jwd = Path(os.path.expanduser(raw_jwd)).resolve()
+                except Exception:
+                    jwd = None
+                if jwd is not None:
+                    is_related = is_subpath(resolved_target, jwd) or is_subpath(jwd, resolved_target)
+                    jkey = str(jwd)
+                    if not is_related and jkey not in seen_resolved:
+                        seen_resolved.add(jkey)
+                        merged.append(
+                            {
+                                "name": jwd.name,
+                                "path": jkey,
+                                "resolved_path": jkey,
+                            }
+                        )
+
+    return merged
+
+
 def _find_reuse_candidates(
     target_workdir: Optional[Path],
     sidebar_rows: Sequence[Dict[str, Any]],
     authorized_folders: Sequence[Dict[str, str]] = (),
 ) -> List[str]:
     """
-    Return ordered, deduplicated idle `conversation_id` candidates likely mounted with `target_workdir`:
-      1. Recent completed/idle task jobs recorded in `JOBS_DIR` with the same resolved `workdir`.
-      2. Idle sidebar rows whose description mentions `target_workdir.name` with no conflicting project.
+    Return ordered, deduplicated idle `conversation_id` candidates mounted with or covering `target_workdir`:
+      1. Recent idle task jobs (up to `REUSE_HISTORY_SCAN_LIMIT=80`) with exact `job_workdir == resolved_wd`.
+      2. Recent idle task jobs whose recorded `mounted_folders` already cover `resolved_wd`, sorted
+         strictly narrowest-first (`max(len(mf_path.parts))` descending, then same-lineage `workdir`, then recency).
+      3. Idle sidebar rows whose description mentions `target_workdir.name`.
+    All tiers strictly enforce `detect_conflicting_project_in_title` anti-cross-contamination.
     """
     if target_workdir is None:
         return []
     resolved_wd = target_workdir.resolve()
+    home_resolved = Path.home().resolve()
     idle_by_id: Dict[str, Dict[str, Any]] = {}
     for r in sidebar_rows:
         cid = native_ax.normalize_conversation_id(str(r.get("conversation_id") or ""))
@@ -2738,34 +3338,87 @@ def _find_reuse_candidates(
     if not idle_by_id:
         return []
 
-    candidates: List[str] = []
-    seen: set[str] = set()
+    recent_jobs = list_all_jobs(limit=REUSE_HISTORY_SCAN_LIMIT)
+    conflict_folders = _enrich_folders_from_job_history(
+        authorized_folders,
+        recent_jobs,
+        target_workdir=resolved_wd,
+    )
 
-    # 1. Recent job metadata matching exact resolved workdir
-    for job in list_all_jobs(limit=30):
+    exact_candidates: List[str] = []
+    seen_exact: set[str] = set()
+    mounted_matches: List[Tuple[int, int, int, str]] = []
+    seen_mounted: set[str] = set()
+
+    for idx, job in enumerate(recent_jobs):
         if str(job.get("mode") or "task") != "task":
             continue
         raw_cid = str(job.get("conversation_id") or "").strip()
         if not raw_cid:
             continue
         cid = native_ax.normalize_conversation_id(raw_cid)
-        if cid not in idle_by_id or cid in seen:
+        if cid not in idle_by_id:
             continue
-        job_wd_raw = str(job.get("workdir") or "").strip()
-        if not job_wd_raw:
-            continue
-        try:
-            if Path(os.path.expanduser(job_wd_raw)).resolve() != resolved_wd:
-                continue
-        except Exception:
-            continue
-        row_desc = str(idle_by_id[cid].get("description") or "")
-        if native_ax.detect_conflicting_project_in_title(row_desc, resolved_wd, authorized_folders):
-            continue
-        seen.add(cid)
-        candidates.append(cid)
 
-    # 2. Idle sidebar rows mentioning target_workdir.name (no conflicting project name)
+        row_desc = str(idle_by_id[cid].get("description") or "")
+        job_title = str(job.get("title") or "")
+        if native_ax.detect_conflicting_project_in_title(row_desc, resolved_wd, conflict_folders):
+            continue
+        if job_title and native_ax.detect_conflicting_project_in_title(job_title, resolved_wd, conflict_folders):
+            continue
+
+        job_wd: Optional[Path] = None
+        job_wd_raw = str(job.get("workdir") or "").strip()
+        if job_wd_raw:
+            try:
+                job_wd = Path(os.path.expanduser(job_wd_raw)).resolve()
+            except Exception:
+                job_wd = None
+
+        if job_wd is not None and job_wd == resolved_wd:
+            if cid not in seen_exact:
+                seen_exact.add(cid)
+                exact_candidates.append(cid)
+            continue
+
+        if cid in seen_exact or cid in seen_mounted:
+            continue
+
+        best_depth = -1
+        for mf in job.get("mounted_folders") or ():
+            if not isinstance(mf, dict):
+                continue
+            raw_mp = str(mf.get("resolved_path") or mf.get("path") or "").strip()
+            if not raw_mp:
+                continue
+            try:
+                mf_path = Path(os.path.expanduser(raw_mp)).resolve()
+            except Exception:
+                continue
+            if mf_path == home_resolved and resolved_wd != home_resolved:
+                continue
+            if is_subpath(resolved_wd, mf_path):
+                best_depth = max(best_depth, len(mf_path.parts))
+
+        if best_depth >= 0:
+            same_lineage = (
+                1
+                if (job_wd is not None and (is_subpath(resolved_wd, job_wd) or is_subpath(job_wd, resolved_wd)))
+                else 0
+            )
+            seen_mounted.add(cid)
+            mounted_matches.append((-best_depth, -same_lineage, idx, cid))
+
+    candidates: List[str] = list(exact_candidates)
+    seen: set[str] = set(exact_candidates)
+
+    mounted_matches.sort()
+    for _, _, _, cid in mounted_matches:
+        if cid not in seen:
+            seen.add(cid)
+            candidates.append(cid)
+
+    # 3. Idle sidebar rows mentioning target_workdir.name (no conflicting project name)
     wd_name = resolved_wd.name
     if wd_name and wd_name.lower() not in native_ax._GENERIC_PROJECT_NAMES:
         for cid, row in idle_by_id.items():
@@ -2774,7 +3427,7 @@ def _find_reuse_candidates(
             desc = str(row.get("description") or "")
             if not native_ax._text_mentions_name(desc, wd_name):
                 continue
-            if native_ax.detect_conflicting_project_in_title(desc, resolved_wd, authorized_folders):
+            if native_ax.detect_conflicting_project_in_title(desc, resolved_wd, conflict_folders):
                 continue
             seen.add(cid)
             candidates.append(cid)
@@ -2956,16 +3609,45 @@ def _cua_verify_and_select_reused_conversation(
 
 
 def _cua_ensure_sidebar_open(cua: CuaClient, pid: int, window_id: int) -> Tuple[bool, List[Dict[str, Any]]]:
-    st = cua.get_elements(pid, window_id, max_depth=14, max_elements=800, timeout_ms=4000)
+    st = cua.get_elements(
+        pid,
+        window_id,
+        max_depth=14,
+        max_elements=SIDEBAR_READ_MAX_ELEMENTS,
+        timeout_ms=4000,
+    )
     els = st["elements"]
     if find_element(els, roles=("AXButton", "AXMenuButton"), labels=NEW_CHAT_LABELS + ACCOUNT_MENU_BTN_LABELS):
+        if st.get("truncated"):
+            st = cua.get_elements(
+                pid,
+                window_id,
+                max_depth=14,
+                max_elements=SIDEBAR_READ_FALLBACK_MAX_ELEMENTS,
+                timeout_ms=5000,
+            )
+            els = st["elements"]
         return False, els
     sb = find_element(els, roles=("AXButton",), ids=SIDEBAR_TOGGLE_IDS, labels=SIDEBAR_TOGGLE_LABELS)
     if not sb:
         raise DelegateError("Could not locate Gemini.app sidebar toggle button.", code="UI_ELEMENT_MISSING")
     cua.click_token(pid, window_id, sb["element_token"], post_action_wait="none")
     time.sleep(0.25)
-    st2 = cua.get_elements(pid, window_id, max_depth=14, max_elements=800, timeout_ms=4000)
+    st2 = cua.get_elements(
+        pid,
+        window_id,
+        max_depth=14,
+        max_elements=SIDEBAR_READ_MAX_ELEMENTS,
+        timeout_ms=4000,
+    )
+    if st2.get("truncated"):
+        st2 = cua.get_elements(
+            pid,
+            window_id,
+            max_depth=14,
+            max_elements=SIDEBAR_READ_FALLBACK_MAX_ELEMENTS,
+            timeout_ms=5000,
+        )
     return True, st2["elements"]
 
 
@@ -3583,6 +4265,7 @@ def list_accounts(cua: CuaClient, *, force_refresh: bool = False) -> Dict[str, A
                 "auto_authorize_folders": bool(config.get("auto_authorize_folders", False)),
                 "prefer_highest_tier_when_idle": bool(config.get("prefer_highest_tier_when_idle", True)),
                 "lazy_quota_check": bool(config.get("lazy_quota_check", True)),
+                "virtual_display_mode": config.get("virtual_display_mode", DEFAULT_VIRTUAL_DISPLAY_MODE),
             },
             "accounts": ranked,
             "routing_order": [r["email"] for r in ranked if r["eligible"]],
@@ -3655,9 +4338,14 @@ def _read_folders_for_current_account_unlocked(
                 raise _map_native_runtime_error(exc) from exc
 
     sidebar_was_open = False
+    popup_menu_wid: Optional[int] = None
     try:
         sidebar_was_open, els = _prepare_new_task_view(cua, pid, window_id)
         items = _open_folder_menu_items(cua, pid, window_id, els)
+        popup_menu_wid = next(
+            (int(it["menu_window_id"]) for it in items if it.get("menu_window_id") is not None and int(it["menu_window_id"]) != int(window_id)),
+            None,
+        )
         clean = [{"name": it["name"], "path": it["path"], "resolved_path": it["resolved_path"]} for it in items]
         _write_cached_folders(clean, account=account_email)
         return clean
@@ -3667,6 +4355,8 @@ def _read_folders_for_current_account_unlocked(
             return []
         raise
     finally:
+        if popup_menu_wid is not None:
+            _dismiss_open_menu_if_any(cua, pid, popup_menu_wid)
         _dismiss_open_menu_if_any(cua, pid, window_id)
         _restore_sidebar(cua, pid, window_id, sidebar_was_open)
 
@@ -3848,6 +4538,7 @@ def update_or_inspect_accounts_config(
     prefer_highest_tier: Optional[bool] = None,
     lazy_quota_check: Optional[bool] = None,
     default_account: Optional[str] = None,
+    virtual_display_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     cfg = load_accounts_config()
     changed = False
@@ -3870,6 +4561,9 @@ def update_or_inspect_accounts_config(
         da = default_account.strip().lower()
         cfg["default_account"] = None if da in ("", "none", "off") else da
         changed = True
+    if virtual_display_mode is not None:
+        cfg["virtual_display_mode"] = validate_virtual_display_mode(virtual_display_mode)
+        changed = True
     cfg_path = _resolve_accounts_config_file()
     if changed:
         cfg_path = save_accounts_config(cfg)
@@ -3888,6 +4582,7 @@ def init_accounts_config(
     auto_switch: Optional[bool] = None,
     auto_authorize_folders: Optional[bool] = None,
     quota_threshold: Optional[int] = None,
+    virtual_display_mode: Optional[str] = None,
     force: bool = False,
 ) -> Dict[str, Any]:
     """
@@ -3913,6 +4608,8 @@ def init_accounts_config(
         if auto_authorize_folders is None
         else bool(auto_authorize_folders)
     )
+    if virtual_display_mode is not None:
+        cfg["virtual_display_mode"] = validate_virtual_display_mode(virtual_display_mode)
 
     state = load_accounts_state()
     accts_cfg: Dict[str, Dict[str, Any]] = dict(cfg.get("accounts") or {})
@@ -4353,18 +5050,103 @@ def _restore_sidebar(cua: CuaClient, pid: int, window_id: int, sidebar_was_open:
         pass
 
 
+def _cua_list_windows_every_layer(cua: CuaClient, pid: int) -> List[Dict[str, Any]]:
+    """
+    Query `cua-driver list_windows` with `{"pid": pid}` so WindowServer returns EVERY window layer
+    (including layer-101 `NSPopUpMenuWindowLevel` `NSMenu` popup windows that `list_windows({"app": "Gemini"})`
+    silently filters out!), falling back to `{"app": "Gemini"}` only if `pid` lookup fails or returns no list.
+    """
+    win_list: Optional[List[Dict[str, Any]]] = None
+    try:
+        lw = cua.call("list_windows", {"pid": int(pid)})
+        if isinstance(lw, dict) and isinstance(lw.get("windows"), list):
+            win_list = [dict(w) for w in lw["windows"] if isinstance(w, dict)]
+    except Exception:
+        win_list = None
+
+    if win_list is None:
+        try:
+            lw_fb = cua.call("list_windows", {"app": "Gemini"})
+            if isinstance(lw_fb, dict) and isinstance(lw_fb.get("windows"), list):
+                win_list = [dict(w) for w in lw_fb["windows"] if isinstance(w, dict)]
+        except Exception:
+            win_list = None
+
+    return win_list or []
+
+
 def _cua_read_open_menu_elements(
     cua: CuaClient,
     pid: int,
     window_id: int,
 ) -> Tuple[List[Dict[str, Any]], int, List[int]]:
     """
-    Read an open `AXMenu` from `window_id` (depth 16), and when empty/missing also scan any
-    sibling/popup `window_id` owned by `pid` reported by `list_windows` (crucial when Gemini.app
-    lives on another macOS Space and AppKit hosts the `NSMenu` in a separate popup window).
+    Locate and read an open `AXMenu` owned by `pid`:
+      1. Queries `list_windows({"pid": pid})` (all layers, with `{"app": "Gemini"}` fallback) and
+         prioritizes non-main popup windows (`layer == 101` `NSPopUpMenuWindowLevel` and other `layer != 0`
+         windows first) so standalone `NSMenu` popup windows are captured in ~15ms without walking
+         the entire main window tree first.
+      2. Falls back to `window_id` (depth 16, escalating `max_elements` on truncation).
     Returns `(elements, menu_window_id, checked_window_ids)`.
     """
-    checked: List[int] = [window_id]
+    checked: List[int] = []
+    win_list = _cua_list_windows_every_layer(cua, pid)
+    popup_candidates: List[Tuple[int, int, int]] = []
+    seen_cand: set[int] = set()
+
+    for w in win_list:
+        if w.get("kind") == "window_sharing_indicator":
+            continue
+        try:
+            cand_pid = int(w.get("pid", pid))
+            cand_wid = int(w.get("window_id", 0))
+            cand_layer = int(w.get("layer", 0))
+        except Exception:
+            continue
+        if cand_pid != pid or cand_wid <= 0 or cand_wid == window_id or cand_wid in seen_cand:
+            continue
+        seen_cand.add(cand_wid)
+        if cand_layer == 101:
+            layer_prio = 0
+        elif cand_layer >= 100:
+            layer_prio = 1
+        elif cand_layer != 0:
+            layer_prio = 2
+        else:
+            layer_prio = 3
+        popup_candidates.append((layer_prio, -cand_wid, cand_wid))
+
+    popup_candidates.sort()
+    first_popup_menu_shell: Optional[Tuple[List[Dict[str, Any]], int]] = None
+
+    for _, _, cand_wid in popup_candidates:
+        checked.append(cand_wid)
+        try:
+            pop_state = cua.get_elements(
+                pid,
+                cand_wid,
+                max_depth=14,
+                max_elements=MENU_READ_MAX_ELEMENTS,
+                timeout_ms=4000,
+            )
+            pop_els = list(pop_state.get("elements") or [])
+            if not parse_folder_menu_items(pop_els) and pop_state.get("truncated"):
+                pop_state = cua.get_elements(
+                    pid,
+                    cand_wid,
+                    max_depth=14,
+                    max_elements=MENU_READ_FALLBACK_MAX_ELEMENTS,
+                    timeout_ms=4000,
+                )
+                pop_els = list(pop_state.get("elements") or [])
+            if parse_folder_menu_items(pop_els):
+                return pop_els, cand_wid, checked
+            if first_popup_menu_shell is None and find_element(pop_els, roles=("AXMenu",)):
+                first_popup_menu_shell = (pop_els, cand_wid)
+        except Exception:
+            continue
+
+    checked.append(window_id)
     menu_state = cua.get_elements(
         pid,
         window_id,
@@ -4385,65 +5167,149 @@ def _cua_read_open_menu_elements(
     if parse_folder_menu_items(els):
         return els, window_id, checked
 
-    # Scan sibling/popup windows owned by `pid` (e.g. off-Space or standalone NSMenu panel)
-    try:
-        lw = cua.call("list_windows", {"app": "Gemini"})
-        win_list = lw.get("windows") if isinstance(lw, dict) else None
-    except Exception:
-        win_list = None
-    for w in win_list or []:
-        try:
-            cand_pid = int(w.get("pid", 0))
-            cand_wid = int(w.get("window_id", 0))
-        except Exception:
-            continue
-        if cand_pid != pid or cand_wid <= 0 or cand_wid in checked:
-            continue
-        checked.append(cand_wid)
-        try:
-            pop_state = cua.get_elements(
-                pid,
-                cand_wid,
-                max_depth=14,
-                max_elements=MENU_READ_MAX_ELEMENTS,
-                timeout_ms=4000,
-            )
-            pop_els = list(pop_state.get("elements") or [])
-            if parse_folder_menu_items(pop_els):
-                return pop_els, cand_wid, checked
-        except Exception:
-            continue
+    if first_popup_menu_shell is not None and not find_element(els, roles=("AXMenu",)):
+        return first_popup_menu_shell[0], first_popup_menu_shell[1], checked
 
     return els, window_id, checked
 
 
 def _open_folder_menu_items(
-    cua: CuaClient, pid: int, window_id: int, els: List[Dict[str, Any]], attempts: int = 3
+    cua: CuaClient,
+    pid: int,
+    window_id: int,
+    els: List[Dict[str, Any]],
+    attempts: int = 3,
+    *,
+    poll_timeout_sec: float = 1.5,
+    poll_interval_sec: float = 0.05,
 ) -> List[Dict[str, Any]]:
-    for attempt in range(1, attempts + 1):
+    """
+    Open Gemini.app's Connected Folders `NSMenu` asynchronously and read its folder items concurrently:
+      - Pressing `ConnectedFolderInputChip` enters AppKit `NSEventTrackingRunLoopMode`, blocking synchronous
+        AXPress calls until menu dismissal or `-25204` (`kAXErrorCannotComplete`, ~3.5s).
+      - Fires `cua.click_token(..., allow_ax_25204=True)` on a daemon background thread while polling
+        `_cua_read_open_menu_elements` on the main thread so items are captured immediately as soon as the
+        popup window materializes.
+      - Gracefully backs off and retries when `cua-driver` reports transient `user_busy`.
+    """
+    attempt = 1
+    busy_retries_left = CUA_USER_BUSY_MAX_RETRIES
+    max_attempts = max(1, int(attempts))
+
+    while attempt <= max_attempts:
         folder_btn = find_folder_chip_button(els)
         if folder_btn is None:
             break
-        cua.click_token(
-            pid,
-            window_id,
-            folder_btn["element_token"],
-            allow_ax_25204=True,
-            post_action_wait="none",
+
+        click_state: Dict[str, Any] = {
+            "done_at": None,
+            "user_busy": False,
+            "fatal_error": None,
+        }
+        done_evt = threading.Event()
+        btn_token = folder_btn["element_token"]
+
+        def _async_press_worker(tok: str = btn_token, st_box: Dict[str, Any] = click_state, ev: threading.Event = done_evt) -> None:
+            try:
+                res = cua.click_token(
+                    pid,
+                    window_id,
+                    tok,
+                    allow_ax_25204=True,
+                    post_action_wait="none",
+                    user_busy_retries=0,
+                )
+                if _is_cua_user_busy_payload(res):
+                    st_box["user_busy"] = True
+            except DelegateError as exc:
+                if _is_cua_user_busy_error(exc):
+                    st_box["user_busy"] = True
+                elif "-25204" not in str(exc):
+                    st_box["fatal_error"] = exc
+            except Exception as exc:  # pragma: no cover
+                st_box["fatal_error"] = exc
+            finally:
+                st_box["done_at"] = time.monotonic()
+                ev.set()
+
+        click_thread = threading.Thread(
+            target=_async_press_worker,
+            name=f"gemini-folder-menu-click-{pid}-{attempt}",
+            daemon=True,
         )
-        time.sleep(0.25 * attempt)
-        menu_els, menu_wid, _ = _cua_read_open_menu_elements(cua, pid, window_id)
-        items = parse_folder_menu_items(menu_els)
-        if items:
-            if menu_wid != window_id:
-                for it in items:
-                    it["menu_window_id"] = menu_wid
-            return items
-        _dismiss_open_menu_if_any(cua, pid, menu_wid, existing_elements=menu_els)
-        if menu_wid != window_id:
+        cua.register_pending_menu_click(click_thread)
+        click_thread.start()
+
+        # Yield up to 40ms so fast synchronous mocks complete before poll #1 while blocking
+        # NSEventTrackingRunLoopMode presses continue running concurrently in the background.
+        done_evt.wait(timeout=0.04)
+
+        poll_deadline = time.monotonic() + max(0.1, float(poll_timeout_sec))
+        post_done_reads = 0
+        polls = 0
+        last_menu_els: List[Dict[str, Any]] = []
+        last_menu_wid = window_id
+
+        while polls < 40:
+            polls += 1
+            if click_state["fatal_error"] is not None:
+                err = click_state["fatal_error"]
+                if isinstance(err, BaseException):
+                    raise err
+            if click_state["user_busy"]:
+                break
+
+            was_done_before_read = done_evt.is_set()
+            last_menu_els, last_menu_wid, _ = _cua_read_open_menu_elements(cua, pid, window_id)
+            items = parse_folder_menu_items(last_menu_els)
+            if items:
+                if last_menu_wid != window_id:
+                    for it in items:
+                        it["menu_window_id"] = last_menu_wid
+                return items
+
+            if click_state["fatal_error"] is not None:
+                err = click_state["fatal_error"]
+                if isinstance(err, BaseException):
+                    raise err
+            if click_state["user_busy"]:
+                break
+
+            now = time.monotonic()
+            if now >= poll_deadline:
+                break
+
+            if was_done_before_read:
+                post_done_reads += 1
+                done_at = click_state["done_at"] or now
+                if post_done_reads >= 2 or (now - float(done_at)) >= 0.2 * attempt:
+                    break
+                time.sleep(min(float(poll_interval_sec), max(0.01, poll_deadline - now)))
+            else:
+                done_evt.wait(timeout=min(float(poll_interval_sec), max(0.01, poll_deadline - now)))
+
+        if click_state["user_busy"]:
+            cua.cleanup_pending_menu_clicks(timeout=0.2)
+            if busy_retries_left > 0:
+                busy_retries_left -= 1
+                time.sleep(CUA_USER_BUSY_RETRY_DELAY_SEC)
+                els = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)["elements"]
+                continue
+            raise DelegateError(
+                "cua-driver could not open Connected Folders menu because user input remained busy (user_busy).",
+                code="CUA_USER_BUSY",
+                details={"pid": pid, "window_id": window_id, "attempts": attempt},
+            )
+
+        _dismiss_open_menu_if_any(cua, pid, last_menu_wid, existing_elements=last_menu_els)
+        if last_menu_wid != window_id:
             _dismiss_open_menu_if_any(cua, pid, window_id)
-        time.sleep(0.25)
-        els = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)["elements"]
+        cua.cleanup_pending_menu_clicks(timeout=0.2)
+        if attempt < max_attempts:
+            time.sleep(0.2)
+            els = cua.get_elements(pid, window_id, max_depth=14, max_elements=400, timeout_ms=5000)["elements"]
+        attempt += 1
+
     return []
 
 
@@ -4482,11 +5348,21 @@ def _cua_mount_folders(
         raise DelegateError("Could not read Connected Folders menu items from Gemini.app.", code="FOLDER_MENU_EMPTY")
 
     clean_live = [{"name": it["name"], "path": it["path"], "resolved_path": it["resolved_path"]} for it in live_items]
-    unique_needed = resolve_targets(live_items)
+    try:
+        unique_needed = resolve_targets(live_items)
+    except Exception:
+        for pwid in {
+            int(it["menu_window_id"])
+            for it in live_items
+            if it.get("menu_window_id") is not None and int(it["menu_window_id"]) != int(window_id)
+        }:
+            _dismiss_open_menu_if_any(cua, pid, pwid)
+        raise
 
     first = unique_needed[0]
     mounted_folders: List[Dict[str, str]] = []
     cua.click_token(pid, int(first.get("menu_window_id", window_id)), first["element_token"], post_action_wait="none")
+    cua.cleanup_pending_menu_clicks(timeout=0.25)
     chip_label, cur_els = _cua_verify_folder_mounted(cua, pid, window_id, prev_label=None, timeout_sec=1.5)
     if chip_label is None:
         _dismiss_open_menu_if_any(cua, pid, window_id, existing_elements=cur_els)
@@ -4500,6 +5376,7 @@ def _cua_mount_folders(
         cua.click_token(
             pid, int(retry_target.get("menu_window_id", window_id)), retry_target["element_token"], post_action_wait="none"
         )
+        cua.cleanup_pending_menu_clicks(timeout=0.25)
         chip_label, cur_els = _cua_verify_folder_mounted(cua, pid, window_id, prev_label=None, timeout_sec=1.5)
         if chip_label is None:
             raise DelegateError(
@@ -4522,6 +5399,7 @@ def _cua_mount_folders(
         cua.click_token(
             pid, int(target_item.get("menu_window_id", window_id)), target_item["element_token"], post_action_wait="none"
         )
+        cua.cleanup_pending_menu_clicks(timeout=0.25)
         new_label, cur_els = _cua_verify_folder_mounted(cua, pid, window_id, prev_label=prev_label, timeout_sec=1.5)
         if new_label is None:
             raise DelegateError(
@@ -4534,6 +5412,480 @@ def _cua_mount_folders(
         )
 
     return clean_live, mounted_folders, cur_els
+
+
+# ---------------------------------------------------------------------------
+# Virtual Display (`agent_display` / `CGVirtualDisplay`) Workspace & Rescue
+# ---------------------------------------------------------------------------
+
+
+def load_virtual_display_state(path: Optional[Path] = None) -> Dict[str, Any]:
+    vd_path = path if path is not None else _resolve_virtual_display_state_file()
+    if not vd_path.exists():
+        return {"active": False}
+    try:
+        raw = json.loads(vd_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return dict(raw)
+    except Exception:
+        pass
+    return {"active": False}
+
+
+def save_virtual_display_state(state: Dict[str, Any], path: Optional[Path] = None) -> Path:
+    vd_path = path if path is not None else _resolve_virtual_display_state_file()
+    payload = dict(state)
+    payload["updated_at"] = round(time.time(), 3)
+    atomic_write_text(vd_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    return vd_path
+
+
+def _is_pid_alive(pid: Optional[int]) -> bool:
+    if not pid or int(pid) <= 1:
+        return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+def _stop_virtual_display_keepalive_process(pid: Optional[int]) -> bool:
+    if not _is_pid_alive(pid):
+        return False
+    assert pid is not None
+    try:
+        os.kill(int(pid), signal.SIGTERM)
+        return True
+    except OSError:
+        return False
+
+
+def _start_virtual_display_keepalive_process(
+    cua_bin: Optional[str],
+    *,
+    session: str = DEFAULT_AGENT_DISPLAY_SESSION,
+    interval_sec: float = AGENT_DISPLAY_KEEPALIVE_INTERVAL_SEC,
+) -> Optional[int]:
+    if not cua_bin:
+        return None
+    bin_name = Path(cua_bin).name.lower()
+    if "cua-driver" not in bin_name:
+        return None
+    env = dict(os.environ)
+    src_parent = str(Path(__file__).resolve().parents[1])
+    existing_pp = env.get("PYTHONPATH", "")
+    if src_parent not in existing_pp.split(os.pathsep):
+        env["PYTHONPATH"] = f"{src_parent}{os.pathsep}{existing_pp}" if existing_pp else src_parent
+    try:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "gemini_app_delegate.cli",
+                "display",
+                "_keepalive",
+                "--session",
+                session,
+                "--interval",
+                str(float(interval_sec)),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=env,
+        )
+        return int(proc.pid)
+    except Exception:
+        return None
+
+
+def _run_virtual_display_keepalive_loop(
+    cua: CuaClient,
+    *,
+    session: str = DEFAULT_AGENT_DISPLAY_SESSION,
+    interval_sec: float = AGENT_DISPLAY_KEEPALIVE_INTERVAL_SEC,
+) -> int:
+    """
+    Lightweight background TTL refresher for `display on`:
+    Periodically calls `agent_display({action:"list", session:"gemini-agent-display"})` every ~180s
+    so `cua-driver`'s 5-minute session idle sweep does not tear down the virtual display mid-movie.
+    Exits automatically as soon as `virtual_display.json` marks `active: false` or the display disappears.
+    """
+    sleep_step = max(5.0, float(interval_sec))
+    my_pid = os.getpid()
+    while True:
+        time.sleep(sleep_step)
+        st = load_virtual_display_state()
+        if not st.get("active"):
+            return 0
+        rec_pid = st.get("keepalive_pid")
+        if rec_pid and int(rec_pid) != my_pid:
+            return 0
+        try:
+            displays = cua.list_agent_displays(session=session)
+            if not displays:
+                return 0
+        except Exception:
+            return 0
+
+
+def _touch_persistent_virtual_display_ttl(cua: CuaClient) -> Optional[List[Dict[str, Any]]]:
+    """
+    Zero-cost O(1) disk check: when a persistent virtual display is recorded in `virtual_display.json`,
+    send a quick `agent_display({action:"list", session:"gemini-agent-display"})` call to renew
+    `cua-driver`'s 5-minute session idle TTL. Does nothing when `virtual_display.json` does not exist.
+    """
+    vd_path = _resolve_virtual_display_state_file()
+    if not vd_path.exists():
+        return None
+    st = load_virtual_display_state(vd_path)
+    if not st.get("active"):
+        return None
+    sess = str(st.get("session") or DEFAULT_AGENT_DISPLAY_SESSION)
+    try:
+        displays = cua.list_agent_displays(session=sess)
+        return displays
+    except Exception:
+        return None
+
+
+def _window_bounds_on_display(win_bounds: Optional[Dict[str, Any]], disp: Dict[str, Any]) -> bool:
+    if not isinstance(win_bounds, dict) or not isinstance(disp, dict):
+        return False
+    try:
+        wx = float(win_bounds.get("x", 0.0))
+        wy = float(win_bounds.get("y", 0.0))
+        ww = max(0.0, float(win_bounds.get("w", win_bounds.get("width", 0.0))))
+        wh = max(0.0, float(win_bounds.get("h", win_bounds.get("height", 0.0))))
+        dx = float(disp.get("x", 0.0))
+        dy = float(disp.get("y", 0.0))
+        dw = float(disp.get("width", disp.get("w", 0.0)))
+        dh = float(disp.get("height", disp.get("h", 0.0)))
+    except Exception:
+        return False
+    if dw <= 0 or dh <= 0:
+        return False
+    cx = wx + (ww / 2.0 if ww > 0 else 10.0)
+    cy = wy + (wh / 2.0 if wh > 0 else 10.0)
+    return (dx <= cx < dx + dw) and (dy <= cy < dy + dh)
+
+
+def _compute_parked_window_frame(
+    orig_bounds: Optional[Dict[str, Any]],
+    disp: Dict[str, Any],
+) -> Dict[str, int]:
+    dx = int(round(float(disp.get("x", 0.0))))
+    dy = int(round(float(disp.get("y", 0.0))))
+    dw = max(640, int(round(float(disp.get("width", disp.get("w", DEFAULT_AGENT_DISPLAY_WIDTH))))))
+    dh = max(480, int(round(float(disp.get("height", disp.get("h", DEFAULT_AGENT_DISPLAY_HEIGHT))))))
+
+    orig_w = int(round(float((orig_bounds or {}).get("w", (orig_bounds or {}).get("width", 1200))))) or 1200
+    orig_h = int(round(float((orig_bounds or {}).get("h", (orig_bounds or {}).get("height", 820))))) or 820
+
+    inset_x = min(40, max(16, dw // 24))
+    inset_y = min(36, max(16, dh // 24))
+    avail_w = max(480, dw - 2 * inset_x)
+    avail_h = max(360, dh - 2 * inset_y)
+    target_w = min(avail_w, max(min(960, avail_w), orig_w))
+    target_h = min(avail_h, max(min(680, avail_h), orig_h))
+    return {
+        "x": dx + inset_x,
+        "y": dy + inset_y,
+        "w": target_w,
+        "h": target_h,
+    }
+
+
+def _verify_extended_virtual_display_not_mirrored(
+    cua: CuaClient,
+    disp: Dict[str, Any],
+    *,
+    orig_bounds: Optional[Dict[str, Any]],
+    created_now: bool,
+    session: str,
+) -> None:
+    """
+    Guard against `trycua/cua#9185` on older `cua-driver <= 0.73` builds where `agent_display create`
+    mirrored the built-in screen at `(0, 0)` instead of extending the desktop.
+    """
+    try:
+        dx = float(disp.get("x", 0.0))
+        dy = float(disp.get("y", 0.0))
+    except Exception:
+        return
+    if dx != 0.0 or dy != 0.0:
+        return
+    # If an external/built-in primary monitor already hosts Gemini near >=0, an extended display cannot sit at (0, 0).
+    if isinstance(orig_bounds, dict) and float(orig_bounds.get("w", 0)) > 0:
+        if created_now and disp.get("display_id") is not None:
+            try:
+                cua.remove_agent_display(int(disp["display_id"]), session=session)
+            except Exception:
+                pass
+        raise DelegateError(
+            "Created virtual display reported origin (0, 0), indicating main-display mirroring (cua-driver issue #9185). "
+            "Removed virtual display immediately to protect your screen resolution; upgrade cua-driver to >= 0.86.0.",
+            code="VIRTUAL_DISPLAY_MIRRORED_UNSAFE",
+            details={"display": disp},
+        )
+
+
+def enable_virtual_display(
+    cua: CuaClient,
+    *,
+    width: int = DEFAULT_AGENT_DISPLAY_WIDTH,
+    height: int = DEFAULT_AGENT_DISPLAY_HEIGHT,
+    name: str = DEFAULT_AGENT_DISPLAY_NAME,
+    session: str = DEFAULT_AGENT_DISPLAY_SESSION,
+    spawn_keepalive: bool = False,
+) -> Dict[str, Any]:
+    """
+    `gemini-app-delegate display on`:
+    Idempotently create or reuse a persistent `cua-driver` `agent_display`, record Gemini.app's
+    original window frame into `~/.cache/gemini-app-delegate/virtual_display.json`, and silently
+    move Gemini.app onto the virtual display via `set_window_frame` without stealing focus or
+    switching Display 1's active Space.
+    """
+    try:
+        with dispatch_lock():
+            existing_state = load_virtual_display_state()
+            existing_displays = cua.list_agent_displays(session=session)
+            reused_display = bool(existing_displays)
+            if existing_displays:
+                disp = existing_displays[0]
+            else:
+                disp = cua.create_agent_display(width=width, height=height, name=name, session=session)
+
+            pid, window_id, win_info = _find_gemini_window_waiting_lease(cua)
+            cur_bounds = dict(win_info.get("bounds") or {})
+            _verify_extended_virtual_display_not_mirrored(
+                cua,
+                disp,
+                orig_bounds=cur_bounds,
+                created_now=not reused_display,
+                session=session,
+            )
+
+            already_on_vd = _window_bounds_on_display(cur_bounds, disp)
+            saved_orig = existing_state.get("original_bounds")
+            if already_on_vd and isinstance(saved_orig, dict) and float(saved_orig.get("w", 0)) > 0:
+                original_bounds = dict(saved_orig)
+            else:
+                original_bounds = cur_bounds if float(cur_bounds.get("w", 0)) > 0 else {"x": 80, "y": 80, "w": 1200, "h": 820}
+
+            parked = _compute_parked_window_frame(original_bounds, disp)
+            with native_ax.session_focus_guard(pid):
+                cua.set_window_frame(
+                    pid,
+                    window_id,
+                    parked["x"],
+                    parked["y"],
+                    parked["w"],
+                    parked["h"],
+                    session=session,
+                )
+
+            try:
+                v_pid, v_wid, v_win = cua.find_gemini_window()
+            except Exception:
+                v_pid, v_wid, v_win = pid, window_id, win_info
+
+            keepalive_pid = existing_state.get("keepalive_pid")
+            if not _is_pid_alive(keepalive_pid):
+                keepalive_pid = None
+            if spawn_keepalive and keepalive_pid is None:
+                keepalive_pid = _start_virtual_display_keepalive_process(cua.binary, session=session)
+
+            state_payload: Dict[str, Any] = {
+                "active": True,
+                "session": session,
+                "display_id": int(disp["display_id"]),
+                "display": disp,
+                "pid": v_pid,
+                "window_id": v_wid,
+                "original_bounds": original_bounds,
+                "parked_bounds": parked,
+                "reused_existing_display": reused_display,
+                "keepalive_pid": keepalive_pid,
+                "enabled_at": existing_state.get("enabled_at") if existing_state.get("active") else round(time.time(), 3),
+            }
+            state_path = save_virtual_display_state(state_payload)
+            return {
+                "ok": True,
+                "action": "on",
+                "active": True,
+                "reused_existing_display": reused_display,
+                "session": session,
+                "display_id": int(disp["display_id"]),
+                "display": disp,
+                "gemini_window": {
+                    "pid": v_pid,
+                    "window_id": v_wid,
+                    "bounds": v_win.get("bounds") or parked,
+                    "on_current_space": v_win.get("on_current_space"),
+                    "is_on_screen": v_win.get("is_on_screen"),
+                    "on_virtual_display": _window_bounds_on_display(v_win.get("bounds") or parked, disp),
+                },
+                "original_bounds": original_bounds,
+                "parked_bounds": parked,
+                "keepalive_pid": keepalive_pid,
+                "state_file": str(state_path),
+            }
+    finally:
+        if cua.session != session:
+            cua.end_session()
+        else:
+            cua.cleanup_pending_menu_clicks(timeout=0.15)
+
+
+def inspect_virtual_display_status(
+    cua: CuaClient,
+    *,
+    session: str = DEFAULT_AGENT_DISPLAY_SESSION,
+) -> Dict[str, Any]:
+    """
+    `gemini-app-delegate display status`:
+    List active `agent_display` virtual displays (simultaneously renewing the named session's
+    5-minute idle TTL) and check whether Gemini.app is currently parked on an active virtual display.
+    """
+    config = load_accounts_config()
+    saved = load_virtual_display_state()
+    eff_session = str(saved.get("session") or session or DEFAULT_AGENT_DISPLAY_SESSION)
+    try:
+        displays = cua.list_agent_displays(session=eff_session)
+        gem_win: Optional[Dict[str, Any]] = None
+        on_vd = False
+        hosting_display_id: Optional[int] = None
+        try:
+            pid, wid, win_info = _find_gemini_window_waiting_lease(cua, timeout_sec=5.0)
+            bounds = win_info.get("bounds")
+            for d in displays:
+                if _window_bounds_on_display(bounds, d):
+                    on_vd = True
+                    if d.get("display_id") is not None:
+                        hosting_display_id = int(d["display_id"])
+                    break
+            gem_win = {
+                "pid": pid,
+                "window_id": wid,
+                "bounds": bounds,
+                "on_current_space": win_info.get("on_current_space"),
+                "is_on_screen": win_info.get("is_on_screen"),
+                "on_virtual_display": on_vd,
+                "hosting_display_id": hosting_display_id,
+            }
+        except DelegateError:
+            gem_win = None
+
+        expired_by_ttl = bool(saved.get("active") and not displays)
+        ka_pid = saved.get("keepalive_pid")
+        ka_alive = _is_pid_alive(ka_pid)
+        return {
+            "ok": True,
+            "action": "status",
+            "active": bool(displays),
+            "expired_by_ttl": expired_by_ttl,
+            "session": eff_session,
+            "virtual_display_mode": config.get("virtual_display_mode", DEFAULT_VIRTUAL_DISPLAY_MODE),
+            "displays": displays,
+            "gemini_window": gem_win,
+            "original_bounds": saved.get("original_bounds"),
+            "parked_bounds": saved.get("parked_bounds"),
+            "keepalive_pid": ka_pid if ka_alive else None,
+            "keepalive_running": ka_alive,
+            "state_file": str(_resolve_virtual_display_state_file()),
+        }
+    finally:
+        if cua.session != eff_session:
+            cua.end_session()
+        else:
+            cua.cleanup_pending_menu_clicks(timeout=0.15)
+
+
+def disable_virtual_display(
+    cua: CuaClient,
+    *,
+    session: str = DEFAULT_AGENT_DISPLAY_SESSION,
+) -> Dict[str, Any]:
+    """
+    `gemini-app-delegate display off`:
+    Stop any background keepalive worker, restore Gemini.app's main window back to its saved
+    `original_bounds`, remove all active `agent_display` virtual displays in the named session,
+    and close the persistent session cleanly.
+    """
+    saved = load_virtual_display_state()
+    eff_session = str(saved.get("session") or session or DEFAULT_AGENT_DISPLAY_SESSION)
+    stopped_keepalive = _stop_virtual_display_keepalive_process(saved.get("keepalive_pid"))
+    restored_window = False
+    removed_ids: List[int] = []
+
+    try:
+        with dispatch_lock():
+            displays = cua.list_agent_displays(session=eff_session)
+            orig_bounds = saved.get("original_bounds")
+            if isinstance(orig_bounds, dict) and float(orig_bounds.get("w", 0)) > 0:
+                try:
+                    pid, wid, _ = _find_gemini_window_waiting_lease(cua, timeout_sec=5.0)
+                    with native_ax.session_focus_guard(pid):
+                        cua.set_window_frame(
+                            pid,
+                            wid,
+                            float(orig_bounds.get("x", 80)),
+                            float(orig_bounds.get("y", 80)),
+                            float(orig_bounds.get("w", 1200)),
+                            float(orig_bounds.get("h", 820)),
+                            session=eff_session,
+                        )
+                    restored_window = True
+                except Exception:
+                    restored_window = False
+
+            target_ids: List[int] = []
+            for d in displays:
+                if d.get("display_id") is not None:
+                    did = int(d["display_id"])
+                    if did not in target_ids:
+                        target_ids.append(did)
+            if not target_ids and saved.get("active") and saved.get("display_id") is not None:
+                target_ids.append(int(saved["display_id"]))
+
+            for did in target_ids:
+                try:
+                    cua.remove_agent_display(did, session=eff_session)
+                    removed_ids.append(did)
+                except Exception:
+                    pass
+
+            try:
+                cua.call("end_session", {"session": eff_session}, timeout=5.0)
+            except Exception:
+                pass
+
+            new_state = {
+                "active": False,
+                "session": eff_session,
+                "original_bounds": orig_bounds,
+                "removed_display_ids": removed_ids,
+                "restored_window": restored_window,
+                "keepalive_pid": None,
+                "disabled_at": round(time.time(), 3),
+            }
+            state_path = save_virtual_display_state(new_state)
+            return {
+                "ok": True,
+                "action": "off",
+                "active": False,
+                "session": eff_session,
+                "restored_window": restored_window,
+                "original_bounds": orig_bounds,
+                "removed_display_ids": removed_ids,
+                "stopped_keepalive": stopped_keepalive,
+                "state_file": str(state_path),
+            }
+    finally:
+        cua.end_session(force=cua.session == eff_session)
 
 
 def validate_authorizable_folder_path(target_path: Any, *, allow_home: bool = False) -> Path:
@@ -4761,13 +6113,20 @@ def read_authorized_folders(
                         raise _map_native_runtime_error(exc) from exc
 
                 sidebar_was_open = False
+                popup_menu_wid: Optional[int] = None
                 try:
                     sidebar_was_open, els = _prepare_new_task_view(cua, pid, window_id)
                     items = _open_folder_menu_items(cua, pid, window_id, els)
+                    popup_menu_wid = next(
+                        (int(it["menu_window_id"]) for it in items if it.get("menu_window_id") is not None and int(it["menu_window_id"]) != int(window_id)),
+                        None,
+                    )
                     clean = [{"name": it["name"], "path": it["path"], "resolved_path": it["resolved_path"]} for it in items]
                     _write_cached_folders(clean, account=eff_acct)
                     return clean
                 finally:
+                    if popup_menu_wid is not None:
+                        _dismiss_open_menu_if_any(cua, pid, popup_menu_wid)
                     _dismiss_open_menu_if_any(cua, pid, window_id)
                     _restore_sidebar(cua, pid, window_id, sidebar_was_open)
     finally:
@@ -5552,6 +6911,12 @@ def _probe_job_passive_readonly(meta: Dict[str, Any]) -> Dict[str, Any]:
     Zero-mutation passive probe of Gemini.app for `wait_for_job`:
     Does NOT acquire `session_focus_guard` restore, does NOT toggle sidebar, does NOT switch
     conversations, and does NOT touch clipboard or buttons.
+
+    Fast path (zero subprocess fork): when `meta` or `_CACHED_GEMINI_WINDOW` already holds a live
+    `(pid, window_id)` and SkyLight `is_window_on_current_space(window_id)` succeeds in-process,
+    probes via `NativeGeminiSession(pid, window_id=window_id)` directly without spawning `cua-driver`.
+    Transparently falls back to `cua.find_gemini_window()` if the PID restarted, window disappeared,
+    or SkyLight is unavailable.
     """
     conv_id = meta.get("conversation_id")
     expected_titles = [
@@ -5559,9 +6924,45 @@ def _probe_job_passive_readonly(meta: Dict[str, Any]) -> Dict[str, Any]:
         for t in (meta.get("window_title"), meta.get("title"))
         if t and str(t).strip()
     ]
+
+    cached_target = _get_cached_gemini_window(meta)
+    if cached_target is not None:
+        c_pid, c_wid = cached_target
+        if _is_pid_alive(c_pid) and native_ax.is_trusted():
+            on_cur = native_ax.is_window_on_current_space(c_wid)
+            if on_cur is False:
+                ax = native_ax._get_ax()
+                return {
+                    "available": False,
+                    "reason": "cross_space_or_native_ax_unavailable",
+                    "gemini_frontmost": bool(ax.is_pid_frontmost(c_pid)) if ax is not None else False,
+                    "human_idle_sec": float(ax.human_idle_seconds()) if ax is not None else 999.0,
+                    "view_matches_target": False,
+                    "in_process_fast_path": True,
+                }
+            if on_cur is True:
+                try:
+                    with _open_native_session(c_pid, c_wid) as nax:
+                        res_fast = nax.probe_passive_readonly(
+                            str(conv_id) if conv_id else None,
+                            expected_titles=expected_titles,
+                        )
+                        res_fast["available"] = True
+                        res_fast["in_process_fast_path"] = True
+                        _cache_gemini_window(c_pid, c_wid)
+                        return res_fast
+                except Exception:
+                    _clear_cached_gemini_window()
+        else:
+            _clear_cached_gemini_window()
+
     cua = CuaClient()
     try:
-        pid, _, win_info = _find_gemini_window_waiting_lease(cua, timeout_sec=3.0)
+        pid, wid, win_info = _find_gemini_window_waiting_lease(cua, timeout_sec=3.0)
+        _cache_gemini_window(pid, wid)
+        if isinstance(meta, dict) and pid > 0 and wid > 0:
+            meta["gemini_pid"] = int(pid)
+            meta["window_id"] = int(wid)
         if not _can_use_native_ax(win_info):
             ax = native_ax._get_ax()
             return {
@@ -5571,7 +6972,7 @@ def _probe_job_passive_readonly(meta: Dict[str, Any]) -> Dict[str, Any]:
                 "human_idle_sec": float(ax.human_idle_seconds()) if ax is not None else 999.0,
                 "view_matches_target": False,
             }
-        with _make_native_session(pid) as nax:
+        with _open_native_session(pid, wid) as nax:
             res = nax.probe_passive_readonly(
                 str(conv_id) if conv_id else None,
                 expected_titles=expected_titles,
@@ -5621,7 +7022,7 @@ def _sync_single_ui_step(
             with native_ax.session_focus_guard(pid):
                 if _can_use_native_ax(win_info):
                     try:
-                        with _make_native_session(pid) as nax:
+                        with _open_native_session(pid, window_id) as nax:
                             we_opened_sb = False
                             sidebar_row: Optional[Dict[str, Any]] = None
                             captured_cid: Optional[str] = None
@@ -6083,11 +7484,12 @@ def _attempt_single_account_ui_dispatch_unlocked(
     max_concurrent: int = DEFAULT_MAX_CONCURRENT_TASKS,
     target_workdir: Optional[Path] = None,
     authorized_folders: Optional[Sequence[Dict[str, str]]] = None,
+    virtual_display_mode: str = DEFAULT_VIRTUAL_DISPLAY_MODE,
 ) -> Dict[str, Any]:
     """
     Execute a single UI dispatch attempt on the currently active account inside `dispatch_lock`,
     enforcing concurrency preflight, optional safe conversation reuse (`--reuse-conversation`),
-    and Layer-2 (model popover quota/downgrade gate) + Layer-3 (composer quota banner gate).
+    cross-Space virtual-display rescue (`virtual_display_mode`), and Layer-2/Layer-3 quota gates.
     """
     mounted_folders: List[Dict[str, str]] = []
     window_title = ""
@@ -6098,6 +7500,7 @@ def _attempt_single_account_ui_dispatch_unlocked(
     observed_active_account: Optional[str] = active_account
     reused_conversation = False
     reuse_reason: Optional[str] = None
+    virtual_display_rescue_info: Optional[Dict[str, Any]] = None
 
     reuse_raw = (reuse_conversation or "").strip()
     reuse_auto = reuse_raw.lower() == "auto"
@@ -6110,6 +7513,10 @@ def _attempt_single_account_ui_dispatch_unlocked(
         else _read_cached_folders(account=observed_active_account)
     )
     eff_target_wd = target_workdir or (required_paths[0] if required_paths else None)
+    reuse_auth_folders = _enrich_folders_from_job_history(
+        eff_auth_folders,
+        target_workdir=eff_target_wd,
+    )
 
     def _resolve_targets(live_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         return _resolve_unique_folders(required_paths, live_items, allow_home=allow_home)
@@ -6118,7 +7525,7 @@ def _attempt_single_account_ui_dispatch_unlocked(
 
     if _can_use_native_ax(win_info):
         try:
-            with _make_native_session(pid) as nax:
+            with _open_native_session(pid, window_id) as nax:
                 we_opened_sidebar = False
                 we_opened_for_sb = False
                 try:
@@ -6157,19 +7564,19 @@ def _attempt_single_account_ui_dispatch_unlocked(
                             reuse_explicit_cid,
                             mode=mode,
                             target_workdir=eff_target_wd,
-                            authorized_folders=eff_auth_folders,
+                            authorized_folders=reuse_auth_folders,
                         )
                         reused_conversation = True
                         reuse_reason = "explicit"
                         we_opened_sidebar = we_opened_for_sb or bool(reuse_info.get("we_opened_sidebar"))
                     elif reuse_auto:
-                        for cand_cid in _find_reuse_candidates(eff_target_wd, sidebar_rows, eff_auth_folders):
+                        for cand_cid in _find_reuse_candidates(eff_target_wd, sidebar_rows, reuse_auth_folders):
                             try:
                                 reuse_info = nax.verify_reused_conversation(
                                     cand_cid,
                                     mode=mode,
                                     target_workdir=eff_target_wd,
-                                    authorized_folders=eff_auth_folders,
+                                    authorized_folders=reuse_auth_folders,
                                 )
                                 reused_conversation = True
                                 reuse_reason = "auto_same_workdir"
@@ -6255,6 +7662,8 @@ def _attempt_single_account_ui_dispatch_unlocked(
                         "started": started,
                         "conversation_id": conversation_id,
                         "active_account": observed_active_account,
+                        "gemini_pid": int(pid),
+                        "window_id": int(window_id),
                     }
                     if reused_conversation:
                         res_native["reused_conversation"] = True
@@ -6278,6 +7687,7 @@ def _attempt_single_account_ui_dispatch_unlocked(
 
     # CUA fallback path (also handles off-Space windows and native_ax FOLDER_MENU_EMPTY degradation)
     sidebar_was_open = False
+    ephemeral_vd_cleanup: Optional[Dict[str, Any]] = None
     try:
         we_opened_pre, sb_pre_els = _cua_ensure_sidebar_open(cua, pid, window_id)
         sidebar_was_open = not we_opened_pre
@@ -6301,12 +7711,12 @@ def _attempt_single_account_ui_dispatch_unlocked(
                 reuse_explicit_cid,
                 mode=mode,
                 target_workdir=eff_target_wd,
-                authorized_folders=eff_auth_folders,
+                authorized_folders=reuse_auth_folders,
             )
             reused_conversation = True
             reuse_reason = "explicit"
         elif reuse_auto:
-            for cand_cid in _find_reuse_candidates(eff_target_wd, cua_sidebar_rows, eff_auth_folders):
+            for cand_cid in _find_reuse_candidates(eff_target_wd, cua_sidebar_rows, reuse_auth_folders):
                 try:
                     reuse_info_cua, cur_els, _ = _cua_verify_and_select_reused_conversation(
                         cua,
@@ -6315,7 +7725,7 @@ def _attempt_single_account_ui_dispatch_unlocked(
                         cand_cid,
                         mode=mode,
                         target_workdir=eff_target_wd,
-                        authorized_folders=eff_auth_folders,
+                        authorized_folders=reuse_auth_folders,
                     )
                     reused_conversation = True
                     reuse_reason = "auto_same_workdir"
@@ -6330,7 +7740,7 @@ def _attempt_single_account_ui_dispatch_unlocked(
                     reuse_info_cua.get("chip_label", ""),
                     reuse_info_cua.get("chip_help", ""),
                     eff_target_wd,
-                    eff_auth_folders,
+                    reuse_auth_folders,
                 )
         else:
             _, cur_els = _prepare_new_view(cua, pid, window_id, mode=mode)
@@ -6354,8 +7764,8 @@ def _attempt_single_account_ui_dispatch_unlocked(
             except DelegateError as m_exc:
                 if m_exc.code != "FOLDER_MENU_EMPTY":
                     raise
-                # Last-resort zero-focus-steal fallback: reuse a verified idle same-workdir thread
-                tried_cands = _find_reuse_candidates(eff_target_wd, cua_sidebar_rows, eff_auth_folders)
+                # Layer 2 zero-menu fallback: reuse a verified idle thread covering target_workdir
+                tried_cands = _find_reuse_candidates(eff_target_wd, cua_sidebar_rows, reuse_auth_folders)
                 for cand_cid in tried_cands:
                     try:
                         reuse_info_cua, cur_els, _ = _cua_verify_and_select_reused_conversation(
@@ -6365,7 +7775,7 @@ def _attempt_single_account_ui_dispatch_unlocked(
                             cand_cid,
                             mode=mode,
                             target_workdir=eff_target_wd,
-                            authorized_folders=eff_auth_folders,
+                            authorized_folders=reuse_auth_folders,
                         )
                         reused_conversation = True
                         reuse_reason = "folder_menu_empty_fallback"
@@ -6374,24 +7784,159 @@ def _attempt_single_account_ui_dispatch_unlocked(
                             reuse_info_cua.get("chip_label", ""),
                             reuse_info_cua.get("chip_help", ""),
                             eff_target_wd,
-                            eff_auth_folders,
+                            reuse_auth_folders,
                         )
                         break
                     except DelegateError:
                         continue
-                if not reused_conversation:
-                    raise DelegateError(
-                        "Could not read Connected Folders menu items from Gemini.app. "
-                        "If Gemini.app is on another macOS Space, retry with --reuse-conversation <cid|auto> "
-                        "to continue an idle thread already mounted with this folder, or move Gemini.app to the current Space.",
-                        code="FOLDER_MENU_EMPTY",
-                        details={
-                            "on_current_space": win_info.get("on_current_space"),
-                            "is_on_screen": win_info.get("is_on_screen"),
-                            "window_id": window_id,
-                            "reuse_candidates_tried": tried_cands,
-                        },
-                    ) from m_exc
+
+                # Layer 3 virtual-display rescue: ONLY when off-Space (`on_current_space is False`)!
+                # Same-Space dispatches NEVER touch `agent_display` (strict 0-flicker invariant).
+                is_cross_space = win_info.get("on_current_space") is False
+                eff_vd_mode = validate_virtual_display_mode(virtual_display_mode)
+                vd_rescue_err: Optional[str] = None
+
+                if not reused_conversation and is_cross_space and eff_vd_mode in ("auto", "persistent"):
+                    vd_sess = DEFAULT_AGENT_DISPLAY_SESSION
+                    try:
+                        existing_vds = cua.list_agent_displays(session=vd_sess)
+                        reused_vd = bool(existing_vds)
+                        if not reused_vd and eff_vd_mode == "auto":
+                            fs_video_active, fs_video_reason = native_ax.is_fullscreen_video_active()
+                            if fs_video_active:
+                                raise DelegateError(
+                                    "Fullscreen video playback is actively preventing display sleep "
+                                    f"({fs_video_reason or 'PreventUserIdleDisplaySleep'}); skipping ephemeral "
+                                    "`--virtual-display auto` cold hotplug to avoid screen blackout / DRM handshake "
+                                    "flicker. Run `gemini-app-delegate display on` once to park Gemini.app on a "
+                                    "persistent virtual display, or retry with `--virtual-display persistent` / "
+                                    "`--reuse-conversation auto`.",
+                                    code="FULLSCREEN_VIDEO_ACTIVE_DISPLAY_HOTPLUG_SKIPPED",
+                                    details={
+                                        "on_current_space": win_info.get("on_current_space"),
+                                        "window_id": window_id,
+                                        "virtual_display_mode": eff_vd_mode,
+                                        "video_assertion": fs_video_reason,
+                                        "reuse_candidates_tried": tried_cands,
+                                        "suggested_commands": [
+                                            "gemini-app-delegate display on",
+                                            "gemini-app-delegate run --virtual-display persistent ...",
+                                            "gemini-app-delegate run --reuse-conversation auto ...",
+                                        ],
+                                    },
+                                )
+                        if existing_vds:
+                            vd_disp = existing_vds[0]
+                        else:
+                            vd_disp = cua.create_agent_display(session=vd_sess)
+
+                        orig_bounds = dict(win_info.get("bounds") or {})
+                        _verify_extended_virtual_display_not_mirrored(
+                            cua,
+                            vd_disp,
+                            orig_bounds=orig_bounds,
+                            created_now=not reused_vd,
+                            session=vd_sess,
+                        )
+                        parked = _compute_parked_window_frame(orig_bounds, vd_disp)
+                        if eff_vd_mode == "auto":
+                            ephemeral_vd_cleanup = {
+                                "session": vd_sess,
+                                "created_display_id": None if reused_vd else int(vd_disp["display_id"]),
+                                "original_bounds": orig_bounds,
+                                "moved_window": False,
+                            }
+                        cua.set_window_frame(
+                            pid,
+                            window_id,
+                            parked["x"],
+                            parked["y"],
+                            parked["w"],
+                            parked["h"],
+                            session=vd_sess,
+                        )
+                        if ephemeral_vd_cleanup is not None:
+                            ephemeral_vd_cleanup["moved_window"] = True
+                        if eff_vd_mode == "persistent":
+                            saved_vd = load_virtual_display_state()
+                            persist_orig = (
+                                dict(saved_vd["original_bounds"])
+                                if (
+                                    _window_bounds_on_display(orig_bounds, vd_disp)
+                                    and isinstance(saved_vd.get("original_bounds"), dict)
+                                )
+                                else (orig_bounds or {"x": 80, "y": 80, "w": 1200, "h": 820})
+                            )
+                            save_virtual_display_state(
+                                {
+                                    "active": True,
+                                    "session": vd_sess,
+                                    "display_id": int(vd_disp["display_id"]),
+                                    "display": vd_disp,
+                                    "pid": pid,
+                                    "window_id": window_id,
+                                    "original_bounds": persist_orig,
+                                    "parked_bounds": parked,
+                                    "reused_existing_display": reused_vd,
+                                    "keepalive_pid": saved_vd.get("keepalive_pid")
+                                    if _is_pid_alive(saved_vd.get("keepalive_pid"))
+                                    else None,
+                                    "enabled_at": round(time.time(), 3),
+                                }
+                            )
+
+                        _, cur_els = _prepare_new_view(cua, pid, window_id, mode=mode)
+                        clean_live, mounted_folders, cur_els = _cua_mount_folders(
+                            cua, pid, window_id, cur_els, _resolve_targets
+                        )
+                        _write_cached_folders(clean_live, account=observed_active_account)
+                        virtual_display_rescue_info = {
+                            "mode": eff_vd_mode,
+                            "display_id": int(vd_disp["display_id"]),
+                            "reused_existing_display": reused_vd,
+                            "ephemeral_cleaned_up": eff_vd_mode == "auto",
+                        }
+                    except DelegateError as vd_exc:
+                        if vd_exc.code in (
+                            "FOLDER_NOT_AUTHORIZED",
+                            "HOME_MOUNT_REFUSED",
+                            "FULLSCREEN_VIDEO_ACTIVE_DISPLAY_HOTPLUG_SKIPPED",
+                        ):
+                            raise
+                        vd_rescue_err = f"{vd_exc.code}: {vd_exc}"
+
+                if not reused_conversation and not mounted_folders:
+                    err_details: Dict[str, Any] = {
+                        "on_current_space": win_info.get("on_current_space"),
+                        "is_on_screen": win_info.get("is_on_screen"),
+                        "window_id": window_id,
+                        "reuse_candidates_tried": tried_cands,
+                        "virtual_display_mode": eff_vd_mode,
+                        "suggested_commands": [
+                            "gemini-app-delegate display on",
+                            "gemini-app-delegate run --virtual-display auto ...",
+                            "gemini-app-delegate run --reuse-conversation auto ...",
+                        ],
+                    }
+                    if vd_rescue_err:
+                        err_details["virtual_display_rescue_error"] = vd_rescue_err
+                    if is_cross_space:
+                        msg_hint = (
+                            "Could not read Connected Folders menu items while Gemini.app is on another macOS Space "
+                            "(e.g. during Fullscreen Video), and no idle conversation covering this workdir was available to reuse. "
+                            "Run `gemini-app-delegate display on` once before fullscreen video to park Gemini.app on a "
+                            "zero-flicker background virtual display, pass `--virtual-display auto` (or "
+                            "`gemini-app-delegate accounts config --virtual-display auto`), or pass `--reuse-conversation <cid|auto>`."
+                        )
+                        if vd_rescue_err:
+                            msg_hint += f" (Virtual display rescue failed: {vd_rescue_err})"
+                    else:
+                        msg_hint = (
+                            "Could not read Connected Folders menu items from Gemini.app. "
+                            "Retry with `--reuse-conversation <cid|auto>` to continue an idle thread already mounted "
+                            "with this folder, or verify Gemini.app's main window is responsive."
+                        )
+                    raise DelegateError(msg_hint, code="FOLDER_MENU_EMPTY", details=err_details) from m_exc
 
         if model or thinking or (guard_silent_downgrade and mode == "task"):
             model_selection_info, cur_els = _cua_select_model(
@@ -6460,9 +8005,13 @@ def _attempt_single_account_ui_dispatch_unlocked(
                         conversation_id = str(sel_row["conversation_id"])
                     break
                 time.sleep(0.25)
-                sb_post_els = cua.get_elements(pid, window_id, max_depth=14, max_elements=800, timeout_ms=4000)[
-                    "elements"
-                ]
+                sb_post_els = cua.get_elements(
+                    pid,
+                    window_id,
+                    max_depth=14,
+                    max_elements=SIDEBAR_READ_MAX_ELEMENTS,
+                    timeout_ms=4000,
+                )["elements"]
 
         res_cua: Dict[str, Any] = {
             "backend": backend_used,
@@ -6472,16 +8021,47 @@ def _attempt_single_account_ui_dispatch_unlocked(
             "started": started,
             "conversation_id": conversation_id,
             "active_account": observed_active_account,
+            "gemini_pid": int(pid),
+            "window_id": int(window_id),
         }
         if reused_conversation:
             res_cua["reused_conversation"] = True
             if reuse_reason:
                 res_cua["reuse_reason"] = reuse_reason
+        if virtual_display_rescue_info is not None:
+            res_cua["virtual_display_rescue"] = virtual_display_rescue_info
         return res_cua
     finally:
         _dismiss_open_popover_if_any(cua, pid, window_id)
         _dismiss_open_menu_if_any(cua, pid, window_id)
         _restore_sidebar(cua, pid, window_id, sidebar_was_open)
+        if ephemeral_vd_cleanup is not None:
+            vd_sess_clean = str(ephemeral_vd_cleanup.get("session") or DEFAULT_AGENT_DISPLAY_SESSION)
+            orig_b = ephemeral_vd_cleanup.get("original_bounds")
+            if ephemeral_vd_cleanup.get("moved_window") and isinstance(orig_b, dict) and float(orig_b.get("w", orig_b.get("width", 0)) or 0) > 0:
+                try:
+                    cua.set_window_frame(
+                        pid,
+                        window_id,
+                        float(orig_b.get("x", 80)),
+                        float(orig_b.get("y", 80)),
+                        float(orig_b.get("w", orig_b.get("width", 1200))),
+                        float(orig_b.get("h", orig_b.get("height", 820))),
+                        session=vd_sess_clean,
+                    )
+                except Exception:
+                    pass
+            created_did = ephemeral_vd_cleanup.get("created_display_id")
+            if created_did is not None:
+                try:
+                    cua.remove_agent_display(int(created_did), session=vd_sess_clean)
+                except Exception:
+                    pass
+                if not load_virtual_display_state().get("active"):
+                    try:
+                        cua.call("end_session", {"session": vd_sess_clean}, timeout=5.0)
+                    except Exception:
+                        pass
 
 
 def _probe_unknown_accounts_when_idle_unlocked(
@@ -6609,9 +8189,11 @@ def dispatch_task(
     title: Optional[str] = None,
     reuse_conversation: Optional[str] = None,
     max_concurrent: Optional[int] = None,
+    virtual_display: Optional[str] = None,
 ) -> Dict[str, Any]:
     config = load_accounts_config()
     eff_max_concurrent = _resolve_max_concurrent(max_concurrent, config)
+    eff_virtual_display = _resolve_virtual_display_mode(virtual_display, config)
     eff_threshold = validate_quota_threshold(
         quota_threshold if quota_threshold is not None else config.get("quota_threshold")
     )
@@ -6620,6 +8202,7 @@ def dispatch_task(
         direct_edit=direct_edit,
         thinking=thinking,
         quota_threshold=eff_threshold,
+        virtual_display=eff_virtual_display,
     )
 
     eff_account_req: Optional[str] = account
@@ -6724,6 +8307,7 @@ def dispatch_task(
 
     try:
         with dispatch_lock():
+            _touch_persistent_virtual_display_ttl(cua)
             pid, window_id, win_info = _find_gemini_window_waiting_lease(cua)
             with native_ax.session_focus_guard(pid):
                 initial_state = load_accounts_state()
@@ -6757,6 +8341,7 @@ def dispatch_task(
                             max_concurrent=eff_max_concurrent,
                             target_workdir=effective_workdir,
                             authorized_folders=_read_cached_folders(account=live_acct),
+                            virtual_display_mode=eff_virtual_display,
                         )
                     except DelegateError as exc:
                         can_auto_auth = exc.code == "FOLDER_NOT_AUTHORIZED" or (
@@ -6792,6 +8377,7 @@ def dispatch_task(
                                 max_concurrent=eff_max_concurrent,
                                 target_workdir=effective_workdir,
                                 authorized_folders=_read_cached_folders(account=live_acct),
+                                virtual_display_mode=eff_virtual_display,
                             )
                         elif exc.code == "FOLDER_NOT_AUTHORIZED":
                             raise _enrich_folder_not_authorized_error(exc, account=live_acct) from exc
@@ -7009,6 +8595,7 @@ def dispatch_task(
                                 max_concurrent=eff_max_concurrent,
                                 target_workdir=effective_workdir,
                                 authorized_folders=_read_cached_folders(account=cur_active),
+                                virtual_display_mode=eff_virtual_display,
                             )
                             dispatched_account = cur_active
                             dispatched_tier, _ = (
@@ -7054,6 +8641,7 @@ def dispatch_task(
                                         max_concurrent=eff_max_concurrent,
                                         target_workdir=effective_workdir,
                                         authorized_folders=_read_cached_folders(account=cur_active),
+                                        virtual_display_mode=eff_virtual_display,
                                     )
                                     dispatched_account = cur_active
                                     dispatched_tier, _ = (
@@ -7219,6 +8807,10 @@ def dispatch_task(
         "window_title": window_title,
         "sentinel": make_sentinel(job_id),
     }
+    if attempt_res.get("gemini_pid"):
+        meta["gemini_pid"] = int(attempt_res["gemini_pid"])
+    if attempt_res.get("window_id"):
+        meta["window_id"] = int(attempt_res["window_id"])
     if failover_history:
         meta["failover_history"] = failover_history
     if auto_authorized_records:
@@ -7230,6 +8822,8 @@ def dispatch_task(
         meta["reused_conversation"] = True
         if attempt_res.get("reuse_reason"):
             meta["reuse_reason"] = attempt_res["reuse_reason"]
+    if attempt_res.get("virtual_display_rescue"):
+        meta["virtual_display_rescue"] = attempt_res["virtual_display_rescue"]
     if inline_context_info is not None:
         meta["inline_context"] = inline_context_info
     if mode == "deep-research":
@@ -7483,6 +9077,15 @@ def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: floa
     deadline = time.monotonic() + float(timeout_sec)
     meta = load_job(job_id)
     mode = str(meta.get("mode") or "task")
+    # Ensure an active App-Lease is held in this waiting process (covers separate `wait <job_id>` invocations)
+    _APP_LEASE_CLIENT.renew_lease(job_id, lease_seconds=APP_LEASE_DEFAULT_SECONDS)
+    last_lease_renew = time.monotonic()
+
+    def _maybe_renew_app_lease(now_mono: float) -> None:
+        nonlocal last_lease_renew
+        if (now_mono - last_lease_renew) > APP_LEASE_RENEW_INTERVAL_SEC:
+            _APP_LEASE_CLIENT.renew_lease(job_id, lease_seconds=APP_LEASE_DEFAULT_SECONDS)
+            last_lease_renew = now_mono
 
     # 1. Task mode: 100% pure local result.md polling — NEVER spawns `log stream` or touches UI!
     if mode == "task":
@@ -7493,6 +9096,7 @@ def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: floa
                 _prune_in_flight_job(job_id)
                 return info
             now = time.monotonic()
+            _maybe_renew_app_lease(now)
             if now >= deadline:
                 info = inspect_job_status(job_id, check_ui=True, sync_ui=False)
                 if info["status"] in ("completed", "completed_no_sentinel"):
@@ -7566,6 +9170,7 @@ def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: floa
                 return local_info
 
             now = time.monotonic()
+            _maybe_renew_app_lease(now)
             if now >= deadline:
                 info = inspect_job_status(job_id, check_ui=True, sync_ui=True)
                 if info["status"] in ("completed", "completed_no_sentinel"):
@@ -7690,7 +9295,9 @@ def read_job_result(job_id: str) -> Dict[str, Any]:
 
 def run_doctor(cua: CuaClient) -> Dict[str, Any]:
     next_steps: List[str] = []
+    acct_cfg = load_accounts_config()
     acct_state = load_accounts_state()
+    vd_state = load_virtual_display_state()
     cached_folders = _read_cached_folders(account=acct_state.get("active_account"))
     ax_trusted = native_ax.is_trusted()
     notif_ready, notif_detail = probe_usernoted_log_watch()
@@ -7710,6 +9317,9 @@ def run_doctor(cua: CuaClient) -> Dict[str, Any]:
         "switch_lease_active": _read_active_switch_lease() is not None,
         "in_flight_file": str(_resolve_in_flight_file()),
         "in_flight_jobs_count": len(_load_active_in_flight_jobs()),
+        "virtual_display_state_file": str(_resolve_virtual_display_state_file()),
+        "virtual_display_mode": acct_cfg.get("virtual_display_mode", DEFAULT_VIRTUAL_DISPLAY_MODE),
+        "virtual_display_active": bool(vd_state.get("active")),
         "accounts_config_file": str(_resolve_accounts_config_file()),
         "accounts_state_file": str(_resolve_accounts_state_file()),
         "active_account": acct_state.get("active_account"),
@@ -7731,6 +9341,9 @@ def run_doctor(cua: CuaClient) -> Dict[str, Any]:
 
     if cua.binary:
         try:
+            live_vds = _touch_persistent_virtual_display_ttl(cua)
+            if live_vds is not None:
+                report["virtual_display_active"] = bool(live_vds)
             pid, wid, win = _find_gemini_window_waiting_lease(cua, timeout_sec=10.0)
             report["gemini_window"] = {
                 "pid": pid,
@@ -7740,6 +9353,11 @@ def run_doctor(cua: CuaClient) -> Dict[str, Any]:
             }
             report["fast_path_ready"] = bool(ax_trusted and win.get("on_current_space") is not False)
             report["ok"] = True
+            if win.get("on_current_space") is False and not report["virtual_display_active"]:
+                next_steps.append(
+                    "Gemini.app is on another macOS Space; before Fullscreen Video, run 'gemini-app-delegate display on' "
+                    "to park it on a zero-flicker background virtual display."
+                )
         except DelegateError as exc:
             report["error"] = str(exc)
             next_steps.append("Open /Applications/Gemini.app so its main window is available.")
@@ -7849,6 +9467,47 @@ MCP_TOOLS = [
                 "auto_authorize_folders": {"type": "boolean", "description": "Enable/disable automatic NSOpenPanel folder authorization in 'init' or 'config'."},
                 "prefer_highest_tier": {"type": "boolean", "description": "Enable/disable automatic switch back to highest tier when idle in 'config'."},
                 "lazy_quota_check": {"type": "boolean", "description": "Skip pre-dispatch Settings -> Usage limits popup unless high-water (>=80%) or cooldown recovery (default true)."},
+                "virtual_display_mode": {
+                    "type": "string",
+                    "enum": ["off", "auto", "persistent"],
+                    "description": "Cross-Space virtual display rescue policy ('off' default, 'auto' ephemeral rescue, 'persistent' keep parked).",
+                },
+            },
+        },
+    },
+    {
+        "name": "gemini_app_display",
+        "description": (
+            "Manage a persistent background macOS virtual display (`cua-driver agent_display` / `CGVirtualDisplay`) "
+            "so Gemini.app keeps an independent active Space (`on_current_space: true`) with zero interruption "
+            "while watching Fullscreen Video on the main display."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["status", "on", "off"],
+                    "default": "status",
+                    "description": "Virtual display operation: 'on' (create/reuse & park Gemini.app), 'status', or 'off' (restore window & remove display).",
+                },
+                "width": {
+                    "type": "integer",
+                    "default": DEFAULT_AGENT_DISPLAY_WIDTH,
+                    "minimum": 640,
+                    "description": "Virtual display logical width in points (default 1440).",
+                },
+                "height": {
+                    "type": "integer",
+                    "default": DEFAULT_AGENT_DISPLAY_HEIGHT,
+                    "minimum": 480,
+                    "description": "Virtual display logical height in points (default 900).",
+                },
+                "name": {
+                    "type": "string",
+                    "default": DEFAULT_AGENT_DISPLAY_NAME,
+                    "description": "Virtual display name shown to macOS WindowServer.",
+                },
             },
         },
     },
@@ -7939,6 +9598,15 @@ MCP_TOOLS = [
                     "description": (
                         "Preflight cap on sidebar in-progress conversations before filling the composer "
                         "(default 15, matching Gemini Tasks' concurrent running limit; 0 disables the preflight)."
+                    ),
+                },
+                "virtual_display": {
+                    "type": "string",
+                    "enum": ["off", "auto", "persistent"],
+                    "description": (
+                        "Cross-Space virtual display rescue policy when Gemini.app is on another Space and both "
+                        "async NSMenu read and idle thread reuse fail ('off' default for zero screen flash, "
+                        "'auto' ephemeral rescue, 'persistent' park on virtual display)."
                     ),
                 },
                 "auto_confirm": {
@@ -8080,6 +9748,7 @@ def _handle_mcp_tool(name: str, args: Dict[str, Any]) -> Any:
                 else None
             )
             pin_init = bool(args.get("pin_tiers", True))
+            vdm_init = str(args["virtual_display_mode"]) if args.get("virtual_display_mode") is not None else None
             return init_accounts_config(
                 cua,
                 scan=bool(args.get("scan", False)),
@@ -8087,6 +9756,7 @@ def _handle_mcp_tool(name: str, args: Dict[str, Any]) -> Any:
                 auto_switch=auto_sw_init,
                 auto_authorize_folders=auto_auth_init,
                 quota_threshold=qt_init,
+                virtual_display_mode=vdm_init,
                 force=bool(args.get("force", False)),
             )
         if action == "set_tier":
@@ -8115,14 +9785,30 @@ def _handle_mcp_tool(name: str, args: Dict[str, Any]) -> Any:
                 if "lazy_quota_check" in args and args["lazy_quota_check"] is not None
                 else None
             )
+            vdm = str(args["virtual_display_mode"]) if args.get("virtual_display_mode") is not None else None
             return update_or_inspect_accounts_config(
                 quota_threshold=qt,
                 auto_switch=auto_sw,
                 auto_authorize_folders=auto_auth,
                 prefer_highest_tier=pref_hi,
                 lazy_quota_check=lazy_q,
+                virtual_display_mode=vdm,
             )
         raise DelegateError(f"Unsupported gemini_app_accounts action: {action}", code="INVALID_ACTION")
+
+    if name == "gemini_app_display":
+        disp_action = str(args.get("action") or "status").strip().lower()
+        cua_vd = CuaClient(binary=cua.binary, session=DEFAULT_AGENT_DISPLAY_SESSION)
+        if disp_action == "status":
+            return inspect_virtual_display_status(cua_vd)
+        if disp_action == "on":
+            w = int(args.get("width") or DEFAULT_AGENT_DISPLAY_WIDTH)
+            h = int(args.get("height") or DEFAULT_AGENT_DISPLAY_HEIGHT)
+            nm = str(args.get("name") or DEFAULT_AGENT_DISPLAY_NAME)
+            return enable_virtual_display(cua_vd, width=w, height=h, name=nm, spawn_keepalive=True)
+        if disp_action == "off":
+            return disable_virtual_display(cua_vd)
+        raise DelegateError(f"Unsupported gemini_app_display action: {disp_action}", code="INVALID_ACTION")
 
     if name == "gemini_app_switch_account":
         if not args.get("email"):
@@ -8158,6 +9844,7 @@ def _handle_mcp_tool(name: str, args: Dict[str, Any]) -> Any:
             title=str(args["title"]) if args.get("title") is not None else None,
             reuse_conversation=str(args["reuse_conversation"]) if args.get("reuse_conversation") is not None else None,
             max_concurrent=int(args["max_concurrent"]) if args.get("max_concurrent") is not None else None,
+            virtual_display=str(args["virtual_display"]) if args.get("virtual_display") is not None else None,
         )
         if args.get("wait", False):
             return wait_for_job(meta["job_id"], timeout_sec=float(args.get("timeout_sec", 600)))
@@ -8377,6 +10064,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Quota threshold percentage (1..100, default 95).",
     )
+    p_acc_in.add_argument(
+        "--virtual-display",
+        choices=VALID_VIRTUAL_DISPLAY_MODES,
+        default=None,
+        help="Cross-Space virtual display rescue mode in accounts.json (off, auto, persistent; default: off).",
+    )
     p_acc_in.add_argument("--force", action="store_true", help="Force scan/re-pin even if tasks are active.")
     p_acc_in.add_argument("--json", action="store_true")
 
@@ -8407,8 +10100,33 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Lazy Layer-1 quota check (default: on — avoids opening Settings -> Usage limits on normal dispatches).",
     )
+    p_acc_cf.add_argument(
+        "--virtual-display",
+        choices=VALID_VIRTUAL_DISPLAY_MODES,
+        default=None,
+        help="Cross-Space virtual display rescue policy: off (default, zero screen flash), auto, or persistent.",
+    )
     p_acc_cf.add_argument("--default-account", default=None, help="Optional default --account value (email, 'auto', or 'none').")
     p_acc_cf.add_argument("--json", action="store_true")
+
+    p_disp = sub.add_parser(
+        "display",
+        help="Park Gemini.app on a persistent virtual display (`display on/off/status`) for zero-interruption Fullscreen Video work.",
+    )
+    p_disp.add_argument(
+        "display_action",
+        nargs="?",
+        choices=("on", "off", "status", "_keepalive"),
+        default="status",
+        help="Virtual display action: 'on', 'off', or 'status' (default).",
+    )
+    p_disp.add_argument("--width", type=int, default=DEFAULT_AGENT_DISPLAY_WIDTH, help="Virtual display width in points (default: 1440).")
+    p_disp.add_argument("--height", type=int, default=DEFAULT_AGENT_DISPLAY_HEIGHT, help="Virtual display height in points (default: 900).")
+    p_disp.add_argument("--name", default=DEFAULT_AGENT_DISPLAY_NAME, help="Virtual display name (default: 'Gemini Agent Display').")
+    p_disp.add_argument("--session", default=DEFAULT_AGENT_DISPLAY_SESSION, help=argparse.SUPPRESS)
+    p_disp.add_argument("--interval", type=float, default=AGENT_DISPLAY_KEEPALIVE_INTERVAL_SEC, help=argparse.SUPPRESS)
+    p_disp.add_argument("--no-keepalive", action="store_true", help="Do not spawn background 5-min TTL keepalive refresher on 'display on'.")
+    p_disp.add_argument("--json", action="store_true")
 
     p_run = sub.add_parser("run", help="Dispatch a Task, Ask, or Deep Research job to Gemini.app in the background.")
     p_run.add_argument(
@@ -8475,6 +10193,15 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Preflight limit on sidebar in-progress conversations before filling the composer "
             "(default: 15, or GEMINI_DELEGATE_MAX_CONCURRENT / accounts.json max_concurrent_tasks; 0 disables)."
+        ),
+    )
+    p_run.add_argument(
+        "--virtual-display",
+        choices=VALID_VIRTUAL_DISPLAY_MODES,
+        default=None,
+        help=(
+            "Cross-Space virtual display rescue policy when Gemini.app is on another Space and both "
+            "async NSMenu read and idle thread reuse fail (off, auto, persistent; default from accounts.json or off)."
         ),
     )
     p_run.add_argument(
@@ -8583,6 +10310,33 @@ def main(argv: Optional[List[str]] = None) -> int:
             _emit(read_available_models(cua, mode=args.mode))
             return 0
 
+        if args.cmd == "display":
+            cua_vd = CuaClient(binary=cua.binary, session=args.session or DEFAULT_AGENT_DISPLAY_SESSION)
+            cua_vd._preserve_session = True
+            if args.display_action == "_keepalive":
+                return _run_virtual_display_keepalive_loop(
+                    cua_vd,
+                    session=args.session or DEFAULT_AGENT_DISPLAY_SESSION,
+                    interval_sec=args.interval,
+                )
+            if args.display_action == "on":
+                _emit(
+                    enable_virtual_display(
+                        cua_vd,
+                        width=args.width,
+                        height=args.height,
+                        name=args.name,
+                        session=args.session or DEFAULT_AGENT_DISPLAY_SESSION,
+                        spawn_keepalive=not args.no_keepalive,
+                    )
+                )
+                return 0
+            if args.display_action == "off":
+                _emit(disable_virtual_display(cua_vd, session=args.session or DEFAULT_AGENT_DISPLAY_SESSION))
+                return 0
+            _emit(inspect_virtual_display_status(cua_vd, session=args.session or DEFAULT_AGENT_DISPLAY_SESSION))
+            return 0
+
         if args.cmd == "accounts":
             acmd = args.accounts_cmd or "list"
             if acmd == "list":
@@ -8610,6 +10364,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         auto_switch=auto_sw_in,
                         auto_authorize_folders=auto_auth_in,
                         quota_threshold=args.quota_threshold,
+                        virtual_display_mode=args.virtual_display,
                         force=args.force,
                     )
                 )
@@ -8632,6 +10387,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         prefer_highest_tier=pref_hi,
                         lazy_quota_check=lazy_q,
                         default_account=args.default_account,
+                        virtual_display_mode=args.virtual_display,
                     )
                 )
                 return 0
@@ -8652,6 +10408,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 direct_edit=args.direct,
                 thinking=args.thinking,
                 quota_threshold=args.quota_threshold,
+                virtual_display=args.virtual_display,
             )
 
             workdir = expand_real_path(args.workdir) if args.workdir else None
@@ -8682,6 +10439,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 title=args.title,
                 reuse_conversation=args.reuse_conversation,
                 max_concurrent=args.max_concurrent,
+                virtual_display=args.virtual_display,
             )
             if not args.wait:
                 _emit(meta)

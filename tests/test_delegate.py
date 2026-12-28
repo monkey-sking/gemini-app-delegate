@@ -5,6 +5,8 @@ import contextlib
 import json
 import os
 import re
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1116,6 +1118,7 @@ class TestMcpProtocolAndRepoHygiene(unittest.TestCase):
             "gemini_app_add_folder",
             "gemini_app_models",
             "gemini_app_accounts",
+            "gemini_app_display",
             "gemini_app_switch_account",
             "gemini_app_delegate",
             "gemini_app_status",
@@ -1135,6 +1138,14 @@ class TestMcpProtocolAndRepoHygiene(unittest.TestCase):
             acct_props["action"]["enum"],
             ["list", "quota", "scan", "init", "set_tier", "config"],
         )
+        self.assertEqual(acct_props["virtual_display_mode"]["enum"], ["off", "auto", "persistent"])
+
+        disp_props = tools_by_name["gemini_app_display"]["inputSchema"]["properties"]
+        self.assertEqual(disp_props["action"]["enum"], ["status", "on", "off"])
+        self.assertEqual(disp_props["action"]["default"], "status")
+        self.assertEqual(disp_props["width"]["default"], 1440)
+        self.assertEqual(disp_props["height"]["default"], 900)
+
         sw_schema = tools_by_name["gemini_app_switch_account"]["inputSchema"]
         self.assertEqual(sw_schema["required"], ["email"])
         self.assertEqual(sw_schema["properties"]["force"]["default"], False)
@@ -1151,6 +1162,7 @@ class TestMcpProtocolAndRepoHygiene(unittest.TestCase):
         self.assertEqual(delegate_props["auto_authorize_folder"]["default"], False)
         self.assertEqual(delegate_props["auto_confirm"]["default"], True)
         self.assertEqual(delegate_props["plan_confirm_timeout"]["default"], 45)
+        self.assertEqual(delegate_props["virtual_display"]["enum"], ["off", "auto", "persistent"])
 
     def test_no_hardcoded_personal_paths_in_repo(self):
         user_path_re = re.compile(r"/Users/[a-zA-Z0-9._-]+/")
@@ -1510,7 +1522,7 @@ class TestFolderOptimizationAndRouting(unittest.TestCase):
 
         self.assertEqual(
             actions,
-            [("AXRaise", 3001), ("AXRaise", 2001), ("AXRaise", 1001), ("ACTIVATE", 10)],
+            [("AXRaise", 3001), ("AXRaise", 2001), ("ACTIVATE", 10), ("AXRaise", 1001)],
         )
         self.assertEqual(set(released), {1000, 1001, 2000, 2001, 3000, 3001})
 
@@ -3807,7 +3819,7 @@ class TestCrossSpaceMenuReuseAndConcurrencyLimit(unittest.TestCase):
             els, menu_wid, checked = gad._cua_read_open_menu_elements(cua, 100, 200)
 
         self.assertEqual(menu_wid, 300)
-        self.assertEqual(checked, [200, 300])
+        self.assertEqual(checked, [300])
         items = gad.parse_folder_menu_items(els)
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["name"], "ProjectA")
@@ -4814,7 +4826,7 @@ class TestCausalityFocusGuardAndMacOS27IdleImmunity(unittest.TestCase):
             self.assertTrue(fg_steal._caused_focus_steal)
             self.assertFalse(fg_steal._disarmed_by_user)
             self.assertTrue(fg_steal.restore(only_if_gemini_raised=True))
-        self.assertEqual(actions, [("AXRaise", 1001), ("ACTIVATE", 10)])
+        self.assertEqual(actions, [("ACTIVATE", 10), ("AXRaise", 1001)])
 
         # 5. `restore_after_window_close` breaks immediately when user input ticks change during settle loop
         actions.clear()
@@ -4838,7 +4850,7 @@ class TestCausalityFocusGuardAndMacOS27IdleImmunity(unittest.TestCase):
             ax_close.activate_pid = _activate_then_user_types
             fg_close.restore_after_window_close(only_if_gemini_raised=True, settle_sec=0.12, interval_sec=0.02)
         # Only the 1st initial restore fired; settle loop exited immediately without yanking user back!
-        self.assertEqual(actions, [("AXRaise", 1001), ("ACTIVATE", 10)])
+        self.assertEqual(actions, [("ACTIVATE", 10), ("AXRaise", 1001)])
         self.assertEqual(ax_close.front_pid, 99)
 
 
@@ -5178,6 +5190,1369 @@ class TestEventDrivenWaitForJobAndBackfillRace(unittest.TestCase):
                     gad.LOCK_FILE,
                     gad.IN_FLIGHT_FILE,
                 ) = (orig_cache, orig_jobs, orig_lock, orig_inf)
+
+
+class TestCrossSpaceVirtualDisplayAndAsyncMenuWave(unittest.TestCase):
+    def test_cua_list_windows_every_layer_and_popup_menu_cleanup(self):
+        cua = gad.CuaClient(binary="/usr/bin/true")
+        calls = []
+
+        def fake_call(tool, payload=None, **kwargs):
+            calls.append((tool, dict(payload or {})))
+            if tool == "list_windows" and payload == {"pid": 4242}:
+                return {
+                    "windows": [
+                        {"pid": 4242, "window_id": 500, "layer": 0},
+                        {"pid": 4242, "window_id": 501, "layer": 103, "kind": "overlay"},
+                        {"pid": 4242, "window_id": 502, "layer": 101},
+                        {"pid": 4242, "window_id": 503, "layer": 101, "kind": "window_sharing_indicator"},
+                        {"pid": 9999, "window_id": 504, "layer": 101},
+                    ]
+                }
+            return {}
+
+        def fake_get_elements(pid, wid, **kwargs):
+            if wid == 502:
+                return {
+                    "elements": [
+                        {"role": "AXMenu", "element_token": "m:1"},
+                        {
+                            "role": "AXMenuItem",
+                            "title": "my-app",
+                            "value": "~/dev/my-app",
+                            "enabled": True,
+                            "element_token": "m:2",
+                        },
+                    ],
+                    "truncated": False,
+                }
+            return {"elements": [], "truncated": False}
+
+        with mock.patch.object(cua, "call", side_effect=fake_call), mock.patch.object(
+            cua, "get_elements", side_effect=fake_get_elements
+        ):
+            wins = gad._cua_list_windows_every_layer(cua, 4242)
+            self.assertEqual(len(wins), 5)
+            els, menu_wid, checked = gad._cua_read_open_menu_elements(cua, 4242, 500)
+
+        self.assertEqual(calls[0], ("list_windows", {"pid": 4242}))
+        self.assertEqual(menu_wid, 502)
+        # Layer-101 popup window (502) has priority 0, scanned before layer-103 (501) and main window (500);
+        # window_sharing_indicator (503) and other PID (504) are ignored.
+        self.assertEqual(checked, [502])
+        self.assertEqual(gad.parse_folder_menu_items(els)[0]["name"], "my-app")
+
+        # Fallback to {"app": "Gemini"} when {"pid": pid} raises or returns malformed data.
+        fb_calls = []
+
+        def fake_call_fallback(tool, payload=None, **kwargs):
+            fb_calls.append((tool, dict(payload or {})))
+            if payload == {"pid": 4242}:
+                raise gad.DelegateError("pid query unsupported", code="CUA_CALL_FAILED")
+            if payload == {"app": "Gemini"}:
+                return {"windows": [{"pid": 4242, "window_id": 500, "layer": 0}]}
+            return {}
+
+        with mock.patch.object(cua, "call", side_effect=fake_call_fallback):
+            fb_wins = gad._cua_list_windows_every_layer(cua, 4242)
+        self.assertEqual(fb_calls, [("list_windows", {"pid": 4242}), ("list_windows", {"app": "Gemini"})])
+        self.assertEqual([w["window_id"] for w in fb_wins], [500])
+
+        # Verify _cua_mount_folders dismisses separate layer-101 popup menu_window_id if resolve_targets raises.
+        dismissed_wids = []
+        with mock.patch(
+            "gemini_app_delegate.cli._open_folder_menu_items",
+            return_value=[
+                {
+                    "name": "other-app",
+                    "path": "~/dev/other-app",
+                    "resolved_path": "/tmp/other-app",
+                    "element_token": "m:9",
+                    "menu_window_id": 502,
+                }
+            ],
+        ), mock.patch(
+            "gemini_app_delegate.cli._dismiss_open_menu_if_any",
+            side_effect=lambda _c, _p, wid, **kw: dismissed_wids.append(wid),
+        ):
+            with self.assertRaises(gad.DelegateError) as ctx_unauth:
+                gad._cua_mount_folders(
+                    cua,
+                    4242,
+                    500,
+                    [],
+                    lambda _items: (_ for _ in ()).throw(
+                        gad.DelegateError("missing folder", code="FOLDER_NOT_AUTHORIZED")
+                    ),
+                )
+        self.assertEqual(ctx_unauth.exception.code, "FOLDER_NOT_AUTHORIZED")
+        self.assertEqual(dismissed_wids, [502])
+
+    def test_open_folder_menu_items_concurrent_async_poll_and_user_busy_retry(self):
+        cua = gad.CuaClient(binary="/usr/bin/true")
+        chip_els = [{"role": "AXButton", "label": "文件夹", "element_token": "chip:1"}]
+        menu_opened_evt = gad.threading.Event()
+        click_released_evt = gad.threading.Event()
+
+        def blocking_click_token(pid, wid, tok, **kwargs):
+            menu_opened_evt.set()
+            # Simulate AppKit NSEventTrackingRunLoopMode holding AXPress for 0.45s before -25204 timeout.
+            click_released_evt.wait(timeout=0.45)
+            return {"ax_error": -25204, "ignored": True}
+
+        def concurrent_read_menu(cua_arg, pid_arg, wid_arg):
+            if not menu_opened_evt.is_set():
+                return ([], wid_arg, [wid_arg])
+            return (
+                [
+                    {"role": "AXMenu", "element_token": "p:1"},
+                    {
+                        "role": "AXMenuItem",
+                        "title": "alpha-repo",
+                        "value": "~/dev/alpha-repo",
+                        "enabled": True,
+                        "element_token": "p:2",
+                    },
+                ],
+                777,
+                [777],
+            )
+
+        with mock.patch.object(cua, "click_token", side_effect=blocking_click_token), mock.patch(
+            "gemini_app_delegate.cli._cua_read_open_menu_elements", side_effect=concurrent_read_menu
+        ):
+            t0 = time.monotonic()
+            items = gad._open_folder_menu_items(
+                cua, 100, 200, chip_els, attempts=1, poll_timeout_sec=1.0, poll_interval_sec=0.02
+            )
+            elapsed = time.monotonic() - t0
+            click_released_evt.set()
+            cua.cleanup_pending_menu_clicks(timeout=0.5)
+
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["name"], "alpha-repo")
+        self.assertEqual(items[0]["menu_window_id"], 777)
+        # Must return as soon as the menu appears without waiting 0.45s for click_token to finish!
+        self.assertLess(elapsed, 0.30)
+
+        # Scenario B: Transient user_busy payload + user_busy exception retry -> succeeds on 3rd click.
+        busy_attempts = {"count": 0}
+
+        def flaky_busy_click(pid, wid, tok, **kwargs):
+            busy_attempts["count"] += 1
+            if busy_attempts["count"] == 1:
+                return {"status": "user_busy"}
+            if busy_attempts["count"] == 2:
+                raise gad.DelegateError("cua user_busy", code="CUA_CALL_FAILED", details={"stderr": "user_busy"})
+            return {"ok": True}
+
+        def menu_on_third(cua_arg, pid_arg, wid_arg):
+            if busy_attempts["count"] < 3:
+                return ([], wid_arg, [wid_arg])
+            return (
+                [
+                    {"role": "AXMenu", "element_token": "p:1"},
+                    {
+                        "role": "AXMenuItem",
+                        "title": "beta-repo",
+                        "value": "~/dev/beta-repo",
+                        "enabled": True,
+                        "element_token": "p:3",
+                    },
+                ],
+                778,
+                [778],
+            )
+
+        with mock.patch.object(cua, "click_token", side_effect=flaky_busy_click), mock.patch.object(
+            cua, "get_elements", return_value={"elements": chip_els}
+        ), mock.patch(
+            "gemini_app_delegate.cli._cua_read_open_menu_elements", side_effect=menu_on_third
+        ), mock.patch("gemini_app_delegate.cli.CUA_USER_BUSY_RETRY_DELAY_SEC", 0.01):
+            recovered = gad._open_folder_menu_items(
+                cua, 100, 200, chip_els, attempts=1, poll_timeout_sec=0.5, poll_interval_sec=0.01
+            )
+        self.assertEqual(busy_attempts["count"], 3)
+        self.assertEqual(recovered[0]["name"], "beta-repo")
+
+        # Scenario C: Exhausting CUA_USER_BUSY_MAX_RETRIES raises CUA_USER_BUSY cleanly.
+        with mock.patch.object(
+            cua, "click_token", return_value={"status": "user_busy"}
+        ), mock.patch.object(
+            cua, "get_elements", return_value={"elements": chip_els}
+        ), mock.patch(
+            "gemini_app_delegate.cli._cua_read_open_menu_elements", return_value=([], 200, [200])
+        ), mock.patch("gemini_app_delegate.cli.CUA_USER_BUSY_RETRY_DELAY_SEC", 0.01):
+            with self.assertRaises(gad.DelegateError) as ctx_busy:
+                gad._open_folder_menu_items(
+                    cua, 100, 200, chip_els, attempts=1, poll_timeout_sec=0.2, poll_interval_sec=0.01
+                )
+        self.assertEqual(ctx_busy.exception.code, "CUA_USER_BUSY")
+
+    def test_find_reuse_candidates_parent_mount_narrowest_first_and_cross_space_zero_menu_reuse(self):
+        cua = gad.CuaClient(binary="/usr/bin/true")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td).resolve()
+            fake_home = td_path / "fake-home"
+            broad_root = fake_home / "workspace"
+            mid_parent = broad_root / "suite"
+            target_proj = mid_parent / "service-alpha"
+            sibling_proj = mid_parent / "service-beta"
+            for p in (target_proj, sibling_proj):
+                p.mkdir(parents=True)
+
+            orig_cache, orig_jobs, orig_cfg = gad.CACHE_DIR, gad.JOBS_DIR, gad.ACCOUNTS_CONFIG_FILE
+            try:
+                gad.CACHE_DIR = td_path / "cache"
+                gad.JOBS_DIR = gad.CACHE_DIR / "jobs"
+                gad.ACCOUNTS_CONFIG_FILE = td_path / "config" / "accounts.json"
+
+                now = time.time()
+                # 1. Home-mounted job must NEVER match non-home target_proj.
+                gad.save_job(
+                    {
+                        "job_id": "gem-home-only",
+                        "mode": "task",
+                        "status": "completed",
+                        "conversation_id": "c_home",
+                        "workdir": str(fake_home / "notes"),
+                        "mounted_folders": [{"name": "fake-home", "path": str(fake_home), "resolved_path": str(fake_home)}],
+                        "created_ts": now - 10,
+                    }
+                )
+                # 2. Disjoint historical sibling job (used to enrich anti-cross-contamination conflict detection!).
+                gad.save_job(
+                    {
+                        "job_id": "gem-sibling-beta",
+                        "mode": "task",
+                        "status": "completed",
+                        "conversation_id": "c_beta_hist",
+                        "workdir": str(sibling_proj),
+                        "mounted_folders": [{"name": "suite", "path": str(mid_parent), "resolved_path": str(mid_parent)}],
+                        "created_ts": now - 9,
+                    }
+                )
+                # 3. Parent-mounted thread contaminated by sibling project name in title -> MUST be rejected!
+                gad.save_job(
+                    {
+                        "job_id": "gem-contaminated",
+                        "title": "[service-beta] Refactor audio pipeline",
+                        "mode": "task",
+                        "status": "completed",
+                        "conversation_id": "c_contaminated",
+                        "workdir": str(mid_parent),
+                        "mounted_folders": [{"name": "suite", "path": str(mid_parent), "resolved_path": str(mid_parent)}],
+                        "created_ts": now - 8,
+                    }
+                )
+                # 4. Broader parent mount (`broad_root`).
+                gad.save_job(
+                    {
+                        "job_id": "gem-broad-parent",
+                        "title": "Workspace maintenance",
+                        "mode": "task",
+                        "status": "completed",
+                        "conversation_id": "c_broad",
+                        "workdir": str(broad_root),
+                        "mounted_folders": [
+                            {"name": "workspace", "path": str(broad_root), "resolved_path": str(broad_root)}
+                        ],
+                        "created_ts": now - 5,
+                    }
+                )
+                # 5. Narrower parent mount (`mid_parent`) -> MUST rank ahead of `c_broad` even though slightly older!
+                gad.save_job(
+                    {
+                        "job_id": "gem-narrow-parent",
+                        "title": "Suite shared helpers",
+                        "mode": "task",
+                        "status": "completed",
+                        "conversation_id": "c_narrow",
+                        "workdir": str(mid_parent),
+                        "mounted_folders": [{"name": "suite", "path": str(mid_parent), "resolved_path": str(mid_parent)}],
+                        "created_ts": now - 7,
+                    }
+                )
+                # 6. Exact workdir match -> MUST rank #1.
+                gad.save_job(
+                    {
+                        "job_id": "gem-exact-alpha",
+                        "title": "[service-alpha] Initial bootstrap",
+                        "mode": "task",
+                        "status": "completed",
+                        "conversation_id": "c_exact",
+                        "workdir": str(target_proj),
+                        "mounted_folders": [{"name": "suite", "path": str(mid_parent), "resolved_path": str(mid_parent)}],
+                        "created_ts": now - 20,
+                    }
+                )
+
+                sidebar_rows = [
+                    {"conversation_id": "c_home", "description": "Home notes", "in_progress": False},
+                    {"conversation_id": "c_contaminated", "description": "Suite task", "in_progress": False},
+                    {"conversation_id": "c_broad", "description": "Workspace maintenance", "in_progress": False},
+                    {"conversation_id": "c_narrow", "description": "Suite shared helpers", "in_progress": False},
+                    {"conversation_id": "c_exact", "description": "service-alpha bootstrap", "in_progress": False},
+                ]
+
+                with mock.patch("pathlib.Path.home", return_value=fake_home):
+                    enriched = gad._enrich_folders_from_job_history([], target_workdir=target_proj)
+                    enriched_paths = {item["resolved_path"] for item in enriched}
+                    self.assertIn(str(mid_parent), enriched_paths)
+                    self.assertIn(str(sibling_proj), enriched_paths)
+
+                    cands = gad._find_reuse_candidates(target_proj, sidebar_rows, authorized_folders=[])
+                self.assertEqual(cands, ["c_exact", "c_narrow", "c_broad"])
+
+                # End-to-end cross-Space (`on_current_space=False`) + `FOLDER_MENU_EMPTY` with ONLY parent-mounted `c_narrow`
+                # idle in sidebar and empty `folders_cache.json`: succeeds with zero menu items and zero virtual display!
+                sb_els = [
+                    {
+                        "role": "AXButton",
+                        "identifier": "sidebar.conversation.c_narrow",
+                        "description": "Suite shared helpers",
+                        "selected": True,
+                        "element_token": "s1:1",
+                    },
+                    {"role": "AXButton", "identifier": "new_chat", "label": "发起新对话", "element_token": "s1:2"},
+                ]
+                reused_els = [
+                    {"role": "AXWindow", "title": "Gemini - Suite shared helpers"},
+                    {
+                        "role": "AXButton",
+                        "identifier": "sidebar.conversation.c_narrow",
+                        "description": "Suite shared helpers",
+                        "selected": True,
+                        "element_token": "s1:1",
+                    },
+                    {"role": "AXButton", "identifier": "new_chat", "label": "发起新对话", "element_token": "s1:2"},
+                    {"role": "AXButton", "label": "移除", "element_token": "s2:1"},
+                    {"role": "AXButton", "label": "suite", "help": str(mid_parent), "element_token": "s2:2"},
+                    {"role": "AXTextArea", "description": "分配任务", "element_token": "s2:3"},
+                ]
+                send_els = list(reused_els) + [
+                    {"role": "AXButton", "identifier": "send_button", "label": "提交", "enabled": True, "element_token": "s2:4"}
+                ]
+                after_els = [
+                    {"role": "AXWindow", "title": "Gemini - Suite shared helpers"},
+                    {"role": "AXButton", "identifier": "stop_button", "label": "停止回答", "element_token": "s3:1"},
+                ]
+                seq = iter([sb_els, reused_els, send_els, after_els])
+
+                with mock.patch("pathlib.Path.home", return_value=fake_home), mock.patch.object(
+                    cua, "find_gemini_window", return_value=(100, 200, {"on_current_space": False, "is_on_screen": False})
+                ), mock.patch.object(
+                    cua, "get_elements", side_effect=lambda *a, **kw: {"elements": next(seq, after_els)}
+                ), mock.patch.object(cua, "type_into") as m_type, mock.patch.object(
+                    cua, "click_token"
+                ) as m_click, mock.patch.object(cua, "create_agent_display") as m_vd_create, mock.patch(
+                    "gemini_app_delegate.cli._prepare_new_view", return_value=(True, reused_els)
+                ), mock.patch(
+                    "gemini_app_delegate.cli._cua_mount_folders",
+                    side_effect=gad.DelegateError("empty off-space menu", code="FOLDER_MENU_EMPTY"),
+                ), mock.patch("gemini_app_delegate.cli._dismiss_open_menu_if_any"), mock.patch(
+                    "gemini_app_delegate.cli._dismiss_open_popover_if_any"
+                ), mock.patch("gemini_app_delegate.cli._restore_sidebar"):
+                    meta = gad.dispatch_task(
+                        cua,
+                        prompt="Update service-alpha inside parent mount",
+                        workdir=target_proj,
+                        extra_folders=[],
+                        context_files=[],
+                        result_file=None,
+                        direct_edit=False,
+                        allow_home=False,
+                        caller="antigravity",
+                        mode="task",
+                        virtual_display="auto",
+                    )
+
+                self.assertTrue(meta["reused_conversation"])
+                self.assertEqual(meta["reuse_reason"], "folder_menu_empty_fallback")
+                self.assertEqual(meta["conversation_id"], "c_narrow")
+                self.assertEqual(meta["mounted_folders"][0]["resolved_path"], str(mid_parent))
+                m_vd_create.assert_not_called()
+                m_type.assert_called_once()
+                m_click.assert_called_once()
+                gad._prune_in_flight_job(meta["job_id"])
+            finally:
+                gad.CACHE_DIR, gad.JOBS_DIR, gad.ACCOUNTS_CONFIG_FILE = orig_cache, orig_jobs, orig_cfg
+
+    def test_virtual_display_lifecycle_mcp_keepalive_mirror_guard_and_modes(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td).resolve()
+            proj_dir = td_path / "my-app"
+            proj_dir.mkdir(parents=True)
+            orig_cache, orig_jobs, orig_cfg, orig_vd, orig_lock, orig_inf = (
+                gad.CACHE_DIR,
+                gad.JOBS_DIR,
+                gad.ACCOUNTS_CONFIG_FILE,
+                gad.VIRTUAL_DISPLAY_STATE_FILE,
+                gad.LOCK_FILE,
+                gad.IN_FLIGHT_FILE,
+            )
+            try:
+                gad.CACHE_DIR = td_path / "cache"
+                gad.JOBS_DIR = gad.CACHE_DIR / "jobs"
+                gad.ACCOUNTS_CONFIG_FILE = td_path / "config" / "accounts.json"
+                gad.VIRTUAL_DISPLAY_STATE_FILE = gad.CACHE_DIR / "virtual_display.json"
+                gad.LOCK_FILE = gad.CACHE_DIR / "dispatch.lock"
+                gad.IN_FLIGHT_FILE = gad.CACHE_DIR / "in_flight.json"
+
+                # 1. Mirrored virtual display guard (`(0, 0)` origin regression #9185): immediate removal + error.
+                cua_mirror = gad.CuaClient(binary="/usr/bin/true", session=gad.DEFAULT_AGENT_DISPLAY_SESSION)
+                with mock.patch.object(cua_mirror, "list_agent_displays", return_value=[]), mock.patch.object(
+                    cua_mirror,
+                    "create_agent_display",
+                    return_value={"display_id": 99, "x": 0, "y": 0, "width": 1440, "height": 900},
+                ), mock.patch.object(
+                    cua_mirror,
+                    "find_gemini_window",
+                    return_value=(100, 200, {"bounds": {"x": 80, "y": 80, "w": 1200, "h": 820}, "on_current_space": False}),
+                ), mock.patch.object(cua_mirror, "remove_agent_display") as m_rm_mirror:
+                    with self.assertRaises(gad.DelegateError) as ctx_mir:
+                        gad.enable_virtual_display(cua_mirror)
+                self.assertEqual(ctx_mir.exception.code, "VIRTUAL_DISPLAY_MIRRORED_UNSAFE")
+                m_rm_mirror.assert_called_once_with(99, session=gad.DEFAULT_AGENT_DISPLAY_SESSION)
+
+                # 2. Keepalive spawn helper + loop exit behavior.
+                self.assertIsNone(gad._start_virtual_display_keepalive_process("/usr/bin/true"))
+                fake_popen_proc = mock.MagicMock(pid=54321)
+                with mock.patch("subprocess.Popen", return_value=fake_popen_proc) as m_popen:
+                    ka_pid = gad._start_virtual_display_keepalive_process("/opt/homebrew/bin/cua-driver", session="custom-vd")
+                self.assertEqual(ka_pid, 54321)
+                m_popen.assert_called_once()
+
+                gad.save_virtual_display_state({"active": True, "session": "custom-vd", "keepalive_pid": os.getpid()})
+                ka_list_calls = []
+
+                def fake_ka_list(*, session=None):
+                    ka_list_calls.append(session)
+                    # Mark inactive after first heartbeat so the loop exits cleanly on next tick.
+                    gad.save_virtual_display_state({"active": False, "session": "custom-vd"})
+                    return [{"display_id": 7, "x": 1728, "y": 0, "width": 1440, "height": 900}]
+
+                with mock.patch("time.sleep"), mock.patch.object(
+                    cua_mirror, "list_agent_displays", side_effect=fake_ka_list
+                ):
+                    rc = gad._run_virtual_display_keepalive_loop(cua_mirror, session="custom-vd", interval_sec=5.0)
+                self.assertEqual(rc, 0)
+                self.assertEqual(ka_list_calls, ["custom-vd"])
+
+                # 3. `display on | status | off` + custom session preservation + MCP `gemini_app_display`.
+                cua_custom = gad.CuaClient(binary="/usr/bin/true", session="custom-vd")
+                ext_disp = {"display_id": 77, "x": 1728, "y": 0, "width": 1440, "height": 900}
+                win_state = {"bounds": {"x": 100, "y": 90, "w": 1180, "h": 800}, "on_current_space": False, "is_on_screen": False}
+
+                def fake_set_frame(pid, wid, x, y, w, h, *, session=None):
+                    win_state["bounds"] = {"x": x, "y": y, "w": w, "h": h}
+                    win_state["on_current_space"] = x >= 1728
+                    win_state["is_on_screen"] = x >= 1728
+                    return {"ok": True}
+
+                with mock.patch.object(cua_custom, "list_agent_displays", side_effect=[[], [ext_disp], [ext_disp]]), mock.patch.object(
+                    cua_custom, "create_agent_display", return_value=ext_disp
+                ) as m_create_vd, mock.patch.object(
+                    cua_custom, "find_gemini_window", side_effect=lambda: (100, 200, dict(win_state))
+                ), mock.patch.object(
+                    cua_custom, "set_window_frame", side_effect=fake_set_frame
+                ) as m_set_frame, mock.patch.object(
+                    cua_custom, "remove_agent_display", return_value={"ok": True}
+                ) as m_remove_vd, mock.patch.object(
+                    cua_custom, "call", return_value={"ok": True}
+                ) as m_raw_call, mock.patch(
+                    "gemini_app_delegate.cli._start_virtual_display_keepalive_process", return_value=65432
+                ), mock.patch(
+                    "gemini_app_delegate.cli._is_pid_alive", return_value=True
+                ), mock.patch(
+                    "gemini_app_delegate.cli._stop_virtual_display_keepalive_process", return_value=True
+                ) as m_stop_ka:
+                    on_res = gad.enable_virtual_display(cua_custom, session="custom-vd", spawn_keepalive=True)
+                    self.assertTrue(on_res["active"])
+                    self.assertEqual(on_res["display_id"], 77)
+                    self.assertEqual(on_res["keepalive_pid"], 65432)
+                    self.assertTrue(on_res["gemini_window"]["on_virtual_display"])
+                    # Custom active display session MUST NOT be destroyed by end_session during `on` or `status`!
+                    self.assertEqual(m_raw_call.call_count, 0)
+
+                    st_res = gad.inspect_virtual_display_status(cua_custom, session="custom-vd")
+                    self.assertTrue(st_res["active"])
+                    self.assertTrue(st_res["keepalive_running"])
+                    self.assertTrue(st_res["gemini_window"]["on_virtual_display"])
+                    self.assertEqual(m_raw_call.call_count, 0)
+
+                    off_res = gad.disable_virtual_display(cua_custom, session="custom-vd")
+                    self.assertFalse(off_res["active"])
+                    self.assertTrue(off_res["restored_window"])
+                    self.assertTrue(off_res["stopped_keepalive"])
+                    self.assertEqual(off_res["removed_display_ids"], [77])
+                    m_stop_ka.assert_called_once_with(65432)
+                    m_remove_vd.assert_called_once_with(77, session="custom-vd")
+                    self.assertEqual(win_state["bounds"], {"x": 100.0, "y": 90.0, "w": 1180.0, "h": 800.0})
+                    self.assertEqual(m_create_vd.call_count, 1)
+                    self.assertEqual(m_set_frame.call_count, 2)
+
+                with mock.patch("gemini_app_delegate.cli.enable_virtual_display", return_value={"ok": True, "action": "on"}) as m_mcp_on, mock.patch(
+                    "gemini_app_delegate.cli.inspect_virtual_display_status", return_value={"ok": True, "action": "status"}
+                ) as m_mcp_st, mock.patch(
+                    "gemini_app_delegate.cli.disable_virtual_display", return_value={"ok": True, "action": "off"}
+                ) as m_mcp_off:
+                    self.assertEqual(gad._handle_mcp_tool("gemini_app_display", {"action": "on"})["action"], "on")
+                    self.assertEqual(gad._handle_mcp_tool("gemini_app_display", {})["action"], "status")
+                    self.assertEqual(gad._handle_mcp_tool("gemini_app_display", {"action": "off"})["action"], "off")
+                    m_mcp_on.assert_called_once()
+                    m_mcp_st.assert_called_once()
+                    m_mcp_off.assert_called_once()
+                    with self.assertRaises(gad.DelegateError) as ctx_bad_act:
+                        gad._handle_mcp_tool("gemini_app_display", {"action": "bogus"})
+                    self.assertEqual(ctx_bad_act.exception.code, "INVALID_ACTION")
+
+                # 4. Dispatch `virtual_display_mode` policies: same-Space invariant vs cross-Space `off` / `auto` / `persistent`.
+                cua_disp = gad.CuaClient(binary="/usr/bin/true")
+                sb_empty = [{"role": "AXButton", "identifier": "new_chat", "label": "发起新对话", "element_token": "s1:1"}]
+                comp_els = [{"role": "AXTextArea", "description": "分配任务", "element_token": "s2:1"}]
+                send_els = comp_els + [
+                    {"role": "AXButton", "identifier": "send_button", "label": "提交", "enabled": True, "element_token": "s2:2"}
+                ]
+                after_els = [
+                    {"role": "AXWindow", "title": "Gemini - my-app"},
+                    {"role": "AXButton", "identifier": "stop_button", "label": "停止回答", "element_token": "s3:1"},
+                    {"role": "AXButton", "identifier": "new_chat", "label": "发起新对话", "element_token": "s1:1"},
+                    {
+                        "role": "AXButton",
+                        "identifier": "sidebar.conversation.c_vd_new",
+                        "description": "my-app task",
+                        "selected": True,
+                        "element_token": "s3:2",
+                    },
+                ]
+
+                # 4a. Same-Space (`on_current_space=True`) + `virtual_display='auto'` -> NEVER triggers virtual display!
+                with mock.patch.object(
+                    cua_disp,
+                    "find_gemini_window",
+                    return_value=(100, 200, {"on_current_space": True, "is_on_screen": True, "bounds": {"x": 50, "y": 50, "w": 1200, "h": 800}}),
+                ), mock.patch("gemini_app_delegate.cli._can_use_native_ax", return_value=False), mock.patch.object(
+                    cua_disp, "get_elements", return_value={"elements": sb_empty}
+                ), mock.patch("gemini_app_delegate.cli._prepare_new_view", return_value=(False, comp_els)), mock.patch(
+                    "gemini_app_delegate.cli._cua_mount_folders",
+                    side_effect=gad.DelegateError("empty same-space menu", code="FOLDER_MENU_EMPTY"),
+                ), mock.patch.object(cua_disp, "list_agent_displays") as m_same_list, mock.patch.object(
+                    cua_disp, "create_agent_display"
+                ) as m_same_create, mock.patch("gemini_app_delegate.cli._dismiss_open_menu_if_any"), mock.patch(
+                    "gemini_app_delegate.cli._dismiss_open_popover_if_any"
+                ), mock.patch("gemini_app_delegate.cli._restore_sidebar"):
+                    with self.assertRaises(gad.DelegateError) as ctx_same:
+                        gad.dispatch_task(
+                            cua_disp,
+                            prompt="Same-space task",
+                            workdir=proj_dir,
+                            extra_folders=[],
+                            context_files=[],
+                            result_file=None,
+                            direct_edit=False,
+                            allow_home=False,
+                            caller="antigravity",
+                            mode="task",
+                            virtual_display="auto",
+                        )
+                self.assertEqual(ctx_same.exception.code, "FOLDER_MENU_EMPTY")
+                m_same_list.assert_not_called()
+                m_same_create.assert_not_called()
+
+                # 4b. Cross-Space (`on_current_space=False`) + `virtual_display='off'` -> 1-step actionable hint, zero virtual display.
+                with mock.patch.object(
+                    cua_disp,
+                    "find_gemini_window",
+                    return_value=(100, 200, {"on_current_space": False, "is_on_screen": False, "bounds": {"x": 50, "y": 50, "w": 1200, "h": 800}}),
+                ), mock.patch.object(cua_disp, "get_elements", return_value={"elements": sb_empty}), mock.patch(
+                    "gemini_app_delegate.cli._prepare_new_view", return_value=(False, comp_els)
+                ), mock.patch(
+                    "gemini_app_delegate.cli._cua_mount_folders",
+                    side_effect=gad.DelegateError("empty cross-space menu", code="FOLDER_MENU_EMPTY"),
+                ), mock.patch.object(cua_disp, "create_agent_display") as m_off_create, mock.patch(
+                    "gemini_app_delegate.cli._dismiss_open_menu_if_any"
+                ), mock.patch("gemini_app_delegate.cli._dismiss_open_popover_if_any"), mock.patch(
+                    "gemini_app_delegate.cli._restore_sidebar"
+                ):
+                    with self.assertRaises(gad.DelegateError) as ctx_off:
+                        gad.dispatch_task(
+                            cua_disp,
+                            prompt="Cross-space off mode",
+                            workdir=proj_dir,
+                            extra_folders=[],
+                            context_files=[],
+                            result_file=None,
+                            direct_edit=False,
+                            allow_home=False,
+                            caller="antigravity",
+                            mode="task",
+                            virtual_display="off",
+                        )
+                self.assertEqual(ctx_off.exception.code, "FOLDER_MENU_EMPTY")
+                self.assertIn("gemini-app-delegate display on", str(ctx_off.exception))
+                self.assertIn("--virtual-display auto", str(ctx_off.exception))
+                self.assertEqual(ctx_off.exception.details["virtual_display_mode"], "off")
+                m_off_create.assert_not_called()
+
+                # 4c. Cross-Space (`on_current_space=False`) + `virtual_display='auto'` -> Layer 3 rescue succeeds and cleans up in `finally`!
+                mount_attempts = {"n": 0}
+
+                def mount_succeeds_after_vd(*args, **kwargs):
+                    mount_attempts["n"] += 1
+                    if mount_attempts["n"] == 1:
+                        raise gad.DelegateError("off-space menu empty", code="FOLDER_MENU_EMPTY")
+                    return (
+                        [{"name": "my-app", "path": str(proj_dir), "resolved_path": str(proj_dir)}],
+                        [{"name": "my-app", "path": str(proj_dir), "resolved_path": str(proj_dir)}],
+                        comp_els,
+                    )
+
+                auto_seq = iter([sb_empty, send_els, after_els])
+                frame_moves = []
+                with mock.patch.object(
+                    cua_disp,
+                    "find_gemini_window",
+                    return_value=(100, 200, {"on_current_space": False, "is_on_screen": False, "bounds": {"x": 60, "y": 70, "w": 1200, "h": 820}}),
+                ), mock.patch.object(
+                    cua_disp, "get_elements", side_effect=lambda *a, **kw: {"elements": next(auto_seq, after_els)}
+                ), mock.patch("gemini_app_delegate.cli._prepare_new_view", return_value=(False, comp_els)), mock.patch(
+                    "gemini_app_delegate.cli._cua_mount_folders", side_effect=mount_succeeds_after_vd
+                ), mock.patch("gemini_app_delegate.native_ax.is_fullscreen_video_active", return_value=(False, None)), mock.patch.object(
+                    cua_disp, "list_agent_displays", return_value=[]
+                ), mock.patch.object(
+                    cua_disp, "create_agent_display", return_value=ext_disp
+                ) as m_auto_create, mock.patch.object(
+                    cua_disp, "set_window_frame", side_effect=lambda pid, wid, x, y, w, h, **kw: frame_moves.append((x, y, w, h))
+                ), mock.patch.object(cua_disp, "remove_agent_display") as m_auto_rm, mock.patch.object(
+                    cua_disp, "type_into"
+                ), mock.patch.object(cua_disp, "click_token"), mock.patch.object(cua_disp, "call"), mock.patch(
+                    "gemini_app_delegate.cli._dismiss_open_menu_if_any"
+                ), mock.patch("gemini_app_delegate.cli._dismiss_open_popover_if_any"), mock.patch(
+                    "gemini_app_delegate.cli._restore_sidebar"
+                ):
+                    meta_auto = gad.dispatch_task(
+                        cua_disp,
+                        prompt="Cross-space auto rescue",
+                        workdir=proj_dir,
+                        extra_folders=[],
+                        context_files=[],
+                        result_file=None,
+                        direct_edit=False,
+                        allow_home=False,
+                        caller="antigravity",
+                        mode="task",
+                        virtual_display="auto",
+                    )
+
+                self.assertEqual(mount_attempts["n"], 2)
+                m_auto_create.assert_called_once()
+                m_auto_rm.assert_called_once_with(77, session=gad.DEFAULT_AGENT_DISPLAY_SESSION)
+                # First move parks onto virtual display (x >= 1728), second move in `finally` restores (60.0, 70.0, 1200.0, 820.0).
+                self.assertEqual(len(frame_moves), 2)
+                self.assertGreaterEqual(frame_moves[0][0], 1728)
+                self.assertEqual(frame_moves[1], (60.0, 70.0, 1200.0, 820.0))
+                self.assertEqual(meta_auto["conversation_id"], "c_vd_new")
+                self.assertEqual(meta_auto["virtual_display_rescue"]["mode"], "auto")
+                self.assertTrue(meta_auto["virtual_display_rescue"]["ephemeral_cleaned_up"])
+                gad._prune_in_flight_job(meta_auto["job_id"])
+
+                # 4d. Cross-Space (`on_current_space=False`) + `virtual_display='persistent'` -> parks and persists `virtual_display.json`!
+                mount_attempts["n"] = 0
+                pers_seq = iter([sb_empty, send_els, after_els])
+                pers_moves = []
+                with mock.patch.object(
+                    cua_disp,
+                    "find_gemini_window",
+                    return_value=(100, 200, {"on_current_space": False, "is_on_screen": False, "bounds": {"x": 60, "y": 70, "w": 1200, "h": 820}}),
+                ), mock.patch.object(
+                    cua_disp, "get_elements", side_effect=lambda *a, **kw: {"elements": next(pers_seq, after_els)}
+                ), mock.patch("gemini_app_delegate.cli._prepare_new_view", return_value=(False, comp_els)), mock.patch(
+                    "gemini_app_delegate.cli._cua_mount_folders", side_effect=mount_succeeds_after_vd
+                ), mock.patch.object(cua_disp, "list_agent_displays", return_value=[]), mock.patch.object(
+                    cua_disp, "create_agent_display", return_value=ext_disp
+                ), mock.patch.object(
+                    cua_disp, "set_window_frame", side_effect=lambda pid, wid, x, y, w, h, **kw: pers_moves.append((x, y, w, h))
+                ), mock.patch.object(cua_disp, "remove_agent_display") as m_pers_rm, mock.patch.object(
+                    cua_disp, "type_into"
+                ), mock.patch.object(cua_disp, "click_token"), mock.patch.object(cua_disp, "call"), mock.patch(
+                    "gemini_app_delegate.cli._dismiss_open_menu_if_any"
+                ), mock.patch("gemini_app_delegate.cli._dismiss_open_popover_if_any"), mock.patch(
+                    "gemini_app_delegate.cli._restore_sidebar"
+                ):
+                    meta_pers = gad.dispatch_task(
+                        cua_disp,
+                        prompt="Cross-space persistent rescue",
+                        workdir=proj_dir,
+                        extra_folders=[],
+                        context_files=[],
+                        result_file=None,
+                        direct_edit=False,
+                        allow_home=False,
+                        caller="antigravity",
+                        mode="task",
+                        virtual_display="persistent",
+                    )
+
+                m_pers_rm.assert_not_called()
+                self.assertEqual(len(pers_moves), 1)
+                self.assertFalse(meta_pers["virtual_display_rescue"]["ephemeral_cleaned_up"])
+                saved_vd_state = gad.load_virtual_display_state()
+                self.assertTrue(saved_vd_state["active"])
+                self.assertEqual(saved_vd_state["display_id"], 77)
+                gad._prune_in_flight_job(meta_pers["job_id"])
+            finally:
+                (
+                    gad.CACHE_DIR,
+                    gad.JOBS_DIR,
+                    gad.ACCOUNTS_CONFIG_FILE,
+                    gad.VIRTUAL_DISPLAY_STATE_FILE,
+                    gad.LOCK_FILE,
+                    gad.IN_FLIGHT_FILE,
+                ) = (orig_cache, orig_jobs, orig_cfg, orig_vd, orig_lock, orig_inf)
+
+
+class TestWave5VideoAssertionAppLeaseInProcessAXFocusAndQuotaReset(unittest.TestCase):
+    def test_bonus_quota_reset_timestamp_popover_parsing_and_exhaustion_failover_signal(self):
+        # 1. Exact Chinese & English live popover snapshots where Carbon / Neon names were replaced by reset copy.
+        zh_buttons = [
+            {"label": "日常帮助、Helium", "enabled": True, "selected": True, "_ref": 11},
+            {"label": "更深入的分析、用量限额重置时间：12月28日 20:06", "enabled": False, "selected": False, "_ref": 12},
+            {"label": "代码和复杂工作、用量限额重置时间：12月28日 20:06", "enabled": False, "selected": False, "_ref": 13},
+        ]
+        parsed_zh = native_ax.parse_model_popover_snapshot(zh_buttons, trigger_description="Helium，选择模型")
+        self.assertEqual([m["key"] for m in parsed_zh["models"]], ["helium", "neon", "carbon"])
+        self.assertNotIn("06", [m["key"] for m in parsed_zh["models"]])
+        carbon_zh = native_ax.match_requested_model(parsed_zh["models"], "carbon")
+        neon_zh = native_ax.match_requested_model(parsed_zh["models"], "neon")
+        self.assertIsNotNone(carbon_zh)
+        self.assertIsNotNone(neon_zh)
+        self.assertEqual(carbon_zh["name"], "Carbon")
+        self.assertFalse(carbon_zh["enabled"])
+        self.assertTrue(carbon_zh["quota_reached"])
+        self.assertTrue(neon_zh["quota_reached"])
+
+        en_buttons = [
+            {"label": "Everyday help, Helium", "enabled": True, "selected": True},
+            {"label": "Deeper analysis, Usage limit resets Dec 28, 8:06 PM", "enabled": True, "selected": False},
+            {"label": "Coding & complex work, Limit resets at 20:06", "enabled": False, "selected": False},
+        ]
+        parsed_en = native_ax.parse_model_popover_snapshot(en_buttons, trigger_description="Helium, Choose model")
+        self.assertEqual([m["key"] for m in parsed_en["models"]], ["helium", "neon", "carbon"])
+        self.assertTrue(parsed_en["models"][1]["quota_reached"])
+        self.assertTrue(parsed_en["models"][2]["quota_reached"])
+
+        # 2. End-to-end `NativeGeminiSession.select_model('carbon')` raises `MODEL_QUOTA_EXHAUSTED:carbon:...`
+        #    (which maps to `DelegateError(code='MODEL_QUOTA_EXHAUSTED')`, NOT `MODEL_NOT_AVAILABLE`).
+        class DummyQuotaAX:
+            def release(self, ref):
+                pass
+
+        sess = native_ax.NativeGeminiSession.__new__(native_ax.NativeGeminiSession)
+        sess.pid = 88
+        sess._ax = DummyQuotaAX()
+        sess.dismiss_open_popover_if_any = lambda: False
+        sess._open_model_popover = lambda: (999, "Helium，选择模型")
+        sess._collect_direct_popover_buttons = lambda pop: [dict(b) for b in zh_buttons]
+
+        class NoopFG:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                pass
+
+            def restore(self, **kw):
+                return False
+
+        with mock.patch("gemini_app_delegate.native_ax._acquire_focus_guard", return_value=NoopFG()):
+            with self.assertRaises(RuntimeError) as ctx_rt:
+                sess.select_model("carbon", mode="task")
+        self.assertTrue(str(ctx_rt.exception).startswith("MODEL_QUOTA_EXHAUSTED:carbon:"))
+        mapped_err = gad._map_native_runtime_error(ctx_rt.exception, requested_model="carbon")
+        self.assertEqual(mapped_err.code, "MODEL_QUOTA_EXHAUSTED")
+
+    def test_p0_3_iokit_display_sleep_assertion_and_virtual_display_hotplug_guard(self):
+        # 1. `_AXLib.is_display_sleep_prevented` + `is_fullscreen_video_active` filtering logic
+        ax_stub = native_ax._AXLib.__new__(native_ax._AXLib)
+
+        # System daemon (`WindowServer`) without `AssertionOnBehalfOfPID` or non-display sleep assertion -> ignored
+        ax_stub._copy_assertions_by_process_dict = lambda: {
+            "120": [
+                {
+                    "AssertType": "PreventUserIdleDisplaySleep",
+                    "AssertLevel": 255,
+                    "Process Name": "WindowServer",
+                    "AssertName": "com.apple.windowserver.idle",
+                }
+            ],
+            "450": [
+                {
+                    "AssertType": "PreventUserIdleSystemSleep",
+                    "AssertLevel": 255,
+                    "Process Name": "cloudd",
+                    "AssertName": "Background sync",
+                }
+            ],
+        }
+        ax_stub._query_active_space_ids_and_fullscreen = lambda: ({10}, [])
+        self.assertEqual(ax_stub.is_display_sleep_prevented(), (False, None))
+        self.assertEqual(ax_stub.is_fullscreen_video_active(), (False, None))
+
+        # Desktop IDE holding `NoDisplaySleepAssertion` while SkyLight confirms NO active type==4 Fullscreen Space -> False
+        ax_stub._copy_assertions_by_process_dict = lambda: {
+            "9901": [
+                {
+                    "AssertType": "NoDisplaySleepAssertion",
+                    "AssertLevel": 255,
+                    "Process Name": "SampleIDE",
+                    "AssertName": "Electron",
+                }
+            ]
+        }
+        ax_stub._query_active_space_ids_and_fullscreen = lambda: ({10}, [])
+        self.assertTrue(ax_stub.is_display_sleep_prevented()[0])
+        self.assertEqual(ax_stub.is_fullscreen_video_active(), (False, None))
+
+        # When SkyLight space topology is unavailable (empty active_spaces), conservatively fall back to assertion-only
+        ax_stub._query_active_space_ids_and_fullscreen = lambda: (set(), [])
+        self.assertTrue(ax_stub.is_fullscreen_video_active()[0])
+
+        # Real video playback (`IINA` holding `NoDisplaySleepAssertion` + SkyLight `type == 4` Space)
+        ax_stub._copy_assertions_by_process_dict = lambda: {
+            "8812": [
+                {
+                    "AssertType": "NoDisplaySleepAssertion",
+                    "AssertLevel": 255,
+                    "Process Name": "IINA",
+                    "AssertName": "Playing video",
+                }
+            ]
+        }
+        ax_stub._query_active_space_ids_and_fullscreen = lambda: (
+            {404},
+            [{"space_id": 404, "display_uuid": "MAIN-UUID", "pid": 8812, "owner": "IINA"}],
+        )
+        prev_ok, prev_reason = ax_stub.is_display_sleep_prevented()
+        self.assertTrue(prev_ok)
+        self.assertIn("IINA", prev_reason)
+        fs_ok, fs_reason = ax_stub.is_fullscreen_video_active()
+        self.assertTrue(fs_ok)
+        self.assertIn("fullscreen_space=IINA", fs_reason)
+
+        # 2. `cli.py` refuses cold-creating an ephemeral virtual display in `auto` mode during active fullscreen video,
+        #    while allowing reuse of an existing virtual display or explicit `persistent` mode!
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td).resolve()
+            proj_dir = td_path / "video-safe-app"
+            proj_dir.mkdir(parents=True)
+            orig_cache, orig_jobs, orig_cfg, orig_vd, orig_lock, orig_inf = (
+                gad.CACHE_DIR,
+                gad.JOBS_DIR,
+                gad.ACCOUNTS_CONFIG_FILE,
+                gad.VIRTUAL_DISPLAY_STATE_FILE,
+                gad.LOCK_FILE,
+                gad.IN_FLIGHT_FILE,
+            )
+            try:
+                gad.CACHE_DIR = td_path / "cache"
+                gad.JOBS_DIR = gad.CACHE_DIR / "jobs"
+                gad.ACCOUNTS_CONFIG_FILE = td_path / "config" / "accounts.json"
+                gad.VIRTUAL_DISPLAY_STATE_FILE = gad.CACHE_DIR / "virtual_display.json"
+                gad.LOCK_FILE = gad.CACHE_DIR / "dispatch.lock"
+                gad.IN_FLIGHT_FILE = gad.CACHE_DIR / "in_flight.json"
+
+                cua_disp = gad.CuaClient(binary="/usr/bin/true")
+                ext_disp = {"display_id": 77, "x": 1728, "y": 0, "width": 1440, "height": 900}
+                sb_empty = [{"role": "AXButton", "identifier": "new_chat", "label": "发起新对话", "element_token": "s1:1"}]
+                comp_els = [{"role": "AXTextArea", "description": "分配任务", "element_token": "s2:1"}]
+                send_els = comp_els + [
+                    {"role": "AXButton", "identifier": "send_button", "label": "提交", "enabled": True, "element_token": "s2:2"}
+                ]
+                after_els = [
+                    {"role": "AXWindow", "title": "Gemini - video-safe-app"},
+                    {"role": "AXButton", "identifier": "stop_button", "label": "停止回答", "element_token": "s3:1"},
+                    {"role": "AXButton", "identifier": "new_chat", "label": "发起新对话", "element_token": "s1:1"},
+                    {"role": "AXButton", "identifier": "sidebar.conversation.c_vid_ok", "description": "video task", "selected": True, "element_token": "s3:2"},
+                ]
+
+                # Case A: `virtual_display='auto'` + `existing_vds=[]` + `is_fullscreen_video_active=True` -> SKIPPED!
+                with mock.patch.object(
+                    cua_disp,
+                    "find_gemini_window",
+                    return_value=(100, 200, {"on_current_space": False, "is_on_screen": False, "bounds": {"x": 60, "y": 70, "w": 1200, "h": 820}}),
+                ), mock.patch.object(
+                    cua_disp, "get_elements", return_value={"elements": sb_empty}
+                ), mock.patch("gemini_app_delegate.cli._prepare_new_view", return_value=(False, comp_els)), mock.patch(
+                    "gemini_app_delegate.cli._cua_mount_folders",
+                    side_effect=gad.DelegateError("off-space menu empty", code="FOLDER_MENU_EMPTY"),
+                ), mock.patch.object(cua_disp, "list_agent_displays", return_value=[]), mock.patch.object(
+                    cua_disp, "create_agent_display"
+                ) as m_cold_create, mock.patch(
+                    "gemini_app_delegate.native_ax.is_fullscreen_video_active",
+                    return_value=(True, "IINA (NoDisplaySleepAssertion: Playing video)"),
+                ), mock.patch("gemini_app_delegate.cli._dismiss_open_menu_if_any"), mock.patch(
+                    "gemini_app_delegate.cli._dismiss_open_popover_if_any"
+                ), mock.patch("gemini_app_delegate.cli._restore_sidebar"):
+                    with self.assertRaises(gad.DelegateError) as ctx_vid:
+                        gad.dispatch_task(
+                            cua_disp,
+                            prompt="Should not cold hotplug during fullscreen movie",
+                            workdir=proj_dir,
+                            extra_folders=[],
+                            context_files=[],
+                            result_file=None,
+                            direct_edit=False,
+                            allow_home=False,
+                            caller="antigravity",
+                            mode="task",
+                            virtual_display="auto",
+                            failover=False,
+                        )
+                self.assertEqual(ctx_vid.exception.code, "FULLSCREEN_VIDEO_ACTIVE_DISPLAY_HOTPLUG_SKIPPED")
+                self.assertIn("gemini-app-delegate display on", str(ctx_vid.exception))
+                self.assertIn("--virtual-display persistent", str(ctx_vid.exception))
+                self.assertIn("--reuse-conversation auto", str(ctx_vid.exception))
+                m_cold_create.assert_not_called()
+
+                # Case B: `virtual_display='auto'` + `existing_vds=[ext_disp]` (reused!) + video active -> ALLOWED without cold create!
+                mount_cnt = {"n": 0}
+
+                def mount_after_park(*args, **kwargs):
+                    mount_cnt["n"] += 1
+                    if mount_cnt["n"] == 1:
+                        raise gad.DelegateError("off-space menu empty", code="FOLDER_MENU_EMPTY")
+                    return (
+                        [{"name": "video-safe-app", "path": str(proj_dir), "resolved_path": str(proj_dir)}],
+                        [{"name": "video-safe-app", "path": str(proj_dir), "resolved_path": str(proj_dir)}],
+                        comp_els,
+                    )
+
+                reused_seq = iter([sb_empty, send_els, after_els])
+                with mock.patch.object(
+                    cua_disp,
+                    "find_gemini_window",
+                    return_value=(100, 200, {"on_current_space": False, "is_on_screen": False, "bounds": {"x": 60, "y": 70, "w": 1200, "h": 820}}),
+                ), mock.patch.object(
+                    cua_disp, "get_elements", side_effect=lambda *a, **kw: {"elements": next(reused_seq, after_els)}
+                ), mock.patch("gemini_app_delegate.cli._prepare_new_view", return_value=(False, comp_els)), mock.patch(
+                    "gemini_app_delegate.cli._cua_mount_folders", side_effect=mount_after_park
+                ), mock.patch.object(cua_disp, "list_agent_displays", return_value=[ext_disp]), mock.patch.object(
+                    cua_disp, "create_agent_display"
+                ) as m_reuse_create, mock.patch.object(cua_disp, "set_window_frame"), mock.patch.object(
+                    cua_disp, "remove_agent_display"
+                ) as m_reuse_rm, mock.patch.object(cua_disp, "type_into"), mock.patch.object(
+                    cua_disp, "click_token"
+                ), mock.patch.object(cua_disp, "call"), mock.patch(
+                    "gemini_app_delegate.native_ax.is_fullscreen_video_active",
+                    return_value=(True, "IINA (NoDisplaySleepAssertion)"),
+                ), mock.patch("gemini_app_delegate.cli._dismiss_open_menu_if_any"), mock.patch(
+                    "gemini_app_delegate.cli._dismiss_open_popover_if_any"
+                ), mock.patch("gemini_app_delegate.cli._restore_sidebar"):
+                    meta_reused_vd = gad.dispatch_task(
+                        cua_disp,
+                        prompt="Reuse existing virtual display safely",
+                        workdir=proj_dir,
+                        extra_folders=[],
+                        context_files=[],
+                        result_file=None,
+                        direct_edit=False,
+                        allow_home=False,
+                        caller="antigravity",
+                        mode="task",
+                        virtual_display="auto",
+                    )
+                m_reuse_create.assert_not_called()
+                m_reuse_rm.assert_not_called()
+                self.assertTrue(meta_reused_vd["virtual_display_rescue"]["reused_existing_display"])
+                gad._prune_in_flight_job(meta_reused_vd["job_id"])
+            finally:
+                (
+                    gad.CACHE_DIR,
+                    gad.JOBS_DIR,
+                    gad.ACCOUNTS_CONFIG_FILE,
+                    gad.VIRTUAL_DISPLAY_STATE_FILE,
+                    gad.LOCK_FILE,
+                    gad.IN_FLIGHT_FILE,
+                ) = (orig_cache, orig_jobs, orig_cfg, orig_vd, orig_lock, orig_inf)
+
+    def test_p0_2_app_lease_unix_socket_hello_begin_renew_end_and_silent_degradation(self):
+        # Short `/tmp` socket path to stay well within macOS 104-byte `sun_path` limit.
+        # When running on a normal macOS host, binds a real filesystem `AF_UNIX` listening socket;
+        # when running inside a Seatbelt sandbox that blocks `bind()` (`EPERM`), transparently spawns
+        # real `socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)` streams on the same protocol handler.
+        sock_dir = Path(tempfile.mkdtemp(prefix="gad-lease-", dir="/tmp"))
+        sock_path = sock_dir / "ai-protection.sock"
+        received_messages = []
+        stop_evt = threading.Event()
+        response_code = {"code": "accepted"}
+        workers = []
+
+        def handle_conn(conn: socket.socket):
+            buf = b""
+            welcomed = False
+            session_holder = ""
+            try:
+                conn.settimeout(1.0)
+                while not stop_evt.is_set():
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        msg = json.loads(line.decode("utf-8"))
+                        received_messages.append(msg)
+                        if not welcomed:
+                            if msg.get("action") == "session.hello" and msg.get("protocolVersion") == 1:
+                                welcomed = True
+                                session_holder = msg.get("holderId", "")
+                                conn.sendall(b'{"action":"session.ready","protocolVersion":1}\n')
+                            else:
+                                conn.sendall(b'{"action":"session.error","code":"invalid_handshake","message":"bad"}\n')
+                                return
+                        else:
+                            req_id = msg.get("requestId", "")
+                            if msg.get("holderId") != session_holder:
+                                conn.sendall(b'{"action":"session.error","code":"holder_id_mismatch","message":"mismatch"}\n')
+                                return
+                            reply = {
+                                "requestId": req_id,
+                                "code": response_code["code"],
+                                "effectiveLeaseSeconds": msg.get("leaseSeconds"),
+                            }
+                            conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+            except Exception:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv_thread = None
+        use_socketpair_fallback = False
+        try:
+            srv.bind(str(sock_path))
+            srv.listen(8)
+            srv.settimeout(0.1)
+        except PermissionError:
+            srv.close()
+            srv = None
+            use_socketpair_fallback = True
+            sock_path.touch()
+
+        if srv is not None:
+            def server_loop():
+                while not stop_evt.is_set():
+                    try:
+                        c, _ = srv.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    t = threading.Thread(target=handle_conn, args=(c,), daemon=True)
+                    t.start()
+                    workers.append(t)
+
+            srv_thread = threading.Thread(target=server_loop, daemon=True)
+            srv_thread.start()
+
+        def make_socketpair_conn(_path: Path) -> socket.socket:
+            client_end, server_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            t = threading.Thread(target=handle_conn, args=(server_end,), daemon=True)
+            t.start()
+            workers.append(t)
+            return client_end
+
+        orig_cache, orig_jobs, orig_inf, orig_client = (
+            gad.CACHE_DIR,
+            gad.JOBS_DIR,
+            gad.IN_FLIGHT_FILE,
+            gad._APP_LEASE_CLIENT,
+        )
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td).resolve()
+                gad.CACHE_DIR = td_path / "cache"
+                gad.JOBS_DIR = gad.CACHE_DIR / "jobs"
+                gad.IN_FLIGHT_FILE = gad.CACHE_DIR / "in_flight.json"
+                res_file = td_path / "result.md"
+
+                with mock.patch.dict(os.environ, {gad.APP_LEASE_SOCKET_ENV: str(sock_path)}, clear=False):
+                    test_client = gad.AppLeaseClient()
+                    if use_socketpair_fallback:
+                        test_client._connect_unix_socket = make_socketpair_conn
+                    gad._APP_LEASE_CLIENT = test_client
+
+                    # 1. `_register_in_flight_job` -> `session.hello` + `lease.begin`
+                    gad._register_in_flight_job(
+                        job_id="gem-lease-01",
+                        account="acct@example.com",
+                        mode="task",
+                        caller="antigravity",
+                        workdir=str(td_path),
+                        result_file=str(res_file),
+                        sentinel=gad.make_sentinel("gem-lease-01"),
+                    )
+                    # 2. `wait_for_job` (> 900s simulated monotonic jump) -> `lease.renew` on the same authenticated holder!
+                    gad.save_job(
+                        {
+                            "job_id": "gem-lease-01",
+                            "mode": "task",
+                            "status": "running",
+                            "created_ts": time.time(),
+                            "result_file": str(res_file),
+                            "sentinel": gad.make_sentinel("gem-lease-01"),
+                        }
+                    )
+                    fake_clock = {"t": 1000.0}
+
+                    def fake_monotonic():
+                        return fake_clock["t"]
+
+                    def fake_sleep(sec):
+                        # Jump > 900s on first sleep to trigger periodic `lease.renew`, then write sentinel!
+                        if fake_clock["t"] < 1950.0:
+                            fake_clock["t"] += 905.0
+                        else:
+                            res_file.write_text(f"Done\n{gad.make_sentinel('gem-lease-01')}\n", encoding="utf-8")
+                            fake_clock["t"] += 1.0
+
+                    with mock.patch("gemini_app_delegate.cli.time.monotonic", side_effect=fake_monotonic), mock.patch(
+                        "gemini_app_delegate.cli.time.sleep", side_effect=fake_sleep
+                    ):
+                        done_info = gad.wait_for_job("gem-lease-01", timeout_sec=3600.0, poll_interval=1.0)
+                    self.assertEqual(done_info["status"], "completed")
+
+                    actions_seen = [m.get("action") for m in received_messages]
+                    self.assertEqual(actions_seen[0], "session.hello")
+                    self.assertIn("lease.begin", actions_seen)
+                    self.assertIn("lease.renew", actions_seen)
+                    self.assertEqual(actions_seen[-1], "lease.end")
+
+                    hello_msg = received_messages[0]
+                    self.assertEqual(hello_msg["holderId"], "gemini-app-delegate:gem-lease-01")
+                    self.assertEqual(hello_msg["clientName"], "gemini-app-delegate")
+                    self.assertEqual(hello_msg["pid"], os.getpid())
+
+                    begin_msg = next(m for m in received_messages if m.get("action") == "lease.begin")
+                    self.assertEqual(begin_msg["appKey"], "com.google.GeminiMacOS")
+                    self.assertEqual(begin_msg["leaseSeconds"], 1800)
+
+                    # 3. `not_entitled` + `"off"` + missing socket degrade 100% silently without raising!
+                    response_code["code"] = "not_entitled"
+                    resp_ne = test_client.begin_lease("gem-lease-ne")
+                    self.assertEqual(resp_ne.get("code"), "not_entitled")
+                    test_client.close_all()
+
+                with mock.patch.dict(os.environ, {gad.APP_LEASE_SOCKET_ENV: "off"}, clear=False):
+                    off_client = gad.AppLeaseClient()
+                    self.assertIsNone(off_client.resolve_socket_path())
+                    self.assertIsNone(off_client.begin_lease("gem-off"))
+
+                missing_client = gad.AppLeaseClient(socket_path=td_path / "nonexistent.sock")
+                self.assertIsNone(missing_client.begin_lease("gem-missing"))
+        finally:
+            stop_evt.set()
+            if srv is not None:
+                try:
+                    srv.close()
+                except Exception:
+                    pass
+            if srv_thread is not None:
+                srv_thread.join(timeout=1.0)
+            for w in workers:
+                w.join(timeout=0.5)
+            shutil.rmtree(sock_dir, ignore_errors=True)
+            gad.CACHE_DIR, gad.JOBS_DIR, gad.IN_FLIGHT_FILE, gad._APP_LEASE_CLIENT = (
+                orig_cache,
+                orig_jobs,
+                orig_inf,
+                orig_client,
+            )
+
+    def test_p1_1_window_id_o1_match_and_in_process_passive_probe_zero_cua_fork(self):
+        # 1. `NativeGeminiSession.__enter__` O(1) exact `window_id` match skips 10-level subtree `_walk_find`!
+        class O1FakeAppSvc:
+            def AXUIElementCreateApplication(self, pid):
+                return 500
+
+        class O1FakeAX:
+            def __init__(self):
+                self.app_svc = O1FakeAppSvc()
+                self.retained = []
+                self.released = []
+
+            def is_trusted(self):
+                return True
+
+            def set_timeout(self, el, sec):
+                return 0
+
+            def attr_children(self, el, attr="AXWindows"):
+                return [501, 502]
+
+            def window_id_for_element(self, w):
+                return {501: 9001, 502: 9002}.get(w)
+
+            def retain(self, ref):
+                self.retained.append(ref)
+                return ref
+
+            def release(self, ref):
+                self.released.append(ref)
+
+        fake_ax = O1FakeAX()
+        with mock.patch("gemini_app_delegate.native_ax._get_ax", return_value=fake_ax), mock.patch(
+            "gemini_app_delegate.native_ax._walk_find",
+            side_effect=AssertionError("O(1) window_id match MUST NOT fall back to _walk_find!"),
+        ):
+            sess = gad._make_native_session(77, window_id=9002)
+            with sess as entered:
+                self.assertEqual(entered.win, 502)
+
+        # 2. `_probe_job_passive_readonly` uses pure in-process fast path when `(gemini_pid, window_id)` is live,
+        #    performing ZERO `CuaClient` instantiations or subprocess calls, and transparently falls back if stale!
+        gad._clear_cached_gemini_window()
+
+        class FastReadonlySession:
+            def __init__(self, pid, window_id=None):
+                self.pid = pid
+                self.window_id = window_id
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                pass
+
+            def probe_passive_readonly(self, cid, *, expected_titles=()):
+                return {
+                    "view_matches_target": True,
+                    "gemini_frontmost": False,
+                    "human_idle_sec": 18.0,
+                    "sidebar_open": True,
+                    "window_title": "Fast Probe",
+                    "progress": {"has_stop_button": True},
+                    "sidebar_row": {"conversation_id": cid, "selected": True},
+                    "sidebar_ready": False,
+                    "sidebar_in_progress": True,
+                }
+
+        meta_fast = {
+            "job_id": "gem-fast-probe",
+            "conversation_id": "c_fast_123",
+            "title": "Fast Probe",
+            "gemini_pid": os.getpid(),
+            "window_id": 4242,
+        }
+        opened_args = []
+
+        def fake_make_session(pid, *, window_id=None):
+            opened_args.append((pid, window_id))
+            return FastReadonlySession(pid, window_id=window_id)
+
+        with mock.patch(
+            "gemini_app_delegate.cli.CuaClient",
+            side_effect=AssertionError("In-process fast path MUST NOT instantiate CuaClient!"),
+        ), mock.patch("gemini_app_delegate.native_ax.is_trusted", return_value=True), mock.patch(
+            "gemini_app_delegate.native_ax.is_window_on_current_space", return_value=True
+        ), mock.patch("gemini_app_delegate.cli._make_native_session", side_effect=fake_make_session):
+            probe_res = gad._probe_job_passive_readonly(meta_fast)
+
+        self.assertTrue(probe_res["available"])
+        self.assertTrue(probe_res["in_process_fast_path"])
+        self.assertTrue(probe_res["sidebar_in_progress"])
+        self.assertEqual(opened_args, [(os.getpid(), 4242)])
+
+        # When PID is dead or SkyLight returns None, transparently falls back to `cua.find_gemini_window()`!
+        class FallbackCua:
+            def __init__(self):
+                self.find_calls = 0
+
+            def find_gemini_window(self):
+                self.find_calls += 1
+                return (os.getpid(), 5353, {"on_current_space": True})
+
+            def end_session(self):
+                pass
+
+        fb_cua = FallbackCua()
+        meta_stale = {"job_id": "gem-stale", "conversation_id": "c_fast_123", "gemini_pid": 999999, "window_id": 1111}
+        with mock.patch("gemini_app_delegate.cli.CuaClient", return_value=fb_cua), mock.patch(
+            "gemini_app_delegate.cli._is_pid_alive", side_effect=lambda p: p == os.getpid()
+        ), mock.patch("gemini_app_delegate.native_ax.is_trusted", return_value=True), mock.patch(
+            "gemini_app_delegate.cli._make_native_session", side_effect=fake_make_session
+        ):
+            fb_res = gad._probe_job_passive_readonly(meta_stale)
+
+        self.assertTrue(fb_res["available"])
+        self.assertEqual(fb_cua.find_calls, 1)
+        self.assertEqual(meta_stale["window_id"], 5353)
+        gad._clear_cached_gemini_window()
+
+    def test_p1_2_focus_guard_multi_window_restore_activates_before_axmain_and_axraise(self):
+        events = []
+
+        class MultiWinAppSvc:
+            def AXUIElementCreateApplication(self, pid):
+                return pid * 100
+
+        class MultiWinAX:
+            def __init__(self):
+                self.app_svc = MultiWinAppSvc()
+                self.front_pid = 10
+                self.windows = [(1, 10), (2, 20), (4, 99)]
+
+            def layer0_windows(self, *, limit=20):
+                return self.windows[:limit]
+
+            def get_frontmost_pid(self, windows=None):
+                return self.front_pid
+
+            def is_pid_frontmost(self, pid):
+                return pid == self.front_pid
+
+            def set_timeout(self, el, sec):
+                return 0
+
+            def attr_raw(self, el, name):
+                return el + 1
+
+            def activate_pid(self, pid):
+                events.append(("ACTIVATE", pid))
+                self.front_pid = pid
+                return True
+
+            def set_bool_attr(self, el, name, val):
+                events.append(("SET_BOOL", el, name, val))
+                return 0
+
+            def perform_action(self, el, action):
+                events.append((action, el))
+                return 0
+
+            def release(self, ref):
+                pass
+
+        ax = MultiWinAX()
+        with native_ax._FocusGuard(ax, gemini_pid=99) as fg:
+            ax.front_pid = 99
+            ax.windows = [(4, 99), (1, 10), (2, 20)]
+            self.assertTrue(fg.restore(only_if_gemini_raised=False))
+
+        self.assertEqual(
+            events,
+            [
+                ("AXRaise", 2001),
+                ("ACTIVATE", 10),
+                ("SET_BOOL", 1001, "AXMain", True),
+                ("AXRaise", 1001),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
