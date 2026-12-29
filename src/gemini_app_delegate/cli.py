@@ -1813,7 +1813,8 @@ class CuaClient:
         }
         if session:
             payload["session"] = session
-        res = self.call("set_window_frame", payload, timeout=12.0)
+        with native_ax.active_focus_guard_mutating_op():
+            res = self.call("set_window_frame", payload, timeout=12.0)
         return dict(res) if isinstance(res, dict) else {"ok": True}
 
     def find_gemini_window(self) -> Tuple[int, int, Dict[str, Any]]:
@@ -1933,7 +1934,8 @@ class CuaClient:
         max_tries = max(0, int(user_busy_retries)) + 1
         for try_idx in range(max_tries):
             try:
-                res = self._call_with_optional_post_wait("click", args, post_action_wait=post_action_wait)
+                with native_ax.active_focus_guard_mutating_op():
+                    res = self._call_with_optional_post_wait("click", args, post_action_wait=post_action_wait)
                 if _is_cua_user_busy_payload(res):
                     if try_idx + 1 < max_tries:
                         time.sleep(max(0.0, float(user_busy_retry_delay)))
@@ -1976,7 +1978,8 @@ class CuaClient:
             "text": text,
             "delivery_mode": "background",
         }
-        return self._call_with_optional_post_wait("type_text", args, post_action_wait=post_action_wait)
+        with native_ax.active_focus_guard_mutating_op():
+            return self._call_with_optional_post_wait("type_text", args, post_action_wait=post_action_wait)
 
 
 # ---------------------------------------------------------------------------
@@ -2473,7 +2476,7 @@ class AppLeaseClient:
         self.app_key = app_key
         self.client_name = client_name
         self._lock = threading.Lock()
-        self._connections: Dict[str, Tuple[socket.socket, Path]] = {}
+        self._connections: Dict[str, Tuple[socket.socket, Path, bytearray]] = {}
 
     @staticmethod
     def holder_id_for_job(job_id: str) -> str:
@@ -2498,22 +2501,29 @@ class AppLeaseClient:
         sock.sendall(line)
 
     @staticmethod
-    def _recv_ndjson(sock: socket.socket, *, max_bytes: int = 65536) -> Optional[Dict[str, Any]]:
-        buf = bytearray()
-        while len(buf) < max_bytes:
+    def _recv_ndjson(
+        sock: socket.socket,
+        rx_buf: Optional[bytearray] = None,
+        *,
+        max_bytes: int = 65536,
+    ) -> Optional[Dict[str, Any]]:
+        buf = rx_buf if rx_buf is not None else bytearray()
+        while True:
+            nl = buf.find(b"\n")
+            if nl >= 0:
+                line_bytes = bytes(buf[:nl])
+                del buf[: nl + 1]
+                raw_line = line_bytes.decode("utf-8", errors="replace").strip()
+                if not raw_line:
+                    continue
+                obj = json.loads(raw_line)
+                return obj if isinstance(obj, dict) else None
+            if len(buf) >= max_bytes:
+                return None
             chunk = sock.recv(min(4096, max_bytes - len(buf)))
             if not chunk:
                 return None
-            nl = chunk.find(b"\n")
-            if nl >= 0:
-                buf.extend(chunk[:nl])
-                raw_line = bytes(buf).decode("utf-8", errors="replace").strip()
-                if not raw_line:
-                    return None
-                obj = json.loads(raw_line)
-                return obj if isinstance(obj, dict) else None
             buf.extend(chunk)
-        return None
 
     def _drop_conn_unlocked(self, holder_id: str) -> None:
         entry = self._connections.pop(holder_id, None)
@@ -2542,13 +2552,16 @@ class AppLeaseClient:
                 pass
             raise
 
-    def _open_authenticated_unlocked(self, holder_id: str, sock_path: Path) -> Optional[socket.socket]:
+    def _open_authenticated_unlocked(
+        self, holder_id: str, sock_path: Path
+    ) -> Optional[Tuple[socket.socket, bytearray]]:
         existing = self._connections.get(holder_id)
         if existing is not None:
             if existing[1] == sock_path:
-                return existing[0]
+                return existing[0], existing[2]
             self._drop_conn_unlocked(holder_id)
         sock: Optional[socket.socket] = None
+        rx_buf = bytearray()
         try:
             sock = self._connect_unix_socket(sock_path)
             sock.settimeout(self.timeout_sec)
@@ -2560,15 +2573,15 @@ class AppLeaseClient:
                 "pid": int(os.getpid()),
             }
             self._send_ndjson(sock, hello)
-            ready = self._recv_ndjson(sock)
+            ready = self._recv_ndjson(sock, rx_buf)
             if not isinstance(ready, dict) or ready.get("action") != "session.ready":
                 try:
                     sock.close()
                 except Exception:
                     pass
                 return None
-            self._connections[holder_id] = (sock, sock_path)
-            return sock
+            self._connections[holder_id] = (sock, sock_path, rx_buf)
+            return sock, rx_buf
         except Exception:
             try:
                 sock.close()
@@ -2594,9 +2607,10 @@ class AppLeaseClient:
                         self._drop_conn_unlocked(self.holder_id_for_job(job_id))
                 return None
             holder_id = self.holder_id_for_job(job_id)
+            want_req_id = secrets.token_hex(8)
             envelope: Dict[str, Any] = {
                 "action": action,
-                "requestId": secrets.token_hex(8),
+                "requestId": want_req_id,
                 "holderId": holder_id,
                 "appKey": self.app_key,
             }
@@ -2605,30 +2619,49 @@ class AppLeaseClient:
 
             with self._lock:
                 for attempt in range(2):
-                    sock = self._open_authenticated_unlocked(holder_id, sock_path)
-                    if sock is None:
+                    conn = self._open_authenticated_unlocked(holder_id, sock_path)
+                    if conn is None:
                         return None
+                    sock, rx_buf = conn
                     try:
                         sock.settimeout(self.timeout_sec)
                         self._send_ndjson(sock, envelope)
-                        resp = self._recv_ndjson(sock)
-                        # Drain optional inbound close-check request cleanly if one was queued before reply
-                        if isinstance(resp, dict) and resp.get("action") == "lease.can_close.request":
-                            req_id = str(resp.get("requestId") or "")
-                            if req_id and not close_after:
-                                self._send_ndjson(
-                                    sock,
-                                    {
-                                        "action": "lease.can_close.reply",
-                                        "requestId": req_id,
-                                        "holderId": holder_id,
-                                        "appKey": self.app_key,
-                                        "result": "extend_lease",
-                                        "leaseSeconds": int(lease_seconds or APP_LEASE_DEFAULT_SECONDS),
-                                    },
-                                )
-                                _ = self._recv_ndjson(sock)
-                            resp = self._recv_ndjson(sock)
+                        resp: Optional[Dict[str, Any]] = None
+                        pending_close_ack_ids: set[str] = set()
+                        for _ in range(6):
+                            frame = self._recv_ndjson(sock, rx_buf)
+                            if frame is None:
+                                break
+                            # Drain optional inbound close-check request cleanly even when pipelined with our reply
+                            if frame.get("action") == "lease.can_close.request":
+                                cc_req_id = str(frame.get("requestId") or "")
+                                if cc_req_id and not close_after:
+                                    self._send_ndjson(
+                                        sock,
+                                        {
+                                            "action": "lease.can_close.reply",
+                                            "requestId": cc_req_id,
+                                            "holderId": holder_id,
+                                            "appKey": self.app_key,
+                                            "result": "extend_lease",
+                                            "leaseSeconds": int(lease_seconds or APP_LEASE_DEFAULT_SECONDS),
+                                        },
+                                    )
+                                    pending_close_ack_ids.add(cc_req_id)
+                                continue
+                            frame_req_id = str(frame.get("requestId") or "")
+                            if frame_req_id and frame_req_id in pending_close_ack_ids:
+                                pending_close_ack_ids.discard(frame_req_id)
+                                if resp is not None:
+                                    break
+                                continue
+                            if not frame_req_id or frame_req_id == want_req_id:
+                                resp = frame
+                                if not pending_close_ack_ids:
+                                    break
+                                continue
+                            resp = frame
+                            break
                         if resp is None:
                             self._drop_conn_unlocked(holder_id)
                             if attempt == 0:
@@ -2712,6 +2745,9 @@ def _load_active_in_flight_jobs(
         _save_raw_in_flight_map(kept)
         for p_jid in pruned_ids:
             _APP_LEASE_CLIENT.end_lease(p_jid)
+        if kept:
+            next_jid = next(iter(kept.keys()))
+            _APP_LEASE_CLIENT.begin_lease(next_jid, lease_seconds=APP_LEASE_DEFAULT_SECONDS)
 
     norm_acct = account.strip().lower() if account else None
     out: List[Dict[str, Any]] = []
@@ -2759,7 +2795,7 @@ def _register_in_flight_job(
 
 
 def _prune_in_flight_job(job_id: str) -> bool:
-    """Remove `job_id` from shared `in_flight.json` upon completion or timeout and release App-Lease."""
+    """Remove `job_id` from shared `in_flight.json` upon completion or timeout and hand off or release App-Lease."""
     _APP_LEASE_CLIENT.end_lease(job_id)
     inf_path = _resolve_in_flight_file()
     if not inf_path.exists():
@@ -2769,6 +2805,9 @@ def _prune_in_flight_job(job_id: str) -> bool:
         return False
     jobs_map.pop(job_id, None)
     _save_raw_in_flight_map(jobs_map)
+    if jobs_map:
+        next_jid = next(iter(jobs_map.keys()))
+        _APP_LEASE_CLIENT.begin_lease(next_jid, lease_seconds=APP_LEASE_DEFAULT_SECONDS)
     return True
 
 
@@ -5658,34 +5697,43 @@ def enable_virtual_display(
             else:
                 disp = cua.create_agent_display(width=width, height=height, name=name, session=session)
 
-            pid, window_id, win_info = _find_gemini_window_waiting_lease(cua)
-            cur_bounds = dict(win_info.get("bounds") or {})
-            _verify_extended_virtual_display_not_mirrored(
-                cua,
-                disp,
-                orig_bounds=cur_bounds,
-                created_now=not reused_display,
-                session=session,
-            )
-
-            already_on_vd = _window_bounds_on_display(cur_bounds, disp)
-            saved_orig = existing_state.get("original_bounds")
-            if already_on_vd and isinstance(saved_orig, dict) and float(saved_orig.get("w", 0)) > 0:
-                original_bounds = dict(saved_orig)
-            else:
-                original_bounds = cur_bounds if float(cur_bounds.get("w", 0)) > 0 else {"x": 80, "y": 80, "w": 1200, "h": 820}
-
-            parked = _compute_parked_window_frame(original_bounds, disp)
-            with native_ax.session_focus_guard(pid):
-                cua.set_window_frame(
-                    pid,
-                    window_id,
-                    parked["x"],
-                    parked["y"],
-                    parked["w"],
-                    parked["h"],
+            try:
+                pid, window_id, win_info = _find_gemini_window_waiting_lease(cua)
+                cur_bounds = dict(win_info.get("bounds") or {})
+                _verify_extended_virtual_display_not_mirrored(
+                    cua,
+                    disp,
+                    orig_bounds=cur_bounds,
+                    created_now=not reused_display,
                     session=session,
                 )
+
+                already_on_vd = _window_bounds_on_display(cur_bounds, disp)
+                saved_orig = existing_state.get("original_bounds")
+                if already_on_vd and isinstance(saved_orig, dict) and float(saved_orig.get("w", 0)) > 0:
+                    original_bounds = dict(saved_orig)
+                else:
+                    original_bounds = cur_bounds if float(cur_bounds.get("w", 0)) > 0 else {"x": 80, "y": 80, "w": 1200, "h": 820}
+
+                parked = _compute_parked_window_frame(original_bounds, disp)
+                with native_ax.session_focus_guard(pid):
+                    cua.set_window_frame(
+                        pid,
+                        window_id,
+                        parked["x"],
+                        parked["y"],
+                        parked["w"],
+                        parked["h"],
+                        session=session,
+                    )
+            except Exception as setup_exc:
+                already_removed = isinstance(setup_exc, DelegateError) and setup_exc.code == "VIRTUAL_DISPLAY_MIRRORED_UNSAFE"
+                if not reused_display and not already_removed and disp.get("display_id") is not None:
+                    try:
+                        cua.remove_agent_display(int(disp["display_id"]), session=session)
+                    except Exception:
+                        pass
+                raise
 
             try:
                 v_pid, v_wid, v_win = cua.find_gemini_window()

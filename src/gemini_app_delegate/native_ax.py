@@ -199,6 +199,8 @@ _SYSTEM_DISPLAY_ASSERTION_DAEMONS = frozenset(
         "useractivityd",
         "sharingd",
         "caffeinate",
+        "cua-driver",
+        "cuadriver",
     }
 )
 
@@ -2381,7 +2383,11 @@ class _AXLib:
                     aname = str(item.get("AssertName") or item.get("AssertionName") or "").strip()
                     on_behalf = item.get("AssertionOnBehalfOfPID") or item.get("CreatedForPID")
                     proc_low = proc_name.lower()
-                    if proc_low in _SYSTEM_DISPLAY_ASSERTION_DAEMONS and not on_behalf:
+                    aname_low = aname.lower()
+                    if not on_behalf and (
+                        proc_low in _SYSTEM_DISPLAY_ASSERTION_DAEMONS
+                        or aname_low.startswith("cua driver:")
+                    ):
                         continue
                     eff_type = atype if atype in _VIDEO_DISPLAY_ASSERTION_TYPES else true_type
                     who = proc_name or (f"pid:{owner_pid}" if owner_pid > 0 else "unknown")
@@ -2457,6 +2463,8 @@ class _FocusGuard:
         self._caused_focus_steal: bool = False
         self._disarmed_by_user: bool = False
         self._pushed_on_stack: bool = False
+        self._last_input_ticks: int = _ax_input_counter_sum(self.ax)
+        self._last_mutation_mono: float = 0.0
         self._capture()
         if self.prior_front_pid <= 0:
             self._disarmed_by_user = True
@@ -2524,27 +2532,34 @@ class _FocusGuard:
     def mutating_op(self):
         """
         Bracket an AX UI-mutating operation (`AXPress`, `AXSetAttributeValue`, menu open, dialog confirm).
-        Distinguishes manual user switches to Gemini.app from causal AX focus steals.
+        Distinguishes manual user switches to Gemini.app from causal AX focus steals (including
+        delayed AppKit runloop raises from async NSMenu / Settings / NSOpenPanel with zero user input).
         """
         pre_front = -1
-        pre_ticks = 0
+        pre_ticks = self._last_input_ticks
         if not self._disarmed_by_user and self.prior_front_pid > 0:
             try:
                 pre_front = self.ax.get_frontmost_pid()
                 pre_ticks = _ax_input_counter_sum(self.ax)
                 if pre_front == self.gemini_pid and not self._caused_focus_steal:
-                    self._disarmed_by_user = True
+                    pre_idle = _ax_human_idle_seconds(self.ax)
+                    if not self._has_mutated or pre_ticks != self._last_input_ticks or pre_idle < 0.20:
+                        self._disarmed_by_user = True
+                    else:
+                        self._caused_focus_steal = True
             except Exception:
                 pass
         self._has_mutated = True
         try:
             yield self
         finally:
+            self._last_mutation_mono = time.monotonic()
             if not self._disarmed_by_user and self.prior_front_pid > 0:
                 try:
                     post_front = self.ax.get_frontmost_pid()
                     post_ticks = _ax_input_counter_sum(self.ax)
                     post_idle = _ax_human_idle_seconds(self.ax)
+                    self._last_input_ticks = post_ticks
                     if post_ticks != pre_ticks and post_front == self.gemini_pid:
                         self._disarmed_by_user = True
                     elif pre_front != self.gemini_pid:
@@ -2566,8 +2581,29 @@ class _FocusGuard:
             return False
         try:
             if only_if_gemini_raised:
-                if not self._has_mutated or not self._caused_focus_steal:
+                if not self._has_mutated:
                     return False
+                if not self._caused_focus_steal:
+                    # Allow catching a delayed post-mutation AppKit raise (<= 1.0s after our mutation)
+                    # strictly when zero human input occurred since the mutation and idle >= 0.20s.
+                    cur_ticks = _ax_input_counter_sum(self.ax)
+                    cur_idle = _ax_human_idle_seconds(self.ax)
+                    within_async_window = (
+                        self._last_mutation_mono > 0.0
+                        and (time.monotonic() - self._last_mutation_mono) <= 1.0
+                    )
+                    if not within_async_window or cur_ticks != self._last_input_ticks or cur_idle < 0.20:
+                        if self.ax.is_pid_frontmost(self.gemini_pid) and (
+                            cur_ticks != self._last_input_ticks or cur_idle < 0.20
+                        ):
+                            self._disarmed_by_user = True
+                        return False
+                    wins_delayed = self.ax.layer0_windows(limit=16)
+                    if not self._is_gemini_above_pid(self.prior_front_pid, wins_delayed) and not self.ax.is_pid_frontmost(
+                        self.gemini_pid
+                    ):
+                        return False
+                    self._caused_focus_steal = True
                 if self.ax.is_pid_frontmost(self.gemini_pid) and _ax_human_idle_seconds(self.ax) < 0.20:
                     self._disarmed_by_user = True
                     return False
@@ -2790,6 +2826,20 @@ def restore_active_focus_guard(*, only_if_gemini_raised: bool = True, settle_sec
     if settle_sec > 0:
         return active.restore_after_window_close(only_if_gemini_raised=only_if_gemini_raised, settle_sec=settle_sec)
     return active.restore(only_if_gemini_raised=only_if_gemini_raised)
+
+
+@contextlib.contextmanager
+def active_focus_guard_mutating_op():
+    """
+    Bracket external UI-mutating calls (e.g. `cua-driver` `click`/`type_text`/`set_window_frame`)
+    with the ambient `session_focus_guard`'s `mutating_op()` when one is active.
+    """
+    active = _current_session_focus_guard()
+    if active is not None:
+        with active.mutating_op():
+            yield active
+    else:
+        yield None
 
 
 @contextlib.contextmanager

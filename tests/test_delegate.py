@@ -6553,6 +6553,271 @@ class TestWave5VideoAssertionAppLeaseInProcessAXFocusAndQuotaReset(unittest.Test
             ],
         )
 
+    def test_review_fixes_cua_driver_assertion_filter_app_lease_pipeline_handoff_focus_and_vd_cleanup(self):
+        # 1. `cua-driver` self-assertion MUST NOT falsely trigger `is_display_sleep_prevented` / `is_fullscreen_video_active`!
+        ax_stub = native_ax._AXLib.__new__(native_ax._AXLib)
+        ax_stub._copy_assertions_by_process_dict = lambda: {
+            "5689": [
+                {
+                    "AssertType": "PreventUserIdleDisplaySleep",
+                    "AssertLevel": 255,
+                    "Process Name": "cua-driver",
+                    "AssertName": "Cua Driver: an agent is working on this Mac",
+                }
+            ]
+        }
+        ax_stub._query_active_space_ids_and_fullscreen = lambda: (
+            {404},
+            [{"space_id": 404, "display_uuid": "MAIN-UUID", "pid": 2294, "owner": "Terminal"}],
+        )
+        self.assertEqual(ax_stub.is_display_sleep_prevented(), (False, None))
+        self.assertEqual(ax_stub.is_fullscreen_video_active(), (False, None))
+
+        # 2. `AppLeaseClient._recv_ndjson` preserves pipelined NDJSON frames (e.g. `lease.can_close.request` + reply in 1 packet)
+        #    and `_prune_in_flight_job` hands off Aion lease to remaining active sibling jobs!
+        server_received: list[dict] = []
+
+        def pipelined_server(conn: socket.socket):
+            buf = b""
+            welcomed = False
+            try:
+                conn.settimeout(1.5)
+                while True:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        msg = json.loads(line.decode("utf-8"))
+                        server_received.append(msg)
+                        if not welcomed:
+                            welcomed = True
+                            conn.sendall(b'{"action":"session.ready","protocolVersion":1}\n')
+                        elif msg.get("action") == "lease.begin":
+                            # Send a pipelined `lease.can_close.request` + `lease.begin` reply in ONE sendall!
+                            cc = json.dumps(
+                                {
+                                    "action": "lease.can_close.request",
+                                    "requestId": "cc-req-1",
+                                    "holderId": msg["holderId"],
+                                    "appKey": msg["appKey"],
+                                }
+                            )
+                            rep = json.dumps(
+                                {
+                                    "requestId": msg["requestId"],
+                                    "code": "accepted",
+                                    "effectiveLeaseSeconds": msg.get("leaseSeconds"),
+                                }
+                            )
+                            conn.sendall((cc + "\n" + rep + "\n").encode("utf-8"))
+                        elif msg.get("action") == "lease.can_close.reply":
+                            conn.sendall(
+                                (json.dumps({"requestId": msg["requestId"], "code": "accepted"}) + "\n").encode("utf-8")
+                            )
+                        else:
+                            conn.sendall(
+                                (json.dumps({"requestId": msg["requestId"], "code": "accepted"}) + "\n").encode("utf-8")
+                            )
+            except Exception:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        workers: list[threading.Thread] = []
+        orig_cache, orig_inf, orig_client = gad.CACHE_DIR, gad.IN_FLIGHT_FILE, gad._APP_LEASE_CLIENT
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td).resolve()
+                fake_sock = td_path / "ai-protection.sock"
+                fake_sock.touch()
+                gad.CACHE_DIR = td_path / "cache"
+                gad.IN_FLIGHT_FILE = gad.CACHE_DIR / "in_flight.json"
+
+                def make_sp(_path: Path) -> socket.socket:
+                    c_end, s_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+                    t = threading.Thread(target=pipelined_server, args=(s_end,), daemon=True)
+                    t.start()
+                    workers.append(t)
+                    return c_end
+
+                client = gad.AppLeaseClient(socket_path=fake_sock, timeout_sec=1.0)
+                client._connect_unix_socket = make_sp
+                gad._APP_LEASE_CLIENT = client
+
+                resp = client.begin_lease("job-pipe-1")
+                self.assertIsNotNone(resp)
+                self.assertEqual(resp.get("code"), "accepted")
+                self.assertTrue(any(m.get("action") == "lease.can_close.reply" for m in server_received))
+                client.close_all()
+
+                # Overlapping in-flight jobs: pruning job-A immediately re-acquires lease for job-B!
+                lease_calls: list[tuple[str, str]] = []
+                with mock.patch.object(
+                    gad._APP_LEASE_CLIENT,
+                    "begin_lease",
+                    side_effect=lambda jid, **kw: lease_calls.append(("begin", jid)) or {"code": "accepted"},
+                ), mock.patch.object(
+                    gad._APP_LEASE_CLIENT,
+                    "end_lease",
+                    side_effect=lambda jid: lease_calls.append(("end", jid)) or {"code": "accepted"},
+                ):
+                    gad._register_in_flight_job(
+                        job_id="job-A",
+                        account="a@example.com",
+                        mode="task",
+                        caller="antigravity",
+                        workdir=str(td_path),
+                        result_file=str(td_path / "a.md"),
+                        sentinel="<!-- DONE:A -->",
+                    )
+                    gad._register_in_flight_job(
+                        job_id="job-B",
+                        account="a@example.com",
+                        mode="task",
+                        caller="antigravity",
+                        workdir=str(td_path),
+                        result_file=str(td_path / "b.md"),
+                        sentinel="<!-- DONE:B -->",
+                    )
+                    lease_calls.clear()
+                    gad._prune_in_flight_job("job-A")
+                    self.assertEqual(lease_calls, [("end", "job-A"), ("begin", "job-B")])
+                    lease_calls.clear()
+                    gad._prune_in_flight_job("job-B")
+                    self.assertEqual(lease_calls, [("end", "job-B")])
+        finally:
+            for w in workers:
+                w.join(timeout=0.5)
+            gad.CACHE_DIR, gad.IN_FLIGHT_FILE, gad._APP_LEASE_CLIENT = orig_cache, orig_inf, orig_client
+
+        # 3. Delayed async AppKit raise between `mutating_op` #1 and #2 (zero human input) MUST NOT falsely disarm!
+        fg_actions: list[tuple] = []
+
+        class DelayedStealAppSvc:
+            def AXUIElementCreateApplication(self, pid):
+                return pid * 100
+
+        class DelayedStealAX:
+            def __init__(self):
+                self.app_svc = DelayedStealAppSvc()
+                self.front_pid = 10
+                self.windows = [(1, 10), (4, 99)]
+                self.ticks = 50
+                self.idle_sec = 5.0
+
+            def is_trusted(self):
+                return True
+
+            def layer0_windows(self, *, limit=20):
+                return self.windows[:limit]
+
+            def get_frontmost_pid(self, windows=None):
+                return self.front_pid
+
+            def is_pid_frontmost(self, pid):
+                return pid == self.front_pid
+
+            def human_idle_seconds(self):
+                return self.idle_sec
+
+            def input_event_counter_sum(self):
+                return self.ticks
+
+            def set_timeout(self, el, sec):
+                return 0
+
+            def attr_raw(self, el, name):
+                return el + 1
+
+            def activate_pid(self, pid):
+                fg_actions.append(("ACTIVATE", pid))
+                self.front_pid = pid
+                return True
+
+            def perform_action(self, el, action):
+                fg_actions.append((action, el))
+                return 0
+
+            def release(self, ref):
+                pass
+
+        # 3a. Async AppKit raise after mutating_op #1 with ZERO input -> recognized as causal steal and restored!
+        ax_delayed = DelayedStealAX()
+        with mock.patch("gemini_app_delegate.native_ax._get_ax", return_value=ax_delayed):
+            with native_ax.session_focus_guard(99) as fg_d:
+                with fg_d.mutating_op():
+                    pass  # AXPress returned before AppKit raised Gemini
+                # 40ms later, AppKit raises Gemini asynchronously with ZERO human input!
+                ax_delayed.front_pid = 99
+                ax_delayed.windows = [(4, 99), (1, 10)]
+                with fg_d.mutating_op():
+                    pass
+                self.assertFalse(fg_d._disarmed_by_user)
+                self.assertTrue(fg_d._caused_focus_steal)
+        self.assertEqual(fg_actions, [("ACTIVATE", 10), ("AXRaise", 1001)])
+
+        # 3b. Real human switch between mutating_op #1 and #2 (`ticks` incremented) -> disarms and NEVER bounces!
+        fg_actions.clear()
+        ax_human = DelayedStealAX()
+        with mock.patch("gemini_app_delegate.native_ax._get_ax", return_value=ax_human):
+            with native_ax.session_focus_guard(99) as fg_h:
+                with fg_h.mutating_op():
+                    pass
+                ax_human.ticks += 1
+                ax_human.front_pid = 99
+                ax_human.windows = [(4, 99), (1, 10)]
+                with fg_h.mutating_op():
+                    pass
+                self.assertTrue(fg_h._disarmed_by_user)
+        self.assertEqual(fg_actions, [])
+        self.assertEqual(ax_human.front_pid, 99)
+
+        # 3c. `CuaClient.set_window_frame` brackets with `active_focus_guard_mutating_op` so `session_focus_guard` restores!
+        fg_actions.clear()
+        ax_cua = DelayedStealAX()
+        cua_fg = gad.CuaClient(binary="/usr/bin/true")
+
+        def fake_cua_frame(tool, args=None, **kw):
+            ax_cua.front_pid = 99
+            ax_cua.windows = [(4, 99), (1, 10)]
+            return {"ok": True}
+
+        with mock.patch("gemini_app_delegate.native_ax._get_ax", return_value=ax_cua), mock.patch.object(
+            cua_fg, "call", side_effect=fake_cua_frame
+        ):
+            with native_ax.session_focus_guard(99):
+                cua_fg.set_window_frame(99, 200, 1768, 36, 1200, 820)
+        self.assertEqual(fg_actions, [("ACTIVATE", 10), ("AXRaise", 1001)])
+
+        # 4. `enable_virtual_display` cleans up newly created display if `find_gemini_window` fails!
+        cua_leak = gad.CuaClient(binary="/usr/bin/true", session=gad.DEFAULT_AGENT_DISPLAY_SESSION)
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td).resolve()
+            orig_lock, orig_vd = gad.LOCK_FILE, gad.VIRTUAL_DISPLAY_STATE_FILE
+            try:
+                gad.LOCK_FILE = td_path / "dispatch.lock"
+                gad.VIRTUAL_DISPLAY_STATE_FILE = td_path / "virtual_display.json"
+                with mock.patch.object(cua_leak, "list_agent_displays", return_value=[]), mock.patch.object(
+                    cua_leak,
+                    "create_agent_display",
+                    return_value={"display_id": 88, "x": 1728, "y": 0, "width": 1440, "height": 900},
+                ), mock.patch.object(
+                    cua_leak,
+                    "find_gemini_window",
+                    side_effect=gad.DelegateError("no window", code="GEMINI_WINDOW_NOT_FOUND"),
+                ), mock.patch.object(cua_leak, "remove_agent_display") as m_rm_leak:
+                    with self.assertRaises(gad.DelegateError) as ctx_leak:
+                        gad.enable_virtual_display(cua_leak)
+                self.assertEqual(ctx_leak.exception.code, "GEMINI_WINDOW_NOT_FOUND")
+                m_rm_leak.assert_called_once_with(88, session=gad.DEFAULT_AGENT_DISPLAY_SESSION)
+            finally:
+                gad.LOCK_FILE, gad.VIRTUAL_DISPLAY_STATE_FILE = orig_lock, orig_vd
+
 
 if __name__ == "__main__":
     unittest.main()
