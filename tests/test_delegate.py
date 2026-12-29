@@ -7167,6 +7167,221 @@ class TestNeedsAttentionDetectionAndRespond(unittest.TestCase):
                     orig_inf,
                 )
 
+    def test_deep_research_plan_card_never_hijacked_by_needs_attention(self):
+        # 1. Exact live Deep Research plan card buttons (`修改方案` / `修改计划` / `Edit plan` +
+        #    `不使用 Deep Research，再试一次` / `Try again without Deep Research` + `开始研究`),
+        #    virtual display `tab_stop_virtual_display_*`, and unmapped custom `tab_stop_*` pairs
+        #    without sidebar badge or semantic action MUST NOT trigger `needs_attention`!
+        dr_plan_buttons = [
+            {"identifier": "tab_stop_开始研究", "label": "开始研究", "enabled": True},
+            {"identifier": "tab_stop_修改方案", "label": "修改方案", "enabled": True},
+            {"identifier": "tab_stop_不使用 Deep Research，再试一次", "label": "不使用 Deep Research，再试一次", "enabled": True},
+        ]
+        dr_plan_texts = [
+            {"role": "AXGroup", "description": "这是我拟定的方案。如果你需要进行任何改动，请在我开始研究前告诉我。"},
+            {"role": "AXStaticText", "value": "Sample research plan: when a user wants to compare pricing tiers."},
+        ]
+        self.assertIsNone(native_ax.parse_attention_prompt_snapshot(dr_plan_buttons, dr_plan_texts, [], sidebar_row=None))
+
+        dr_en_tw_buttons = [
+            {"identifier": "tab_stop_Start research", "label": "Start research", "enabled": True},
+            {"identifier": "tab_stop_Edit plan", "label": "Edit plan", "enabled": True},
+            {"identifier": "tab_stop_Try again without Deep Research", "label": "Try again without Deep Research", "enabled": True},
+            {"identifier": "tab_stop_修改计划", "label": "修改计划", "enabled": True},
+            {"identifier": "tab_stop_停用 Deep Research 後再試一次", "label": "停用 Deep Research 後再試一次", "enabled": True},
+            {"identifier": "tab_stop_virtual_display_full_screen", "label": "Full screen", "enabled": True},
+            {"identifier": "tab_stop_virtual_display_take_control", "label": "Take control", "enabled": True},
+            {"identifier": "tab_stop_CustomChipA", "label": "CustomChipA", "enabled": True},
+            {"identifier": "tab_stop_CustomChipB", "label": "CustomChipB", "enabled": True},
+        ]
+        self.assertIsNone(native_ax.parse_attention_prompt_snapshot(dr_en_tw_buttons, dr_plan_texts, [], sidebar_row=None))
+
+        # Genuine attention card STILL detected even if Deep Research plan buttons persist in scrollback!
+        mixed_btns = dr_plan_buttons + [
+            {"identifier": "tab_stop_停止", "label": "停止", "enabled": True},
+            {"identifier": "tab_stop_继续", "label": "继续", "enabled": True},
+        ]
+        mixed_sb = {"conversation_id": "c_dr_att", "description": "“Research”，需要注意", "needs_attention": True}
+        mixed_parsed = native_ax.parse_attention_prompt_snapshot(mixed_btns, [], [], sidebar_row=mixed_sb)
+        self.assertIsNotNone(mixed_parsed)
+        self.assertEqual([b["identifier"] for b in mixed_parsed["buttons"]], ["tab_stop_停止", "tab_stop_继续"])
+        self.assertEqual(mixed_parsed["available_actions"], ["stop", "continue"])
+
+        # 2. `NativeGeminiSession.inspect_thread_progress` skips `inspect_attention_prompt` when
+        #    `has_start_research=True` and `sidebar_needs_attention=False`, and STILL checks when
+        #    `sidebar_needs_attention=True`.
+        sess = object.__new__(native_ax.NativeGeminiSession)
+        sess._ax = mock.MagicMock()
+        sess._ax.attr_bool.return_value = True
+        sess._win = 101
+        sess.stop_btn_ids = ("stop_button",)
+        sess.stop_btn_labels = ("停止生成",)
+
+        def fake_find_btn(*, ids=(), labels=(), help_substrs=()):
+            if labels == native_ax.START_RESEARCH_LABELS:
+                return 201
+            return None
+
+        with mock.patch.object(sess, "_find_button", side_effect=fake_find_btn), \
+             mock.patch("gemini_app_delegate.native_ax._walk_collect"), \
+             mock.patch.object(sess, "inspect_attention_prompt", return_value={"kind": "action_required"}) as m_insp:
+            prog_plan = sess.inspect_thread_progress(sidebar_row={"conversation_id": "c1", "description": "“Plan”", "needs_attention": False})
+            self.assertTrue(prog_plan["has_start_research"])
+            self.assertFalse(prog_plan["needs_attention"])
+            self.assertIsNone(prog_plan["attention_prompt"])
+            m_insp.assert_not_called()
+
+            prog_sb_att = sess.inspect_thread_progress(sidebar_row={"conversation_id": "c1", "description": "“Plan”，需要注意", "needs_attention": True})
+            self.assertTrue(prog_sb_att["has_start_research"])
+            self.assertTrue(prog_sb_att["needs_attention"])
+            self.assertIsNotNone(prog_sb_att["attention_prompt"])
+            m_insp.assert_called_once()
+
+        # 3. `_sync_single_ui_step` (native AX) + `inspect_job_status` self-healing:
+        #    Even if a stale `needs_attention` status existed on a Deep Research job, auto_confirm
+        #    clicks `开始研究`, clears `attention_prompt`, and transitions to `researching`!
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td).resolve()
+            orig_cache, orig_jobs, orig_lock, orig_inf = (
+                gad.CACHE_DIR,
+                gad.JOBS_DIR,
+                gad.LOCK_FILE,
+                gad.IN_FLIGHT_FILE,
+            )
+            try:
+                gad.CACHE_DIR = td_path / "cache"
+                gad.JOBS_DIR = gad.CACHE_DIR / "jobs"
+                gad.LOCK_FILE = gad.CACHE_DIR / "dispatch.lock"
+                gad.IN_FLIGHT_FILE = gad.CACHE_DIR / "in_flight.json"
+
+                jid = "gem-20261229-101000-drfix1"
+                gad.save_job(
+                    {
+                        "job_id": jid,
+                        "title": "Sample DR pricing research",
+                        "mode": "deep-research",
+                        "status": "needs_attention",
+                        "plan_confirmed": False,
+                        "auto_confirm": True,
+                        "caller": "antigravity",
+                        "workdir": str(td_path),
+                        "task_file": str(td_path / "task.md"),
+                        "result_file": str(td_path / "result.md"),
+                        "conversation_id": "c_dr_fix_1",
+                        "created_ts": time.time(),
+                        "sentinel": gad.make_sentinel(jid),
+                        "attention_prompt": {"kind": "action_required", "title": "stale"},
+                    }
+                )
+
+                class FakeDRNativeSession:
+                    def __init__(self, prog_payload):
+                        self._prog = prog_payload
+                        self.clicked_start = 0
+                        self.ax = mock.MagicMock()
+                        self.ax.is_pid_frontmost.return_value = False
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *a):
+                        pass
+
+                    def is_sidebar_open_readonly(self):
+                        return True
+
+                    def list_sidebar_conversations(self):
+                        return [{"conversation_id": "c_dr_fix_1", "selected": True, "in_progress": False, "needs_attention": False}]
+
+                    def inspect_thread_progress(self, *, sidebar_row=None):
+                        return dict(self._prog)
+
+                    def click_start_research_if_present(self):
+                        self.clicked_start += 1
+                        return True
+
+                    def restore_sidebar(self, we_opened):
+                        pass
+
+                # Even if a caller/mock returned spurious inline `needs_attention=True` without sidebar badge,
+                # unconfirmed Deep Research plan confirmation MUST still take priority and click `开始研究`!
+                fake_dr_sess = FakeDRNativeSession(
+                    {
+                        "has_start_research": True,
+                        "has_stop_button": False,
+                        "sidebar_in_progress": False,
+                        "sidebar_ready": False,
+                        "sidebar_needs_attention": False,
+                        "attention_prompt": {"kind": "action_required", "source": "inline_card", "buttons": []},
+                        "needs_attention": True,
+                        "progress_phase": None,
+                        "is_plan_loading": False,
+                        "copy_button_count": 1,
+                        "has_copy_button": True,
+                        "has_open_canvas": False,
+                        "is_generating": False,
+                    }
+                )
+                with mock.patch("gemini_app_delegate.cli._find_gemini_window_waiting_lease", return_value=(77, 99, {"on_current_space": True})), \
+                     mock.patch("gemini_app_delegate.cli._can_use_native_ax", return_value=True), \
+                     mock.patch("gemini_app_delegate.cli._open_native_session", return_value=fake_dr_sess), \
+                     mock.patch("gemini_app_delegate.native_ax.session_focus_guard", return_value=contextlib.nullcontext()):
+                    st_info = gad.inspect_job_status(jid, check_ui=False, sync_ui=True)
+
+                self.assertEqual(fake_dr_sess.clicked_start, 1)
+                self.assertEqual(st_info["status"], "researching")
+                self.assertTrue(st_info["plan_confirmed"])
+                self.assertNotIn("attention_prompt", gad.load_job(jid))
+
+                # 4. `_cua_inspect_and_sync_thread` (CUA fallback) with exact live Deep Research plan card
+                #    elements MUST click `tab_stop_开始研究`, NOT return `needs_attention`!
+                cua_dr = gad.CuaClient(binary="/usr/bin/true")
+                cua_plan_els = [
+                    {"role": "AXButton", "identifier": "new_chat", "label": "发起新对话", "element_token": "s1:0"},
+                    {
+                        "role": "AXButton",
+                        "identifier": "sidebar.conversation.c_dr_cua_1",
+                        "description": "“Sample DR”",
+                        "selected": True,
+                        "element_token": "s1:1",
+                    },
+                    {"role": "AXGroup", "description": "这是我拟定的方案。如果你需要进行任何改动，请在我开始研究前告诉我。"},
+                    {"role": "AXButton", "identifier": "tab_stop_开始研究", "description": "开始研究", "enabled": True, "element_token": "s1:start"},
+                    {"role": "AXButton", "identifier": "tab_stop_修改方案", "description": "修改方案", "enabled": True, "element_token": "s1:edit"},
+                    {
+                        "role": "AXButton",
+                        "identifier": "tab_stop_不使用 Deep Research，再试一次",
+                        "description": "不使用 Deep Research，再试一次",
+                        "enabled": True,
+                        "element_token": "s1:escape",
+                    },
+                ]
+                cua_dr_clicks = []
+                with mock.patch.object(cua_dr, "disable_cursor_overlay"), \
+                     mock.patch.object(cua_dr, "get_elements", return_value={"elements": cua_plan_els}), \
+                     mock.patch.object(cua_dr, "click_token", side_effect=lambda pid, wid, tok, **kw: cua_dr_clicks.append(tok) or {"ok": True}), \
+                     mock.patch("gemini_app_delegate.cli._restore_sidebar"):
+                    cua_step = gad._cua_inspect_and_sync_thread(
+                        cua_dr,
+                        77,
+                        99,
+                        conversation_id="c_dr_cua_1",
+                        mode="deep-research",
+                        auto_confirm=True,
+                        allow_extract=True,
+                        meta={"plan_confirmed": False},
+                    )
+                self.assertEqual(cua_step["action"], "confirmed_plan")
+                self.assertEqual(cua_step["status"], "researching")
+                self.assertEqual(cua_dr_clicks, ["s1:start"])
+            finally:
+                gad.CACHE_DIR, gad.JOBS_DIR, gad.LOCK_FILE, gad.IN_FLIGHT_FILE = (
+                    orig_cache,
+                    orig_jobs,
+                    orig_lock,
+                    orig_inf,
+                )
+
     def test_settings_window_skipped_in_find_gemini_window_native_o1_fast_path_and_bounds_width_height(self):
         # 1. `CuaClient.find_gemini_window` uses `width`/`height` (real cua-driver schema!) AND skips
         #    Settings window (`title='常规'`, `700x600`, `z_index=0`) in favor of main window (`1595x900`, `z_index=1`).

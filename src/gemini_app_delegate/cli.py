@@ -7282,6 +7282,7 @@ def _cua_inspect_and_sync_thread(
         open_btns = find_all_elements(els, roles=("AXButton",), ids=ARTIFACT_OPEN_IDS, labels=ARTIFACT_OPEN_LABELS)
         copy_count = len(copy_btns)
         has_open_canvas = bool(open_btns)
+        sb_ready = bool(sidebar_row and sidebar_row.get("ready"))
         sb_needs_att = bool(sidebar_row and sidebar_row.get("needs_attention"))
         is_generating = bool(has_stop or sb_in_prog or phase is not None)
 
@@ -7302,8 +7303,15 @@ def _cua_inspect_and_sync_thread(
                 payload["inferred_plan_confirmed"] = True
             return _attach_cid(payload)
 
-        cua_att_prompt = _cua_inspect_attention_prompt(els, sidebar_row=sidebar_row)
-        if sb_needs_att or cua_att_prompt is not None:
+        cua_att_prompt = (
+            _cua_inspect_attention_prompt(els, sidebar_row=sidebar_row)
+            if (sb_needs_att or (not sb_ready and not has_start_research))
+            else None
+        )
+        if sb_needs_att or (
+            cua_att_prompt is not None
+            and not (mode == "deep-research" and not plan_confirmed and not has_open_canvas and has_start_research)
+        ):
             return _attach_cid(
                 {
                     "action": "needs_attention",
@@ -7727,7 +7735,19 @@ def _sync_single_ui_step(
                                         gen_payload["inferred_plan_confirmed"] = True
                                     return _with_cid(gen_payload)
 
-                                if prog.get("needs_attention") or prog.get("sidebar_needs_attention"):
+                                copy_count = int(prog.get("copy_button_count", 1 if prog.get("has_copy_button") else 0))
+                                has_open_canvas = bool(prog.get("has_open_canvas", False))
+                                has_start_research = bool(prog.get("has_start_research", False))
+
+                                if prog.get("sidebar_needs_attention") or (
+                                    prog.get("needs_attention")
+                                    and not (
+                                        mode == "deep-research"
+                                        and not plan_confirmed
+                                        and not has_open_canvas
+                                        and has_start_research
+                                    )
+                                ):
                                     att_p = prog.get("attention_prompt")
                                     return _with_cid(
                                         {
@@ -7739,10 +7759,6 @@ def _sync_single_ui_step(
                                             ),
                                         }
                                     )
-
-                                copy_count = int(prog.get("copy_button_count", 1 if prog.get("has_copy_button") else 0))
-                                has_open_canvas = bool(prog.get("has_open_canvas", False))
-                                has_start_research = bool(prog.get("has_start_research", False))
 
                                 ta_body = ""
                                 if mode == "deep-research" and plan_confirmed and not has_open_canvas and copy_count == 0:
@@ -9809,9 +9825,16 @@ def _inspect_job_attention_details(
                             time.sleep(0.2)
 
                     els = cua.get_elements(pid, window_id, max_depth=18, max_elements=1200, timeout_ms=5000)["elements"]
+                    start_btn = find_element(els, roles=("AXButton",), labels=START_RESEARCH_LABELS)
+                    has_start = bool(start_btn and start_btn.get("enabled") is not False)
                     has_stop = find_element(els, roles=("AXButton",), ids=STOP_BTN_IDS, labels=STOP_BTN_LABELS) is not None
                     is_gen = bool(has_stop or target_row.get("in_progress"))
-                    att_prompt = None if (is_gen and not sb_needs_att) else _cua_inspect_attention_prompt(els, sidebar_row=target_row)
+                    sb_ready = bool(target_row.get("ready"))
+                    att_prompt = (
+                        _cua_inspect_attention_prompt(els, sidebar_row=target_row)
+                        if (sb_needs_att or (not is_gen and not sb_ready and not has_start))
+                        else None
+                    )
                     needs_att = bool(sb_needs_att or (att_prompt is not None and not is_gen))
                     return {
                         "needs_attention": needs_att,
@@ -10047,10 +10070,16 @@ def inspect_job_status(
                     meta["attention_detected_at"] = datetime.now(timezone.utc).isoformat()
                     meta_dirty = True
                 elif act == "confirmed_plan":
+                    if meta.pop("attention_prompt", None) is not None:
+                        meta_dirty = True
+                    attention_prompt = None
                     meta["plan_confirmed"] = True
                     status = "researching"
                     meta_dirty = True
                 elif act == "awaiting_confirmation":
+                    if meta.pop("attention_prompt", None) is not None:
+                        meta_dirty = True
+                    attention_prompt = None
                     meta["plan_confirmed"] = False
                     status = "awaiting_plan_confirmation"
                 elif act == "awaiting_plan":

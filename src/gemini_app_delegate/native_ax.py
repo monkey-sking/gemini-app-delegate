@@ -83,7 +83,28 @@ MORE_TOOLS_LABELS = ("更多工具", "More tools")
 DEEP_RESEARCH_MENU_TITLES = ("Deep Research", "深度研究")
 REMOVE_TOOL_LABELS = ("移除工具", "Remove tool")
 DEEP_RESEARCH_PLACEHOLDERS = ("你想研究什么？", "What do you want to research?")
-START_RESEARCH_LABELS = ("开始研究", "Start research")
+START_RESEARCH_LABELS = ("开始研究", "Start research", "開始研究")
+DEEP_RESEARCH_EDIT_PLAN_LABELS = (
+    "修改方案",
+    "修改计划",
+    "修改計畫",
+    "编辑计划",
+    "編輯計劃",
+    "編輯計畫",
+    "Edit plan",
+)
+DEEP_RESEARCH_ESCAPE_HATCH_LABELS = (
+    "不使用 Deep Research，再试一次",
+    "不使用 Deep Research, 再试一次",
+    "不使用 Deep Research 再試一次",
+    "停用 Deep Research 後再試一次",
+    "Try again without Deep Research",
+)
+_DEEP_RESEARCH_ESCAPE_HATCH_SUBSTRS = (
+    "without deep research",
+    "不使用 deep research",
+    "停用 deep research",
+)
 COPY_RESPONSE_IDS = ("copy-button",)
 COPY_RESPONSE_LABELS = ("复制回答", "Copy response")
 ARTIFACT_OPEN_IDS = ("cua_artifact_open_button",)
@@ -375,6 +396,7 @@ _ATTENTION_ACTION_LABEL_MAP: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
 _NON_ATTENTION_BUTTON_IDS = frozenset(
     {
         "tab_stop_model_selector",
+        "tab_stop_settings_sidebar_list",
         "sidebar_toggle",
         "sidebar_header_search",
         "mic_button",
@@ -387,6 +409,7 @@ _NON_ATTENTION_BUTTON_IDS = frozenset(
         "canvas-entry-chip",
     }
 )
+_NON_ATTENTION_BUTTON_ID_PREFIXES = ("tab_stop_virtual_display_",)
 
 _ATTENTION_BACKUP_PHRASES = (
     "backup can’t be completed",
@@ -428,8 +451,9 @@ _ATTENTION_PERMISSION_PHRASES = (
     "allow gemini",
     "needs permission",
     "requires permission",
+    "gemini wants to",
     "wants to browse",
-    "wants to",
+    "wants to download",
     "允许 gemini",
     "允許 gemini",
     "需要权限",
@@ -461,9 +485,19 @@ def _strip_tab_stop_prefix(identifier: str) -> str:
     return raw
 
 
+def _is_non_attention_button_id(identifier: str) -> bool:
+    eid = (identifier or "").strip()
+    if not eid:
+        return False
+    if eid in _NON_ATTENTION_BUTTON_IDS or eid.startswith(SIDEBAR_CONV_PREFIX):
+        return True
+    eid_low = eid.lower()
+    return any(eid_low.startswith(pfx) for pfx in _NON_ATTENTION_BUTTON_ID_PREFIXES)
+
+
 def _is_start_research_button(label: str, identifier: str = "") -> bool:
-    lbl_low = (label or "").strip().lower()
-    id_tail_low = _strip_tab_stop_prefix(identifier).lower()
+    lbl_low = re.sub(r"\s+", " ", (label or "").strip()).lower()
+    id_tail_low = re.sub(r"\s+", " ", _strip_tab_stop_prefix(identifier)).lower()
     for sr in START_RESEARCH_LABELS:
         sr_low = sr.lower()
         if lbl_low == sr_low or id_tail_low == sr_low:
@@ -471,12 +505,30 @@ def _is_start_research_button(label: str, identifier: str = "") -> bool:
     return False
 
 
+def _is_deep_research_plan_button(label: str, identifier: str = "") -> bool:
+    if _is_start_research_button(label, identifier):
+        return True
+    lbl_low = re.sub(r"\s+", " ", (label or "").strip()).lower()
+    id_tail_low = re.sub(r"\s+", " ", _strip_tab_stop_prefix(identifier)).lower()
+    candidates = [c for c in (lbl_low, id_tail_low) if c]
+    if not candidates:
+        return False
+    exact_labels = DEEP_RESEARCH_EDIT_PLAN_LABELS + DEEP_RESEARCH_ESCAPE_HATCH_LABELS
+    for cand in candidates:
+        for lbl in exact_labels:
+            if cand == lbl.lower():
+                return True
+        if any(sub in cand for sub in _DEEP_RESEARCH_ESCAPE_HATCH_SUBSTRS):
+            return True
+    return False
+
+
 def classify_attention_button(label: str, identifier: str = "") -> Optional[str]:
     """Map an inline confirmation/approval button's label/AXIdentifier to a canonical action name."""
     eid = (identifier or "").strip()
-    if eid in _NON_ATTENTION_BUTTON_IDS or eid.startswith(SIDEBAR_CONV_PREFIX):
+    if _is_non_attention_button_id(eid):
         return None
-    if _is_start_research_button(label, eid):
+    if _is_deep_research_plan_button(label, eid):
         return None
     lbl_norm = re.sub(r"\s+", " ", (label or "").strip()).lower()
     id_tail = re.sub(r"\s+", " ", _strip_tab_stop_prefix(eid)).lower()
@@ -499,9 +551,9 @@ def is_attention_action_button(
     allow_non_tab_stop: bool = False,
 ) -> bool:
     eid = (identifier or "").strip()
-    if eid in _NON_ATTENTION_BUTTON_IDS or eid.startswith(SIDEBAR_CONV_PREFIX):
+    if _is_non_attention_button_id(eid):
         return False
-    if _is_start_research_button(label, eid):
+    if _is_deep_research_plan_button(label, eid):
         return False
     if eid.lower().startswith("tab_stop_"):
         return bool((label or _strip_tab_stop_prefix(eid)).strip())
@@ -594,11 +646,14 @@ def parse_attention_prompt_snapshot(
         and any(a in ATTENTION_NEGATIVE_ACTIONS for a in actions_present)
     )
 
-    # Guard against false positives on normal idle threads:
-    # Require sidebar `needs_attention`, OR enabled `tab_stop_*` action button(s) (with known semantic action,
-    # paired buttons, or card text signal), OR paired positive+negative buttons with a known card signal.
+    # Guard against false positives on normal idle threads (e.g., Deep Research plan cards,
+    # virtual display overlays, or inline action chips whose SwiftUI focus wrappers also use
+    # `tab_stop_*` identifiers):
+    # Require sidebar `needs_attention`, OR enabled `tab_stop_*` action button(s) backed by a
+    # recognized semantic attention action (`continue`/`stop`/`allow`/`deny`/...) or a known
+    # attention card signal, OR paired positive+negative buttons with a known card signal.
     inline_active = bool(
-        (has_tab_stop_btn and (bool(actions_present) or len(parsed_buttons) >= 2 or has_known_card_signal))
+        (has_tab_stop_btn and (bool(actions_present) or has_known_card_signal))
         or (has_pos_and_neg and has_known_card_signal)
         or (sb_needs_att and bool(parsed_buttons))
     )
@@ -7263,7 +7318,7 @@ class NativeGeminiSession:
         is_generating = bool(has_stop or sb_in_prog or phase is not None)
 
         attention_prompt: Optional[Dict[str, Any]] = None
-        if sb_needs_att or (not is_generating and not sb_ready):
+        if sb_needs_att or (not is_generating and not sb_ready and not has_start):
             attention_prompt = self.inspect_attention_prompt(sidebar_row=sidebar_row)
         needs_attention = bool(sb_needs_att or (attention_prompt is not None and not is_generating))
 
