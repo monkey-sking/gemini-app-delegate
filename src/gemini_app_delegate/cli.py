@@ -69,6 +69,12 @@ SWITCH_LEASE_TTL_SEC = 35.0
 IN_FLIGHT_FILE = CACHE_DIR / "in_flight.json"
 IN_FLIGHT_STALE_SEC = 7200
 VIRTUAL_DISPLAY_STATE_FILE = CACHE_DIR / "virtual_display.json"
+NIGHT_MODE_STATE_FILE = CACHE_DIR / "night_mode.json"
+CAFFEINATE_BIN = "/usr/bin/caffeinate"
+NIGHT_WAKE_GRACE_SEC = 30.0
+NIGHT_WAKE_IDLE_ARM_SEC = 5.0
+NIGHT_WAKE_IDLE_TRIGGER_SEC = 1.5
+NIGHT_WAKE_POLL_INTERVAL_SEC = 0.5
 FOLDERS_CACHE_TTL_SEC = 600
 QUOTA_CACHE_TTL_SEC = 300
 QUOTA_MID_WATER_TTL_SEC = 900
@@ -134,6 +140,7 @@ _DEFAULT_FOLDERS_CACHE_FILE = FOLDERS_CACHE_FILE
 _DEFAULT_SWITCH_LEASE_FILE = SWITCH_LEASE_FILE
 _DEFAULT_IN_FLIGHT_FILE = IN_FLIGHT_FILE
 _DEFAULT_VIRTUAL_DISPLAY_STATE_FILE = VIRTUAL_DISPLAY_STATE_FILE
+_DEFAULT_NIGHT_MODE_STATE_FILE = NIGHT_MODE_STATE_FILE
 
 
 def _resolve_accounts_config_file() -> Path:
@@ -198,6 +205,14 @@ def _resolve_virtual_display_state_file() -> Path:
     if CACHE_DIR != _DEFAULT_CACHE_DIR:
         return CACHE_DIR / "virtual_display.json"
     return VIRTUAL_DISPLAY_STATE_FILE
+
+
+def _resolve_night_mode_state_file() -> Path:
+    if NIGHT_MODE_STATE_FILE != _DEFAULT_NIGHT_MODE_STATE_FILE:
+        return NIGHT_MODE_STATE_FILE
+    if CACHE_DIR != _DEFAULT_CACHE_DIR:
+        return CACHE_DIR / "night_mode.json"
+    return NIGHT_MODE_STATE_FILE
 
 
 def _maybe_emit_peer_bus_event(summary: str, *, workdir: Optional[Path] = None) -> bool:
@@ -286,6 +301,63 @@ class DelegateError(RuntimeError):
         super().__init__(message)
         self.code = code
         self.details = details or {}
+
+
+def is_cua_state_screen_locked(state: Any) -> bool:
+    """Return True when a `cua-driver get_window_state` payload indicates a locked macOS session."""
+    if not isinstance(state, dict):
+        return False
+    if str(state.get("status") or "").strip().lower() == "screen_locked":
+        return True
+    bg = state.get("background_input")
+    if isinstance(bg, dict):
+        exact = bg.get("exact_window")
+        if isinstance(exact, dict) and str(exact.get("status") or "").strip().lower() == "screen_locked":
+            return True
+        ax_enum = state.get("ax_enumeration")
+        ax_zero = isinstance(ax_enum, dict) and ax_enum.get("ax_window_count") == 0
+        routes = bg.get("routes")
+        if ax_zero and isinstance(routes, list):
+            for r in routes:
+                if isinstance(r, dict) and str(r.get("reason") or "").strip().lower() == "screen_locked":
+                    return True
+    return False
+
+
+def build_screen_locked_error(
+    lock_state: Optional[Dict[str, Any]] = None,
+    *,
+    cua_state: Optional[Dict[str, Any]] = None,
+) -> DelegateError:
+    """Construct a structured `SCREEN_LOCKED` error with accurate diagnostics and safe remediation."""
+    ls = dict(lock_state or {})
+    when = f" since {ls['locked_at_iso']}" if ls.get("locked_at_iso") else ""
+    hint = (
+        "Unlock macOS normally before retrying (do not bypass password lock). "
+        "For overnight unattended runs, run `gemini-app-delegate night on` (holds `caffeinate -d -i`, never `-u`) "
+        "before stepping away instead of `pmset displaysleepnow`, or wait silently via "
+        "`gemini-app-delegate wait-unlock --ensure-night`."
+    )
+    details: Dict[str, Any] = {
+        "locked": True,
+        "locked_at_ts": ls.get("locked_at_ts"),
+        "locked_at_iso": ls.get("locked_at_iso"),
+        "secure_input_pid": ls.get("secure_input_pid"),
+        "hint": hint,
+    }
+    if isinstance(cua_state, dict):
+        ax_enum = cua_state.get("ax_enumeration")
+        if isinstance(ax_enum, dict) and "ax_window_count" in ax_enum:
+            details["ax_window_count"] = ax_enum.get("ax_window_count")
+        bg = cua_state.get("background_input")
+        if isinstance(bg, dict) and isinstance(bg.get("exact_window"), dict):
+            details["cua_exact_window_status"] = bg["exact_window"].get("status")
+    return DelegateError(
+        f"macOS screen is locked{when} (CGSSessionScreenIsLocked=1); "
+        f"WindowServer hides AXWindows and refuses accessibility/input routes. {hint}",
+        code="SCREEN_LOCKED",
+        details=details,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2307,6 +2379,8 @@ class CuaClient:
         res = self.call("list_windows", {"app": "Gemini"})
         windows = res.get("windows") if isinstance(res, dict) else None
         if not windows:
+            if native_ax.is_screen_locked():
+                raise build_screen_locked_error(native_ax.get_screen_lock_state())
             raise DelegateError(
                 "Gemini.app window not found. Open /Applications/Gemini.app so its main window exists.",
                 code="GEMINI_WINDOW_NOT_FOUND",
@@ -2380,6 +2454,8 @@ class CuaClient:
                 f"Unexpected get_window_state response: {str(res)[:300]}",
                 code="CUA_UNEXPECTED_STATE",
             )
+        if is_cua_state_screen_locked(res):
+            raise build_screen_locked_error(native_ax.get_screen_lock_state(), cua_state=res)
         return res
 
     def _call_with_optional_post_wait(
@@ -3382,6 +3458,8 @@ def _open_native_session(pid: int, window_id: Optional[int] = None) -> native_ax
 
 def _map_native_runtime_error(exc: RuntimeError, *, requested_model: Optional[str] = None) -> DelegateError:
     raw = str(exc)
+    if isinstance(exc, native_ax.ScreenLockedError) or raw == "SCREEN_LOCKED" or raw.startswith("SCREEN_LOCKED:"):
+        return build_screen_locked_error(native_ax.get_screen_lock_state())
     if raw == "TASK_MODE_UPGRADE_REQUIRED":
         return DelegateError(
             "Current Gemini.app account is on the Free tier ('Upgrade to assign tasks'). "
@@ -4194,6 +4272,8 @@ def _cua_ensure_sidebar_open(cua: CuaClient, pid: int, window_id: int) -> Tuple[
         return False, els
     sb = find_element(els, roles=("AXButton",), ids=SIDEBAR_TOGGLE_IDS, labels=SIDEBAR_TOGGLE_LABELS)
     if not sb:
+        if native_ax.is_screen_locked():
+            raise build_screen_locked_error(native_ax.get_screen_lock_state())
         raise DelegateError("Could not locate Gemini.app sidebar toggle button.", code="UI_ELEMENT_MISSING")
     cua.click_token(pid, window_id, sb["element_token"], post_action_wait="none")
     time.sleep(0.25)
@@ -4278,6 +4358,8 @@ def _inspect_active_tasks_unlocked(
                 ui_res = nax.inspect_active_tasks()
         except native_ax.NativeAXUnavailable:
             ui_res = None
+        except native_ax.ScreenLockedError as exc:
+            raise _map_native_runtime_error(exc) from exc
     if ui_res is None:
         ui_res = _cua_inspect_active_tasks(cua, pid, window_id)
 
@@ -4369,6 +4451,8 @@ def _detect_active_account_tier_unlocked(
                     return tier_res, src_res, ocr_txt
         except native_ax.NativeAXUnavailable:
             nax_used = False
+        except native_ax.ScreenLockedError as exc:
+            raise _map_native_runtime_error(exc) from exc
 
     if not nax_used:
         we_opened_cua, els = _cua_ensure_sidebar_open(cua, pid, window_id)
@@ -5261,6 +5345,8 @@ def _prepare_new_view(
                 full["elements"], roles=("AXButton",), ids=SIDEBAR_TOGGLE_IDS, labels=SIDEBAR_TOGGLE_LABELS
             )
         if not sidebar_toggle:
+            if native_ax.is_screen_locked():
+                raise build_screen_locked_error(native_ax.get_screen_lock_state())
             raise DelegateError(
                 "Could not locate Gemini.app sidebar toggle button. "
                 "Make sure Gemini.app is on its Gemini Chat/Task view (not Antigravity view).",
@@ -6206,6 +6292,8 @@ def enable_virtual_display(
     name: str = DEFAULT_AGENT_DISPLAY_NAME,
     session: str = DEFAULT_AGENT_DISPLAY_SESSION,
     spawn_keepalive: bool = False,
+    night_mode: bool = False,
+    dim: bool = False,
 ) -> Dict[str, Any]:
     """
     `gemini-app-delegate display on`:
@@ -6275,6 +6363,10 @@ def enable_virtual_display(
             if spawn_keepalive and keepalive_pid is None:
                 keepalive_pid = _start_virtual_display_keepalive_process(cua.binary, session=session)
 
+            night_info: Optional[Dict[str, Any]] = None
+            if night_mode:
+                night_info = enable_night_mode(dim=dim, source="display")
+
             state_payload: Dict[str, Any] = {
                 "active": True,
                 "session": session,
@@ -6289,7 +6381,7 @@ def enable_virtual_display(
                 "enabled_at": existing_state.get("enabled_at") if existing_state.get("active") else round(time.time(), 3),
             }
             state_path = save_virtual_display_state(state_payload)
-            return {
+            out: Dict[str, Any] = {
                 "ok": True,
                 "action": "on",
                 "active": True,
@@ -6310,6 +6402,9 @@ def enable_virtual_display(
                 "keepalive_pid": keepalive_pid,
                 "state_file": str(state_path),
             }
+            if night_info is not None:
+                out["night_mode"] = night_info
+            return out
     finally:
         if cua.session != session:
             cua.end_session()
@@ -6441,6 +6536,7 @@ def disable_virtual_display(
             except Exception:
                 pass
 
+            night_stopped = disable_night_mode(only_if_source="display")
             new_state = {
                 "active": False,
                 "session": eff_session,
@@ -6451,7 +6547,7 @@ def disable_virtual_display(
                 "disabled_at": round(time.time(), 3),
             }
             state_path = save_virtual_display_state(new_state)
-            return {
+            out_off: Dict[str, Any] = {
                 "ok": True,
                 "action": "off",
                 "active": False,
@@ -6462,8 +6558,496 @@ def disable_virtual_display(
                 "stopped_keepalive": stopped_keepalive,
                 "state_file": str(state_path),
             }
+            if night_stopped.get("stopped_caffeinate") or night_stopped.get("restored_displays"):
+                out_off["night_mode"] = night_stopped
+            return out_off
     finally:
         cua.end_session(force=cua.session == eff_session)
+
+
+# ---------------------------------------------------------------------------
+# Overnight Night Mode (`caffeinate -d -i` + optional brightness dim/restore)
+# & silent Screen Unlock Waiter
+# ---------------------------------------------------------------------------
+
+
+def load_night_mode_state(path: Optional[Path] = None) -> Dict[str, Any]:
+    target = path or _resolve_night_mode_state_file()
+    if not target.exists():
+        return {"active": False}
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {"active": False}
+    except Exception:
+        return {"active": False}
+
+
+def save_night_mode_state(state: Dict[str, Any], path: Optional[Path] = None) -> Path:
+    target = path or _resolve_night_mode_state_file()
+    atomic_write_text(target, json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+    return target
+
+
+def _is_caffeinate_pid_alive(pid: Optional[int]) -> bool:
+    if not _is_pid_alive(pid):
+        return False
+    assert pid is not None
+    try:
+        proc = subprocess.run(
+            ["ps", "-p", str(int(pid)), "-o", "comm="],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+        )
+        comm = (proc.stdout or "").strip().lower()
+        return proc.returncode == 0 and comm.endswith("caffeinate")
+    except Exception:
+        return False
+
+
+def _stop_managed_caffeinate(pid: Optional[int]) -> bool:
+    if not _is_caffeinate_pid_alive(pid):
+        return False
+    assert pid is not None
+    try:
+        os.kill(int(pid), signal.SIGTERM)
+        return True
+    except OSError:
+        return False
+
+
+def _start_managed_caffeinate() -> int:
+    """
+    Launch `caffeinate -d -i` in a detached session to keep both displays and system from
+    idle-sleeping during unattended overnight runs. Deliberately omits `-u` so a sleeping
+    display is NEVER forcibly woken up.
+    """
+    if not Path(CAFFEINATE_BIN).is_file():
+        raise DelegateError(
+            f"Could not find macOS caffeinate binary at '{CAFFEINATE_BIN}'.",
+            code="CAFFEINATE_NOT_FOUND",
+        )
+    proc = subprocess.Popen(
+        [CAFFEINATE_BIN, "-d", "-i"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return int(proc.pid)
+
+
+def _read_screen_lock_policy() -> Optional[str]:
+    if sys.platform != "darwin":
+        return None
+    try:
+        proc = subprocess.run(
+            ["sysadminctl", "-screenLock", "status"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+        )
+        combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        for line in combined.splitlines():
+            if "screenLock" in line:
+                return line.split("]", 1)[-1].strip()
+        return combined[:160] if combined else None
+    except Exception:
+        return None
+
+
+def _is_night_wake_watcher_alive(pid: Optional[int], *, token: Optional[str] = None) -> bool:
+    if not _is_pid_alive(pid):
+        return False
+    assert pid is not None
+    try:
+        proc = subprocess.run(
+            ["ps", "-p", str(int(pid)), "-o", "args="],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+        )
+        args_line = (proc.stdout or "").strip()
+        if proc.returncode != 0 or "_wake_watch" not in args_line or "gemini_app_delegate" not in args_line:
+            return False
+        if token and token not in args_line:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _stop_managed_wake_watcher(pid: Optional[int]) -> bool:
+    if pid is None or int(pid) == os.getpid():
+        return False
+    if not _is_night_wake_watcher_alive(pid):
+        return False
+    try:
+        os.kill(int(pid), signal.SIGTERM)
+        return True
+    except OSError:
+        return False
+
+
+def _start_night_wake_watcher(
+    *,
+    token: str,
+    grace_sec: float = NIGHT_WAKE_GRACE_SEC,
+    poll_interval: float = NIGHT_WAKE_POLL_INTERVAL_SEC,
+) -> Optional[int]:
+    env = dict(os.environ)
+    src_parent = str(Path(__file__).resolve().parents[1])
+    existing_pp = env.get("PYTHONPATH", "")
+    if src_parent not in existing_pp.split(os.pathsep):
+        env["PYTHONPATH"] = f"{src_parent}{os.pathsep}{existing_pp}" if existing_pp else src_parent
+    try:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "gemini_app_delegate.cli",
+                "night",
+                "_wake_watch",
+                "--token",
+                str(token),
+                "--grace-sec",
+                str(float(grace_sec)),
+                "--poll-interval",
+                str(float(poll_interval)),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=env,
+        )
+        return int(proc.pid)
+    except Exception:
+        return None
+
+
+def _run_night_wake_watch_loop(
+    *,
+    token: str,
+    grace_sec: float = NIGHT_WAKE_GRACE_SEC,
+    idle_arm_sec: float = NIGHT_WAKE_IDLE_ARM_SEC,
+    idle_wake_sec: float = NIGHT_WAKE_IDLE_TRIGGER_SEC,
+    poll_interval: float = NIGHT_WAKE_POLL_INTERVAL_SEC,
+) -> int:
+    """
+    Background HID idle watcher for `night on --dim`:
+    Monitors `IOKit IOHIDSystem/HIDIdleTime` (immune to agent `AXPress` / `cua-driver` calls).
+    Once armed (user walked away so idle >= `idle_arm_sec` or past `grace_sec` with idle >= 2s),
+    any real mouse, trackpad, or keyboard activity dropping idle below `idle_wake_sec` immediately
+    restores saved display brightness and stops `caffeinate -d -i` via `disable_night_mode`.
+    """
+    step = max(0.1, float(poll_interval))
+    grace = max(0.0, float(grace_sec))
+    arm_sec = max(1.0, float(idle_arm_sec))
+    wake_sec = max(0.2, float(idle_wake_sec))
+    started = time.monotonic()
+    armed = False
+    prev_idle: Optional[float] = None
+    while True:
+        st = load_night_mode_state()
+        if not st.get("active") or str(st.get("session_token") or "") != str(token):
+            return 0
+        cur_idle = native_ax.get_hid_idle_seconds()
+        if cur_idle is not None and cur_idle >= 0.0:
+            elapsed = time.monotonic() - started
+            if not armed:
+                if cur_idle >= arm_sec or (elapsed >= grace and prev_idle is not None and cur_idle >= 2.0):
+                    armed = True
+            else:
+                if cur_idle < wake_sec and prev_idle is not None and (
+                    prev_idle >= max(2.0, arm_sec - 1.0) or cur_idle < prev_idle - 1.0
+                ):
+                    disable_night_mode(only_if_token=token)
+                    return 0
+            prev_idle = cur_idle
+        time.sleep(step)
+
+
+def enable_night_mode(
+    *,
+    dim: bool = False,
+    source: str = "cli",
+    wake_on_input: Optional[bool] = None,
+    grace_sec: float = NIGHT_WAKE_GRACE_SEC,
+) -> Dict[str, Any]:
+    """
+    `gemini-app-delegate night on [--dim] [--wake-on-input | --no-wake-on-input]`:
+    Refuses with `SCREEN_LOCKED` if macOS is already locked (never wakes the screen!).
+    Holds a managed `caffeinate -d -i` assertion so idle display sleep does not trigger
+    screen lock. When `dim=True`, snapshots current `DisplayServices` brightness, sets
+    controllable online displays to `0.0`, and enables `--wake-on-input` by default so
+    moving the mouse/trackpad or pressing a key restores brightness automatically.
+    """
+    lock_state = native_ax.get_screen_lock_state()
+    if lock_state.get("locked"):
+        raise build_screen_locked_error(lock_state)
+
+    existing = load_night_mode_state()
+    existing_pid = existing.get("caffeinate_pid")
+    reused_caffeinate = _is_caffeinate_pid_alive(existing_pid)
+    if reused_caffeinate:
+        caf_pid = int(existing_pid)
+        eff_source = str(existing.get("source") or source)
+    else:
+        caf_pid = _start_managed_caffeinate()
+        eff_source = source
+
+    session_token = (
+        str(existing.get("session_token"))
+        if existing.get("active") and existing.get("session_token")
+        else secrets.token_hex(6)
+    )
+    eff_wake_on_input = bool(
+        (dim or existing.get("wake_on_input")) if (wake_on_input is None and existing.get("active"))
+        else (dim if wake_on_input is None else wake_on_input)
+    )
+
+    saved_brightness: Dict[str, float] = dict(existing.get("saved_brightness") or {}) if existing.get("active") else {}
+    dimmed_displays: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+
+    if dim:
+        displays = native_ax.get_display_brightness_states()
+        any_external_dimmed = False
+        for d in displays:
+            if not d.get("can_change_brightness"):
+                continue
+            did = int(d["display_id"])
+            key = str(did)
+            cur_b = d.get("brightness")
+            if key not in saved_brightness and cur_b is not None:
+                saved_brightness[key] = float(cur_b)
+            ok = native_ax.set_display_brightness(did, 0.0)
+            if ok and not d.get("builtin"):
+                any_external_dimmed = True
+            dimmed_displays.append(
+                {
+                    "display_id": did,
+                    "builtin": bool(d.get("builtin")),
+                    "previous_brightness": saved_brightness.get(key, cur_b),
+                    "target_brightness": 0.0,
+                    "dimmed": ok,
+                }
+            )
+        if any_external_dimmed:
+            warnings.append(
+                "External monitors may still emit minimum backlight glow at brightness 0%; "
+                "use the monitor hardware power button or display blanking (e.g. BetterDisplay) for pitch black."
+            )
+
+    lock_policy = _read_screen_lock_policy()
+    if lock_policy and "immediate" in lock_policy.lower():
+        warnings.append(
+            "Screen lock delay is immediate: do NOT run `pmset displaysleepnow` while night mode is active, "
+            "or macOS will immediately engage the password lock screen and block AX."
+        )
+
+    old_wake_pid = existing.get("wake_watcher_pid")
+    wake_watcher_pid: Optional[int] = None
+    if eff_wake_on_input:
+        if _is_night_wake_watcher_alive(old_wake_pid, token=session_token):
+            wake_watcher_pid = int(old_wake_pid)
+        else:
+            if old_wake_pid:
+                _stop_managed_wake_watcher(old_wake_pid)
+            # Persist active state + token BEFORE spawning watcher so watcher doesn't self-exit immediately.
+            save_night_mode_state(
+                {
+                    "active": True,
+                    "session_token": session_token,
+                    "source": eff_source,
+                    "caffeinate_pid": caf_pid,
+                    "wake_on_input": True,
+                    "wake_watcher_pid": None,
+                    "dim_requested": bool(dim or existing.get("dim_requested")) if existing.get("active") else bool(dim),
+                    "saved_brightness": saved_brightness,
+                    "screen_lock_policy": lock_policy,
+                    "enabled_at": existing.get("enabled_at") if existing.get("active") else round(time.time(), 3),
+                }
+            )
+            wake_watcher_pid = _start_night_wake_watcher(token=session_token, grace_sec=grace_sec)
+    elif old_wake_pid:
+        _stop_managed_wake_watcher(old_wake_pid)
+
+    state_payload: Dict[str, Any] = {
+        "active": True,
+        "session_token": session_token,
+        "source": eff_source,
+        "caffeinate_pid": caf_pid,
+        "wake_on_input": eff_wake_on_input,
+        "wake_watcher_pid": wake_watcher_pid,
+        "dim_requested": bool(dim or existing.get("dim_requested")) if existing.get("active") else bool(dim),
+        "saved_brightness": saved_brightness,
+        "screen_lock_policy": lock_policy,
+        "enabled_at": existing.get("enabled_at") if existing.get("active") else round(time.time(), 3),
+    }
+    state_path = save_night_mode_state(state_payload)
+    return {
+        "ok": True,
+        "action": "on",
+        "active": True,
+        "session_token": session_token,
+        "source": eff_source,
+        "reused_caffeinate": reused_caffeinate,
+        "caffeinate_pid": caf_pid,
+        "caffeinate_args": ["-d", "-i"],
+        "wake_on_input": eff_wake_on_input,
+        "wake_watcher_pid": wake_watcher_pid,
+        "grace_sec": float(grace_sec),
+        "dim_requested": bool(dim),
+        "dimmed_displays": dimmed_displays,
+        "saved_brightness": saved_brightness,
+        "screen_lock_policy": lock_policy,
+        "warnings": warnings,
+        "state_file": str(state_path),
+    }
+
+
+def inspect_night_mode_status() -> Dict[str, Any]:
+    saved = load_night_mode_state()
+    caf_pid = saved.get("caffeinate_pid")
+    caf_alive = _is_caffeinate_pid_alive(caf_pid)
+    ww_pid = saved.get("wake_watcher_pid")
+    ww_alive = _is_night_wake_watcher_alive(ww_pid, token=saved.get("session_token"))
+    lock_state = native_ax.get_screen_lock_state()
+    hid_idle = native_ax.get_hid_idle_seconds()
+    return {
+        "ok": True,
+        "action": "status",
+        "active": bool(saved.get("active") and caf_alive),
+        "state_active_flag": bool(saved.get("active")),
+        "source": saved.get("source"),
+        "caffeinate_pid": int(caf_pid) if caf_alive else None,
+        "caffeinate_running": caf_alive,
+        "wake_on_input": bool(saved.get("wake_on_input")),
+        "wake_watcher_pid": int(ww_pid) if ww_alive else None,
+        "wake_watcher_running": ww_alive,
+        "hid_idle_sec": round(float(hid_idle), 2) if hid_idle is not None else None,
+        "screen_locked": bool(lock_state.get("locked")),
+        "screen_lock": lock_state,
+        "screen_lock_policy": saved.get("screen_lock_policy"),
+        "saved_brightness": saved.get("saved_brightness") or {},
+        "display_brightness": native_ax.get_display_brightness_states(),
+        "state_file": str(_resolve_night_mode_state_file()),
+    }
+
+
+def disable_night_mode(
+    *,
+    only_if_source: Optional[str] = None,
+    only_if_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    saved = load_night_mode_state()
+    if only_if_source and saved.get("source") != only_if_source:
+        return {
+            "ok": True,
+            "action": "off",
+            "skipped": True,
+            "reason": "source_mismatch",
+            "active": bool(saved.get("active") and _is_caffeinate_pid_alive(saved.get("caffeinate_pid"))),
+            "stopped_caffeinate": False,
+            "stopped_wake_watcher": False,
+            "restored_displays": [],
+            "state_file": str(_resolve_night_mode_state_file()),
+        }
+    if only_if_token and (not saved.get("active") or str(saved.get("session_token") or "") != str(only_if_token)):
+        return {
+            "ok": True,
+            "action": "off",
+            "skipped": True,
+            "reason": "token_mismatch",
+            "active": bool(saved.get("active") and _is_caffeinate_pid_alive(saved.get("caffeinate_pid"))),
+            "stopped_caffeinate": False,
+            "stopped_wake_watcher": False,
+            "restored_displays": [],
+            "state_file": str(_resolve_night_mode_state_file()),
+        }
+
+    stopped_caf = _stop_managed_caffeinate(saved.get("caffeinate_pid"))
+    stopped_ww = _stop_managed_wake_watcher(saved.get("wake_watcher_pid"))
+    saved_brightness = saved.get("saved_brightness") or {}
+    restored_displays: List[Dict[str, Any]] = []
+    if isinstance(saved_brightness, dict):
+        for raw_id, prev_level in saved_brightness.items():
+            try:
+                did = int(raw_id)
+                lvl = float(prev_level)
+                ok = native_ax.set_display_brightness(did, lvl)
+                restored_displays.append({"display_id": did, "brightness": lvl, "restored": ok})
+            except Exception:
+                continue
+
+    new_state = {
+        "active": False,
+        "session_token": None,
+        "source": None,
+        "caffeinate_pid": None,
+        "wake_on_input": False,
+        "wake_watcher_pid": None,
+        "saved_brightness": {},
+        "stopped_caffeinate": stopped_caf,
+        "stopped_wake_watcher": stopped_ww,
+        "disabled_at": round(time.time(), 3),
+    }
+    state_path = save_night_mode_state(new_state)
+    return {
+        "ok": True,
+        "action": "off",
+        "active": False,
+        "stopped_caffeinate": stopped_caf,
+        "stopped_wake_watcher": stopped_ww,
+        "restored_displays": restored_displays,
+        "state_file": str(state_path),
+    }
+
+
+def wait_for_screen_unlock(
+    *,
+    timeout_sec: float = 0.0,
+    poll_interval: float = 5.0,
+    ensure_night: bool = False,
+    dim: bool = False,
+) -> Dict[str, Any]:
+    """
+    Silently wait until `CGSSessionScreenIsLocked` becomes `0` without waking any display
+    or touching focus. When unlocked and `ensure_night=True`, starts `caffeinate -d -i`
+    (never `-u`) so the session does not idle-lock again.
+    """
+    step = max(0.5, float(poll_interval))
+    timeout = max(0.0, float(timeout_sec))
+    started = time.monotonic()
+    polls = 0
+    while True:
+        polls += 1
+        lock_state = native_ax.get_screen_lock_state()
+        if not lock_state.get("locked"):
+            night_info: Optional[Dict[str, Any]] = None
+            if ensure_night:
+                night_info = enable_night_mode(dim=dim, source="wait-unlock")
+            out: Dict[str, Any] = {
+                "ok": True,
+                "unlocked": True,
+                "waited_sec": round(time.monotonic() - started, 2),
+                "polls": polls,
+                "screen_lock": lock_state,
+            }
+            if night_info is not None:
+                out["night_mode"] = night_info
+            return out
+        elapsed = time.monotonic() - started
+        if timeout > 0.0 and elapsed >= timeout:
+            raise DelegateError(
+                f"Timed out after {elapsed:.1f}s waiting for macOS screen unlock.",
+                code="SCREEN_LOCK_WAIT_TIMEOUT",
+                details={"waited_sec": round(elapsed, 2), "polls": polls, "screen_lock": lock_state},
+            )
+        sleep_for = step if timeout <= 0.0 else min(step, max(0.05, timeout - elapsed))
+        time.sleep(sleep_for)
 
 
 def validate_authorizable_folder_path(target_path: Any, *, allow_home: bool = False) -> Path:
@@ -7886,6 +8470,8 @@ def _sync_single_ui_step(
                                 nax.restore_sidebar(we_opened_sb)
                     except native_ax.NativeAXUnavailable:
                         pass
+                    except native_ax.ScreenLockedError as exc:
+                        raise _map_native_runtime_error(exc) from exc
 
                 return _cua_inspect_and_sync_thread(
                     cua,
@@ -8813,6 +9399,7 @@ def dispatch_task(
     virtual_display: Optional[str] = None,
     auto_context: bool = True,
     skills: Optional[Sequence[str]] = None,
+    night_mode: bool = False,
 ) -> Dict[str, Any]:
     config = load_accounts_config()
     eff_max_concurrent = _resolve_max_concurrent(max_concurrent, config)
@@ -8981,6 +9568,8 @@ def dispatch_task(
 
     try:
         with dispatch_lock():
+            if night_mode:
+                enable_night_mode(dim=False, source="run")
             _touch_persistent_virtual_display_ttl(cua)
             pid, window_id, win_info = _find_gemini_window_waiting_lease(cua)
             with native_ax.session_focus_guard(pid):
@@ -9772,6 +10361,8 @@ def _inspect_job_attention_details(
                                 nax.restore_sidebar(we_opened_sb)
                     except native_ax.NativeAXUnavailable:
                         pass
+                    except native_ax.ScreenLockedError as exc:
+                        raise _map_native_runtime_error(exc) from exc
 
                 # CUA fallback path (e.g. cross-Space Gemini window)
                 ax = native_ax._get_ax()
@@ -10916,12 +11507,18 @@ def run_doctor(cua: CuaClient) -> Dict[str, Any]:
     vd_state = load_virtual_display_state()
     cached_folders = _read_cached_folders(account=acct_state.get("active_account"))
     ax_trusted = native_ax.is_trusted()
+    lock_state = native_ax.get_screen_lock_state()
+    screen_locked = bool(lock_state.get("locked"))
+    night_status = inspect_night_mode_status()
     notif_ready, notif_detail = probe_usernoted_log_watch()
     report: Dict[str, Any] = {
         "version": __version__,
         "cua_driver_bin": cua.binary,
         "cua_driver_found": bool(cua.binary),
         "native_ax_trusted": ax_trusted,
+        "screen_locked": screen_locked,
+        "screen_lock": lock_state,
+        "night_mode": night_status,
         "fast_path_ready": False,
         "usernoted_log_watch_ready": notif_ready,
         "usernoted_log_watch_detail": notif_detail,
@@ -10954,8 +11551,18 @@ def run_doctor(cua: CuaClient) -> Dict[str, Any]:
         next_steps.append("Grant Accessibility permission: cua-driver permissions grant")
     if not report["gemini_app_installed"]:
         next_steps.append("Install the native macOS Gemini app from https://gemini.google/mac")
+    if screen_locked:
+        report["error_code"] = "SCREEN_LOCKED"
+        report["error"] = str(build_screen_locked_error(lock_state))
+        next_steps.append(
+            "Unlock macOS normally (CGSSessionScreenIsLocked=1 blocks AX and hides AXWindows); "
+            "run `gemini-app-delegate wait-unlock --ensure-night` to resume automatically after unlock."
+        )
+        next_steps.append(
+            "Before future overnight runs, run `gemini-app-delegate night on` instead of `pmset displaysleepnow`."
+        )
 
-    if cua.binary:
+    if cua.binary and not screen_locked:
         try:
             live_vds = _touch_persistent_virtual_display_ttl(cua)
             if live_vds is not None:
@@ -11811,7 +12418,50 @@ def build_parser() -> argparse.ArgumentParser:
     p_disp.add_argument("--session", default=DEFAULT_AGENT_DISPLAY_SESSION, help=argparse.SUPPRESS)
     p_disp.add_argument("--interval", type=float, default=AGENT_DISPLAY_KEEPALIVE_INTERVAL_SEC, help=argparse.SUPPRESS)
     p_disp.add_argument("--no-keepalive", action="store_true", help="Do not spawn background 5-min TTL keepalive refresher on 'display on'.")
+    p_disp.add_argument("--night-mode", action="store_true", help="Hold `caffeinate -d -i` (never `-u`) alongside 'display on' so idle display sleep won't lock the screen.")
+    p_disp.add_argument("--dim", action="store_true", help="When combined with --night-mode, dim controllable displays to 0% and restore on 'display off'.")
     p_disp.add_argument("--json", action="store_true")
+
+    p_night = sub.add_parser(
+        "night",
+        help="Overnight unattended guard (`night on/off/status`): holds `caffeinate -d -i` (never `-u`) and optional brightness dim/restore.",
+    )
+    p_night.add_argument(
+        "night_action",
+        nargs="?",
+        choices=("on", "off", "status", "_wake_watch"),
+        default="status",
+        help="Night mode action: 'on', 'off', or 'status' (default).",
+    )
+    p_night.add_argument("--dim", action="store_true", help="Snapshot DisplayServices brightness and dim controllable displays to 0% on 'night on'.")
+    wake_grp = p_night.add_mutually_exclusive_group()
+    wake_grp.add_argument(
+        "--wake-on-input",
+        dest="wake_on_input",
+        action="store_true",
+        default=None,
+        help="Auto-restore brightness and stop night mode when physical mouse/trackpad/keyboard input resumes (default ON with --dim).",
+    )
+    wake_grp.add_argument(
+        "--no-wake-on-input",
+        dest="wake_on_input",
+        action="store_false",
+        help="Disable automatic HID-input brightness restoration.",
+    )
+    p_night.add_argument("--grace-sec", type=float, default=NIGHT_WAKE_GRACE_SEC, help="Seconds before wake-on-input arms if idle stays >= 2s (default: 30).")
+    p_night.add_argument("--token", default=None, help=argparse.SUPPRESS)
+    p_night.add_argument("--poll-interval", type=float, default=NIGHT_WAKE_POLL_INTERVAL_SEC, help=argparse.SUPPRESS)
+    p_night.add_argument("--json", action="store_true")
+
+    p_wu = sub.add_parser(
+        "wait-unlock",
+        help="Silently wait until macOS `CGSSessionScreenIsLocked` becomes 0 (never wakes displays).",
+    )
+    p_wu.add_argument("--timeout", type=float, default=0.0, help="Max seconds to wait (0 = wait indefinitely).")
+    p_wu.add_argument("--poll-interval", type=float, default=5.0, help="Polling interval in seconds (default: 5.0).")
+    p_wu.add_argument("--ensure-night", action="store_true", help="Enable `night on` (`caffeinate -d -i`) immediately upon unlock.")
+    p_wu.add_argument("--dim", action="store_true", help="With --ensure-night, also dim controllable displays to 0%.")
+    p_wu.add_argument("--json", action="store_true")
 
     p_run = sub.add_parser("run", help="Dispatch a Task, Ask, or Deep Research job to Gemini.app in the background.")
     p_run.add_argument(
@@ -11946,6 +12596,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--allow-home", action="store_true", help="Explicitly permit mounting '~' if needed.")
     p_run.add_argument("--caller", help="Calling agent/harness label (claude-code, codex, antigravity, cursor, etc.).")
     p_run.add_argument("--lang", choices=("auto", "en", "zh"), default="auto", help="Prompt template language.")
+    p_run.add_argument(
+        "--night-mode",
+        action="store_true",
+        default=False,
+        help="Ensure managed `caffeinate -d -i` night guard is running (refuses with SCREEN_LOCKED if already locked; never runs `-u`).",
+    )
     wait_grp = p_run.add_mutually_exclusive_group()
     wait_grp.add_argument("--wait", dest="wait", action="store_true", default=True, help="Wait for completion (default).")
     wait_grp.add_argument("--no-wait", dest="wait", action="store_false", help="Return immediately with job_id.")
@@ -12063,6 +12719,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         name=args.name,
                         session=args.session or DEFAULT_AGENT_DISPLAY_SESSION,
                         spawn_keepalive=not args.no_keepalive,
+                        night_mode=args.night_mode,
+                        dim=args.dim,
                     )
                 )
                 return 0
@@ -12070,6 +12728,40 @@ def main(argv: Optional[List[str]] = None) -> int:
                 _emit(disable_virtual_display(cua_vd, session=args.session or DEFAULT_AGENT_DISPLAY_SESSION))
                 return 0
             _emit(inspect_virtual_display_status(cua_vd, session=args.session or DEFAULT_AGENT_DISPLAY_SESSION))
+            return 0
+
+        if args.cmd == "night":
+            if args.night_action == "_wake_watch":
+                return _run_night_wake_watch_loop(
+                    token=str(args.token or ""),
+                    grace_sec=args.grace_sec,
+                    poll_interval=args.poll_interval,
+                )
+            if args.night_action == "on":
+                _emit(
+                    enable_night_mode(
+                        dim=args.dim,
+                        source="cli",
+                        wake_on_input=args.wake_on_input,
+                        grace_sec=args.grace_sec,
+                    )
+                )
+                return 0
+            if args.night_action == "off":
+                _emit(disable_night_mode())
+                return 0
+            _emit(inspect_night_mode_status())
+            return 0
+
+        if args.cmd == "wait-unlock":
+            _emit(
+                wait_for_screen_unlock(
+                    timeout_sec=args.timeout,
+                    poll_interval=args.poll_interval,
+                    ensure_night=args.ensure_night,
+                    dim=args.dim,
+                )
+            )
             return 0
 
         if args.cmd == "accounts":
@@ -12177,6 +12869,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 virtual_display=args.virtual_display,
                 auto_context=args.auto_context,
                 skills=args.skills,
+                night_mode=args.night_mode,
             )
             if not args.wait:
                 _emit(meta)
@@ -12233,6 +12926,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             _emit({"jobs": list_all_jobs(limit=args.limit)})
             return 0
 
+    except native_ax.ScreenLockedError as exc:
+        locked_err = _map_native_runtime_error(exc)
+        err = {"ok": False, "code": locked_err.code, "error": str(locked_err), "details": locked_err.details}
+        print(json.dumps(err, ensure_ascii=False, indent=2), file=sys.stderr)
+        return 1
     except DelegateError as exc:
         err = {"ok": False, "code": exc.code, "error": str(exc), "details": exc.details}
         print(json.dumps(err, ensure_ascii=False, indent=2), file=sys.stderr)

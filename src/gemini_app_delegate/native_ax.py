@@ -854,6 +854,246 @@ class NativeAXUnavailable(RuntimeError):
     """Raised when the native macOS Accessibility fast path cannot operate on this target."""
 
 
+class ScreenLockedError(RuntimeError):
+    """Raised when macOS reports a locked screen (`CGSSessionScreenIsLocked == 1`)."""
+
+
+# ---------------------------------------------------------------------------
+# Pure-stdlib macOS screen-lock & DisplayServices brightness helpers
+# ---------------------------------------------------------------------------
+
+_SESSION_LIBS_LOCK = threading.Lock()
+_SESSION_LIBS: Optional[Dict[str, Any]] = None
+_DISPLAY_LIBS_LOCK = threading.Lock()
+_DISPLAY_LIBS: Optional[Dict[str, Any]] = None
+
+
+def _get_session_libs() -> Optional[Dict[str, Any]]:
+    """Lazy-load CoreGraphics + CoreFoundation bindings independent of AX trust."""
+    if sys.platform != "darwin":
+        return None
+    global _SESSION_LIBS
+    with _SESSION_LIBS_LOCK:
+        if _SESSION_LIBS is not None:
+            return _SESSION_LIBS or None
+        try:
+            cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+            cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+            cg.CGSessionCopyCurrentDictionary.argtypes = []
+            cg.CGSessionCopyCurrentDictionary.restype = ctypes.c_void_p
+
+            cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+            cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+            cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+            cf.CFGetTypeID.argtypes = [ctypes.c_void_p]
+            cf.CFGetTypeID.restype = ctypes.c_ulong
+            cf.CFBooleanGetTypeID.argtypes = []
+            cf.CFBooleanGetTypeID.restype = ctypes.c_ulong
+            cf.CFBooleanGetValue.argtypes = [ctypes.c_void_p]
+            cf.CFBooleanGetValue.restype = ctypes.c_bool
+            cf.CFNumberGetTypeID.argtypes = []
+            cf.CFNumberGetTypeID.restype = ctypes.c_ulong
+            cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+            cf.CFNumberGetValue.restype = ctypes.c_bool
+            cf.CFRelease.argtypes = [ctypes.c_void_p]
+            cf.CFRelease.restype = None
+
+            _SESSION_LIBS = {
+                "cg": cg,
+                "cf": cf,
+                "bool_tid": cf.CFBooleanGetTypeID(),
+                "num_tid": cf.CFNumberGetTypeID(),
+            }
+            return _SESSION_LIBS
+        except Exception:
+            _SESSION_LIBS = {}
+            return None
+
+
+def _cf_dict_read_scalar(libs: Dict[str, Any], cf_dict: int, key_bytes: bytes) -> Optional[Union[bool, float]]:
+    cf = libs["cf"]
+    key_ref = cf.CFStringCreateWithCString(None, key_bytes, kCFStringEncodingUTF8)
+    if not key_ref:
+        return None
+    try:
+        val_ref = cf.CFDictionaryGetValue(cf_dict, key_ref)
+        if not val_ref:
+            return None
+        tid = cf.CFGetTypeID(val_ref)
+        if tid == libs["bool_tid"]:
+            return bool(cf.CFBooleanGetValue(val_ref))
+        if tid == libs["num_tid"]:
+            num_d = ctypes.c_double(0.0)
+            # kCFNumberFloat64Type = 6
+            if cf.CFNumberGetValue(val_ref, 6, ctypes.byref(num_d)):
+                return float(num_d.value)
+        return None
+    finally:
+        cf.CFRelease(key_ref)
+
+
+def get_screen_lock_state() -> Dict[str, Any]:
+    """
+    Query macOS WindowServer lock state via `CGSessionCopyCurrentDictionary()` (pure ctypes,
+    zero Accessibility trust required, zero focus steal, never wakes displays).
+    """
+    empty: Dict[str, Any] = {
+        "supported": sys.platform == "darwin",
+        "locked": False,
+        "locked_at_ts": None,
+        "locked_at_iso": None,
+        "secure_input_pid": None,
+    }
+    libs = _get_session_libs()
+    if not libs:
+        empty["supported"] = False
+        return empty
+    cf = libs["cf"]
+    cg = libs["cg"]
+    sess = 0
+    try:
+        sess = int(cg.CGSessionCopyCurrentDictionary() or 0)
+        if not sess:
+            return empty
+        raw_locked = _cf_dict_read_scalar(libs, sess, b"CGSSessionScreenIsLocked")
+        locked = bool(raw_locked) if raw_locked is not None else False
+        raw_time = _cf_dict_read_scalar(libs, sess, b"CGSSessionScreenLockedTime")
+        locked_ts: Optional[float] = None
+        locked_iso: Optional[str] = None
+        if isinstance(raw_time, (int, float)) and raw_time > 0:
+            locked_ts = float(raw_time)
+            try:
+                locked_iso = datetime.fromtimestamp(locked_ts).astimezone().isoformat(timespec="seconds")
+            except Exception:
+                locked_iso = None
+        raw_sec_pid = _cf_dict_read_scalar(libs, sess, b"kCGSSessionSecureInputPID")
+        sec_pid = int(raw_sec_pid) if isinstance(raw_sec_pid, (int, float)) and raw_sec_pid > 0 else None
+        return {
+            "supported": True,
+            "locked": locked,
+            "locked_at_ts": locked_ts,
+            "locked_at_iso": locked_iso,
+            "secure_input_pid": sec_pid,
+        }
+    except Exception:
+        return empty
+    finally:
+        if sess:
+            try:
+                cf.CFRelease(sess)
+            except Exception:
+                pass
+
+
+def is_screen_locked() -> bool:
+    """Return True iff macOS currently reports `CGSSessionScreenIsLocked == 1`."""
+    return bool(get_screen_lock_state().get("locked"))
+
+
+def _get_display_libs() -> Optional[Dict[str, Any]]:
+    """Lazy-load CoreGraphics + DisplayServices brightness bindings (pure ctypes, optional)."""
+    if sys.platform != "darwin":
+        return None
+    global _DISPLAY_LIBS
+    with _DISPLAY_LIBS_LOCK:
+        if _DISPLAY_LIBS is not None:
+            return _DISPLAY_LIBS or None
+        try:
+            cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+            cg.CGGetOnlineDisplayList.argtypes = [
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            cg.CGGetOnlineDisplayList.restype = ctypes.c_int32
+            cg.CGDisplayIsBuiltin.argtypes = [ctypes.c_uint32]
+            cg.CGDisplayIsBuiltin.restype = ctypes.c_uint32
+            cg.CGDisplayIsMain.argtypes = [ctypes.c_uint32]
+            cg.CGDisplayIsMain.restype = ctypes.c_uint32
+            cg.CGDisplayIsAsleep.argtypes = [ctypes.c_uint32]
+            cg.CGDisplayIsAsleep.restype = ctypes.c_uint32
+
+            ds = None
+            try:
+                ds_lib = ctypes.CDLL(
+                    "/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices"
+                )
+                ds_lib.DisplayServicesCanChangeBrightness.argtypes = [ctypes.c_uint32]
+                ds_lib.DisplayServicesCanChangeBrightness.restype = ctypes.c_bool
+                ds_lib.DisplayServicesGetBrightness.argtypes = [
+                    ctypes.c_uint32,
+                    ctypes.POINTER(ctypes.c_float),
+                ]
+                ds_lib.DisplayServicesGetBrightness.restype = ctypes.c_int32
+                ds_lib.DisplayServicesSetBrightness.argtypes = [ctypes.c_uint32, ctypes.c_float]
+                ds_lib.DisplayServicesSetBrightness.restype = ctypes.c_int32
+                ds = ds_lib
+            except Exception:
+                ds = None
+
+            _DISPLAY_LIBS = {"cg": cg, "ds": ds}
+            return _DISPLAY_LIBS
+        except Exception:
+            _DISPLAY_LIBS = {}
+            return None
+
+
+def get_display_brightness_states() -> List[Dict[str, Any]]:
+    """Read online macOS displays and their DisplayServices brightness (read-only, never wakes screens)."""
+    libs = _get_display_libs()
+    if not libs:
+        return []
+    cg = libs["cg"]
+    ds = libs["ds"]
+    max_displays = 16
+    ids = (ctypes.c_uint32 * max_displays)()
+    cnt = ctypes.c_uint32(0)
+    if cg.CGGetOnlineDisplayList(max_displays, ids, ctypes.byref(cnt)) != 0:
+        return []
+    out: List[Dict[str, Any]] = []
+    for i in range(min(int(cnt.value), max_displays)):
+        did = int(ids[i])
+        can_change = False
+        brightness: Optional[float] = None
+        if ds is not None:
+            try:
+                can_change = bool(ds.DisplayServicesCanChangeBrightness(did))
+                if can_change:
+                    val = ctypes.c_float(-1.0)
+                    if ds.DisplayServicesGetBrightness(did, ctypes.byref(val)) == 0 and 0.0 <= val.value <= 1.0:
+                        brightness = round(float(val.value), 4)
+            except Exception:
+                can_change = False
+                brightness = None
+        out.append(
+            {
+                "display_id": did,
+                "builtin": bool(cg.CGDisplayIsBuiltin(did)),
+                "main": bool(cg.CGDisplayIsMain(did)),
+                "asleep": bool(cg.CGDisplayIsAsleep(did)),
+                "can_change_brightness": can_change,
+                "brightness": brightness,
+            }
+        )
+    return out
+
+
+def set_display_brightness(display_id: int, level: float) -> bool:
+    """Set brightness in [0.0, 1.0] for `display_id` via DisplayServices (returns False if unsupported)."""
+    libs = _get_display_libs()
+    if not libs or libs["ds"] is None:
+        return False
+    ds = libs["ds"]
+    clamped = max(0.0, min(1.0, float(level)))
+    try:
+        if not bool(ds.DisplayServicesCanChangeBrightness(int(display_id))):
+            return False
+        return int(ds.DisplayServicesSetBrightness(int(display_id), ctypes.c_float(clamped))) == 0
+    except Exception:
+        return False
+
+
 class _RetryableMenuError(RuntimeError):
     """Internal marker for transient menu-click failures that are safe to retry."""
 
@@ -3365,6 +3605,20 @@ def is_display_sleep_prevented() -> Tuple[bool, Optional[str]]:
         return False, None
 
 
+def get_hid_idle_seconds() -> Optional[float]:
+    """
+    Query IOKit `IOHIDSystem/HIDIdleTime` seconds since the last physical mouse, trackpad,
+    or keyboard event (immune to background AXPress / cua-driver calls).
+    """
+    ax = _get_ax()
+    if ax is None:
+        return None
+    try:
+        return ax._iokit_hid_idle_seconds()
+    except Exception:
+        return None
+
+
 def is_fullscreen_video_active() -> Tuple[bool, Optional[str]]:
     """Module-level helper querying `_AXLib.is_fullscreen_video_active()` safely."""
     ax = _get_ax()
@@ -3822,6 +4076,8 @@ class NativeGeminiSession:
         self._win: Optional[int] = None
 
     def __enter__(self) -> "NativeGeminiSession":
+        if is_screen_locked():
+            raise ScreenLockedError("SCREEN_LOCKED")
         ax = _get_ax()
         if ax is None:
             raise NativeAXUnavailable("Native AX disabled or unsupported on this platform.")
@@ -3836,6 +4092,8 @@ class NativeGeminiSession:
         windows = ax.attr_children(app, "AXWindows")
         if not windows:
             ax.release(app)
+            if is_screen_locked():
+                raise ScreenLockedError("SCREEN_LOCKED")
             raise NativeAXUnavailable("Gemini.app has no AXWindows on the current macOS Space.")
 
         chosen: Optional[int] = None

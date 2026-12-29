@@ -141,6 +141,14 @@ gemini-app-delegate wait <job_id> --timeout 900
 gemini-app-delegate respond <job_id> --action continue --wait   # or --action stop / --button "<label>"
 gemini-app-delegate read <job_id>
 gemini-app-delegate jobs
+
+# Overnight unattended dark-screen guard & silent unlock waiter (never runs `caffeinate -u`)
+gemini-app-delegate night on --dim --json
+gemini-app-delegate night status --json
+gemini-app-delegate night off --json
+gemini-app-delegate wait-unlock --poll-interval 5 --ensure-night --json
+gemini-app-delegate display on --night-mode [--dim]
+gemini-app-delegate run --night-mode ...
 ```
 
 ## 4. MCP Tools (`gemini-app-delegate --mcp` — 13 Tools)
@@ -175,6 +183,7 @@ gemini-app-delegate jobs
 ## 6. Safety Guardrails
 - **100% Backwards-Compatible**: Omitting v0.2.0–v0.4.0 flags runs earlier workflows identically; automatic folder authorization is strictly opt-in (`--auto-authorize-folder` or `auto_authorize_folders: true`).
 - **No Silent Weak-Model Fallback**: If all signed-in accounts are exhausted or in cooldown, raises `ALL_ACCOUNTS_EXHAUSTED` with earliest `next_reset_at` rather than silently running on a downgraded model.
+- **Screen-Lock Safety (`SCREEN_LOCKED` / `night` / `wait-unlock`)**: When macOS reports `CGSSessionScreenIsLocked=1` (e.g., `pmset displaysleepnow` under immediate screen lock), all UI routes fail fast with `code: "SCREEN_LOCKED"` instead of misleading `UI_ELEMENT_MISSING`. `night on [--dim]` holds `caffeinate -d -i` (never `-u`, refuses if locked), snapshots/restores `DisplayServices` brightness on `night off`, and auto-enables `--wake-on-input` (watches `IOHIDSystem/HIDIdleTime`, immune to agent `AXPress`, so real mouse/trackpad/keyboard input restores brightness immediately after a 30s walk-away grace period; opt out via `--no-wake-on-input`). `wait-unlock --ensure-night` polls silently until unlocked without waking any display. External DDC monitors may still emit faint glow at `0%` (use the monitor power button for pitch black).
 - **Atomic Dual-Ledger & Per-Account Folder Isolation**: Every folder read/add atomically updates both `folders_cache.json` (`by_account[email]`) and `accounts_state.json` (`authorized_folders_count`, `folders_updated_at`).
 - **Clipboard, Panel & Focus Safe**: `_FocusGuard` preserves your active app and window z-order; `NSOpenPanel` cleanup always presses `CancelButton` on errors; `PasteboardGuard` restores all `NSPasteboard` item types losslessly.
 - **Git Cleanliness**: `.gemini-handoff/` is added only to `.git/info/exclude`, never tracked `.gitignore`.

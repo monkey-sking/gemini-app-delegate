@@ -6413,6 +6413,8 @@ class TestWave5VideoAssertionAppLeaseInProcessAXFocusAndQuotaReset(unittest.Test
 
         fake_ax = O1FakeAX()
         with mock.patch("gemini_app_delegate.native_ax._get_ax", return_value=fake_ax), mock.patch(
+            "gemini_app_delegate.native_ax.is_screen_locked", return_value=False
+        ), mock.patch(
             "gemini_app_delegate.native_ax._walk_find",
             side_effect=AssertionError("O(1) window_id match MUST NOT fall back to _walk_find!"),
         ):
@@ -7496,13 +7498,17 @@ class TestNeedsAttentionDetectionAndRespond(unittest.TestCase):
 
         # 2a. Known Settings title ('常规') rejected cleanly
         ax_zh = SettingsRejectAX("常规")
-        with mock.patch("gemini_app_delegate.native_ax._get_ax", return_value=ax_zh):
+        with mock.patch("gemini_app_delegate.native_ax._get_ax", return_value=ax_zh), mock.patch(
+            "gemini_app_delegate.native_ax.is_screen_locked", return_value=False
+        ):
             with gad._make_native_session(764, window_id=5001) as sess_zh:
                 self.assertEqual(sess_zh.win, 802)
 
         # 2b. Unlisted locale Settings title ('Allgemein') still rejected via `settings_search_field`!
         ax_de = SettingsRejectAX("Allgemein")
-        with mock.patch("gemini_app_delegate.native_ax._get_ax", return_value=ax_de):
+        with mock.patch("gemini_app_delegate.native_ax._get_ax", return_value=ax_de), mock.patch(
+            "gemini_app_delegate.native_ax.is_screen_locked", return_value=False
+        ):
             with gad._make_native_session(764, window_id=5001) as sess_de:
                 self.assertEqual(sess_de.win, 802)
 
@@ -8047,6 +8053,244 @@ class TestLayer2AndLayer3AutoContextSkillsSyncBack(unittest.TestCase):
                 self.assertEqual(m_disp.call_args.kwargs["skills"], ["ui-craft"])
             finally:
                 gad.CACHE_DIR, gad.JOBS_DIR, gad.LOCK_FILE, gad.IN_FLIGHT_FILE = orig_attrs
+
+
+class TestScreenLockAndNightMode(unittest.TestCase):
+    def test_is_cua_state_screen_locked_and_get_elements_raises_screen_locked(self):
+        locked_payload = {
+            "app_name": "Gemini",
+            "elements": [],
+            "ax_enumeration": {"ax_window_count": 0, "children_count": 2, "windows_count": 1},
+            "background_input": {
+                "exact_window": {"pid": 100, "window_id": 200, "status": "screen_locked"},
+                "routes": [
+                    {"route": "accessibility", "status": "refused", "reason": "screen_locked"},
+                    {"route": "window_pointer", "status": "refused", "reason": "screen_locked"},
+                ],
+            },
+        }
+        self.assertTrue(gad.is_cua_state_screen_locked(locked_payload))
+        routes_only_locked = {
+            "elements": [],
+            "ax_enumeration": {"ax_window_count": 0},
+            "background_input": {
+                "exact_window": {"pid": 100, "window_id": 200, "status": "unavailable"},
+                "routes": [{"route": "accessibility", "status": "refused", "reason": "screen_locked"}],
+            },
+        }
+        self.assertTrue(gad.is_cua_state_screen_locked(routes_only_locked))
+        self.assertFalse(gad.is_cua_state_screen_locked({"elements": [{"role": "AXButton"}]}))
+
+        cua = gad.CuaClient(binary="/usr/bin/true")
+        lock_state = {
+            "supported": True,
+            "locked": True,
+            "locked_at_ts": 1798555064.0,
+            "locked_at_iso": "2026-12-29T22:37:44+08:00",
+            "secure_input_pid": 418,
+        }
+        with mock.patch.object(cua, "call", return_value=locked_payload), \
+             mock.patch("gemini_app_delegate.native_ax.get_screen_lock_state", return_value=lock_state):
+            with self.assertRaises(gad.DelegateError) as ctx:
+                cua.get_elements(100, 200)
+        self.assertEqual(ctx.exception.code, "SCREEN_LOCKED")
+        self.assertEqual(ctx.exception.details["secure_input_pid"], 418)
+        self.assertEqual(ctx.exception.details["ax_window_count"], 0)
+        self.assertEqual(ctx.exception.details["cua_exact_window_status"], "screen_locked")
+
+    def test_native_session_and_fallback_helpers_surface_screen_locked(self):
+        # ScreenLockedError must NOT be a subclass of NativeAXUnavailable so fallback blocks do not swallow it
+        self.assertFalse(issubclass(native_ax.ScreenLockedError, native_ax.NativeAXUnavailable))
+        with mock.patch("gemini_app_delegate.native_ax.is_screen_locked", return_value=True):
+            sess = gad._make_native_session(12345)
+            with self.assertRaises(native_ax.ScreenLockedError):
+                sess.__enter__()
+
+        lock_state = {"supported": True, "locked": True, "locked_at_ts": 100.0, "locked_at_iso": "2026-01-01T00:01:40+00:00", "secure_input_pid": 99}
+        with mock.patch("gemini_app_delegate.native_ax.get_screen_lock_state", return_value=lock_state):
+            mapped = gad._map_native_runtime_error(native_ax.ScreenLockedError("SCREEN_LOCKED"))
+        self.assertEqual(mapped.code, "SCREEN_LOCKED")
+
+        cua = gad.CuaClient(binary="/usr/bin/true")
+        with mock.patch.object(cua, "get_elements", return_value={"elements": []}), \
+             mock.patch("gemini_app_delegate.native_ax.is_screen_locked", return_value=True), \
+             mock.patch("gemini_app_delegate.native_ax.get_screen_lock_state", return_value=lock_state):
+            with self.assertRaises(gad.DelegateError) as ctx1:
+                gad._cua_ensure_sidebar_open(cua, 1, 2)
+            self.assertEqual(ctx1.exception.code, "SCREEN_LOCKED")
+            with self.assertRaises(gad.DelegateError) as ctx2:
+                gad._prepare_new_view(cua, 1, 2)
+            self.assertEqual(ctx2.exception.code, "SCREEN_LOCKED")
+
+        with mock.patch.object(cua, "find_gemini_window") as m_find, \
+             mock.patch("gemini_app_delegate.native_ax.get_screen_lock_state", return_value=lock_state), \
+             mock.patch("gemini_app_delegate.cli.inspect_night_mode_status", return_value={"active": False}):
+            doc = gad.run_doctor(cua)
+        self.assertFalse(doc["ok"])
+        self.assertTrue(doc["screen_locked"])
+        self.assertEqual(doc["error_code"], "SCREEN_LOCKED")
+        m_find.assert_not_called()
+
+    def test_night_mode_refuses_locked_and_manages_caffeinate_and_brightness(self):
+        with tempfile.TemporaryDirectory() as td:
+            orig_cache, orig_nm = gad.CACHE_DIR, gad.NIGHT_MODE_STATE_FILE
+            try:
+                gad.CACHE_DIR = Path(td)
+                gad.NIGHT_MODE_STATE_FILE = Path(td) / "night_mode.json"
+
+                # 1. Refuses cleanly when screen is locked (never spawns caffeinate -u)
+                with mock.patch(
+                    "gemini_app_delegate.native_ax.get_screen_lock_state",
+                    return_value={"supported": True, "locked": True, "locked_at_ts": None, "locked_at_iso": None, "secure_input_pid": 418},
+                ), mock.patch("gemini_app_delegate.cli._start_managed_caffeinate") as m_start:
+                    with self.assertRaises(gad.DelegateError) as ctx:
+                        gad.enable_night_mode(dim=True)
+                    self.assertEqual(ctx.exception.code, "SCREEN_LOCKED")
+                    m_start.assert_not_called()
+
+                # 2. Spawns caffeinate -d -i (never -u) and dims/restores controllable displays
+                fake_proc = mock.MagicMock(pid=54321)
+                displays = [
+                    {"display_id": 1, "builtin": True, "main": False, "asleep": False, "can_change_brightness": True, "brightness": 0.55},
+                    {"display_id": 3, "builtin": False, "main": True, "asleep": False, "can_change_brightness": True, "brightness": 0.8},
+                    {"display_id": 7, "builtin": False, "main": False, "asleep": False, "can_change_brightness": False, "brightness": None},
+                ]
+                with mock.patch(
+                    "gemini_app_delegate.native_ax.get_screen_lock_state",
+                    return_value={"supported": True, "locked": False},
+                ), mock.patch(
+                    "gemini_app_delegate.cli.Path.is_file", return_value=True
+                ), mock.patch(
+                    "gemini_app_delegate.cli.subprocess.Popen", return_value=fake_proc
+                ) as m_popen, mock.patch(
+                    "gemini_app_delegate.cli._start_night_wake_watcher", return_value=65432
+                ) as m_wake_start, mock.patch(
+                    "gemini_app_delegate.cli._read_screen_lock_policy", return_value="screenLock delay is immediate"
+                ), mock.patch(
+                    "gemini_app_delegate.native_ax.get_display_brightness_states", return_value=displays
+                ), mock.patch(
+                    "gemini_app_delegate.native_ax.set_display_brightness", return_value=True
+                ) as m_set_br:
+                    res_on = gad.enable_night_mode(dim=True, source="display")
+
+                cmd_launched = m_popen.call_args.args[0]
+                self.assertEqual(cmd_launched, [gad.CAFFEINATE_BIN, "-d", "-i"])
+                self.assertNotIn("-u", cmd_launched)
+                self.assertTrue(res_on["wake_on_input"])
+                self.assertEqual(res_on["wake_watcher_pid"], 65432)
+                m_wake_start.assert_called_once()
+                self.assertEqual(res_on["saved_brightness"], {"1": 0.55, "3": 0.8})
+                self.assertEqual(m_set_br.call_args_list, [mock.call(1, 0.0), mock.call(3, 0.0)])
+                self.assertTrue(any("External monitors" in w for w in res_on["warnings"]))
+                self.assertTrue(any("pmset displaysleepnow" in w for w in res_on["warnings"]))
+
+                # 3. `only_if_source="cli"` skips stopping night mode started by `display`
+                skip_res = gad.disable_night_mode(only_if_source="cli")
+                self.assertTrue(skip_res["skipped"])
+
+                # 4. Never kills non-caffeinate PID if recycled
+                with mock.patch("gemini_app_delegate.cli._is_pid_alive", return_value=True), \
+                     mock.patch("gemini_app_delegate.cli.subprocess.run", return_value=mock.MagicMock(returncode=0, stdout="/usr/bin/python3\n")), \
+                     mock.patch("gemini_app_delegate.cli.os.kill") as m_kill:
+                    self.assertFalse(gad._stop_managed_caffeinate(54321))
+                    m_kill.assert_not_called()
+
+                # 5. Restores brightness and stops verified caffeinate PID on matching source
+                with mock.patch("gemini_app_delegate.cli._is_caffeinate_pid_alive", return_value=True), \
+                     mock.patch("gemini_app_delegate.cli.os.kill") as m_kill, \
+                     mock.patch("gemini_app_delegate.native_ax.set_display_brightness", return_value=True) as m_restore:
+                    res_off = gad.disable_night_mode(only_if_source="display")
+                import signal
+                self.assertTrue(res_off["stopped_caffeinate"])
+                self.assertEqual(
+                    m_kill.call_args_list,
+                    [mock.call(54321, signal.SIGTERM), mock.call(65432, 0)],
+                )
+                self.assertEqual(m_restore.call_args_list, [mock.call(1, 0.55), mock.call(3, 0.8)])
+            finally:
+                gad.CACHE_DIR, gad.NIGHT_MODE_STATE_FILE = orig_cache, orig_nm
+
+    def test_wait_for_screen_unlock_and_cli_parser(self):
+        states = [
+            {"supported": True, "locked": True},
+            {"supported": True, "locked": True},
+            {"supported": True, "locked": False},
+        ]
+        with mock.patch("gemini_app_delegate.native_ax.get_screen_lock_state", side_effect=states), \
+             mock.patch("gemini_app_delegate.cli.time.sleep"), \
+             mock.patch("gemini_app_delegate.cli.enable_night_mode", return_value={"active": True}) as m_nm:
+            out = gad.wait_for_screen_unlock(timeout_sec=10.0, poll_interval=0.5, ensure_night=True)
+        self.assertTrue(out["unlocked"])
+        self.assertEqual(out["polls"], 3)
+        m_nm.assert_called_once_with(dim=False, source="wait-unlock")
+
+        with mock.patch(
+            "gemini_app_delegate.native_ax.get_screen_lock_state",
+            return_value={"supported": True, "locked": True},
+        ), mock.patch("gemini_app_delegate.cli.time.sleep"):
+            with self.assertRaises(gad.DelegateError) as ctx:
+                gad.wait_for_screen_unlock(timeout_sec=0.05, poll_interval=0.5)
+        self.assertEqual(ctx.exception.code, "SCREEN_LOCK_WAIT_TIMEOUT")
+
+        parser = gad.build_parser()
+        a_night = parser.parse_args(["night", "on", "--dim", "--json"])
+        self.assertEqual(a_night.cmd, "night")
+        self.assertEqual(a_night.night_action, "on")
+        self.assertTrue(a_night.dim)
+        self.assertIsNone(a_night.wake_on_input)
+
+        a_night_nw = parser.parse_args(["night", "on", "--dim", "--no-wake-on-input", "--grace-sec", "60"])
+        self.assertFalse(a_night_nw.wake_on_input)
+        self.assertEqual(a_night_nw.grace_sec, 60.0)
+
+        a_wu = parser.parse_args(["wait-unlock", "--timeout", "120", "--poll-interval", "2", "--ensure-night"])
+        self.assertEqual(a_wu.cmd, "wait-unlock")
+        self.assertEqual(a_wu.timeout, 120.0)
+        self.assertTrue(a_wu.ensure_night)
+
+        a_disp = parser.parse_args(["display", "on", "--night-mode", "--dim"])
+        self.assertTrue(a_disp.night_mode)
+        self.assertTrue(a_disp.dim)
+
+        a_run = parser.parse_args(["run", "--night-mode", "--prompt", "hi"])
+        self.assertTrue(a_run.night_mode)
+
+    def test_night_wake_watch_arms_after_idle_and_restores_on_human_input(self):
+        with tempfile.TemporaryDirectory() as td:
+            orig_cache, orig_nm = gad.CACHE_DIR, gad.NIGHT_MODE_STATE_FILE
+            try:
+                gad.CACHE_DIR = Path(td)
+                gad.NIGHT_MODE_STATE_FILE = Path(td) / "night_mode.json"
+                gad.save_night_mode_state(
+                    {
+                        "active": True,
+                        "session_token": "tok-abc",
+                        "source": "cli",
+                        "caffeinate_pid": 99999,
+                        "wake_on_input": True,
+                        "saved_brightness": {"1": 0.5, "3": 0.8},
+                    }
+                )
+                # 0.5s (user still walking away) -> 12.0s (armed!) -> 12.5s -> 0.2s (human moved mouse -> restore!)
+                idle_seq = [0.5, 12.0, 12.5, 0.2]
+                with mock.patch("gemini_app_delegate.native_ax.get_hid_idle_seconds", side_effect=idle_seq), \
+                     mock.patch("gemini_app_delegate.cli.time.sleep"), \
+                     mock.patch("gemini_app_delegate.cli._is_caffeinate_pid_alive", return_value=False), \
+                     mock.patch("gemini_app_delegate.native_ax.set_display_brightness", return_value=True) as m_br:
+                    rc = gad._run_night_wake_watch_loop(token="tok-abc", grace_sec=30.0, poll_interval=0.1)
+
+                self.assertEqual(rc, 0)
+                self.assertEqual(m_br.call_args_list, [mock.call(1, 0.5), mock.call(3, 0.8)])
+                self.assertFalse(gad.load_night_mode_state()["active"])
+
+                # Token mismatch leaves active session untouched
+                gad.save_night_mode_state({"active": True, "session_token": "tok-new", "saved_brightness": {"1": 0.5}})
+                skip = gad.disable_night_mode(only_if_token="tok-old")
+                self.assertTrue(skip["skipped"])
+                self.assertEqual(skip["reason"], "token_mismatch")
+                self.assertTrue(gad.load_night_mode_state()["active"])
+            finally:
+                gad.CACHE_DIR, gad.NIGHT_MODE_STATE_FILE = orig_cache, orig_nm
 
 
 if __name__ == "__main__":
