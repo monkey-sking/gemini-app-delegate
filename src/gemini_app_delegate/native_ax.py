@@ -120,6 +120,46 @@ SWITCH_LOADING_PHRASES = (
     "正在切换账号...",
 )
 SETTINGS_SEARCH_FIELD_IDS = ("settings_search_field",)
+SETTINGS_WINDOW_TITLES = frozenset(
+    {
+        "settings",
+        "preferences",
+        "general",
+        "usage limits",
+        "tasks",
+        "connected folders",
+        "permissions",
+        "shortcuts",
+        "privacy",
+        "browser",
+        "connectors",
+        "models",
+        "plan",
+        "appearance",
+        "notifications",
+        "account",
+        "personalization",
+        "设置",
+        "設定",
+        "常规",
+        "一般",
+        "用量限额",
+        "用量限制",
+        "任务",
+        "工作",
+        "关联的文件夹",
+        "連結的資料夾",
+        "权限",
+        "權限",
+        "快捷键",
+        "快速鍵",
+        "隐私",
+        "隱私權",
+        "通知",
+        "账号",
+        "帳戶",
+    }
+)
 USAGE_LIMITS_ROW_LABELS = ("用量限额", "Usage limits")
 RELOAD_BTN_LABELS = ("重新加载", "Reload")
 
@@ -3745,15 +3785,39 @@ class NativeGeminiSession:
 
         chosen: Optional[int] = None
         try:
-            # O(1) exact CGWindowID match fast path when caller supplies `window_id`:
+            # O(1) exact CGWindowID match fast path when caller supplies `window_id`,
+            # while still rejecting Settings / NSOpenPanel windows!
             if self.window_id is not None:
                 wid_fn = getattr(ax, "window_id_for_element", None)
+                attr_str_fn = getattr(ax, "attr_str", None)
                 if callable(wid_fn):
                     for w in windows:
                         try:
-                            if wid_fn(w) == self.window_id:
-                                chosen = w
-                                break
+                            if wid_fn(w) != self.window_id:
+                                continue
+                            if callable(attr_str_fn):
+                                w_id = str(attr_str_fn(w, "AXIdentifier") or "").strip()
+                                if w_id == OPEN_PANEL_WINDOW_ID:
+                                    continue
+                                w_title = str(attr_str_fn(w, "AXTitle") or "").strip()
+                                # Main chat windows start with "Gemini" (O(1), zero subtree walk).
+                                # For non-"Gemini" titles (e.g. "常规", "General", "用量限额") when sibling
+                                # windows exist, reject known Settings titles or `settings_search_field`.
+                                if not w_title.lower().startswith("gemini"):
+                                    if w_title.lower() in SETTINGS_WINDOW_TITLES and len(windows) > 1:
+                                        continue
+                                    if len(windows) > 1:
+                                        sf = _walk_find(
+                                            ax,
+                                            w,
+                                            lambda e, r: ax.attr_str(e, "AXIdentifier") in SETTINGS_SEARCH_FIELD_IDS,
+                                            max_depth=6,
+                                        )
+                                        if sf:
+                                            ax.release(sf)
+                                            continue
+                            chosen = w
+                            break
                         except Exception:
                             continue
 

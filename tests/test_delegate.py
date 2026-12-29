@@ -7167,6 +7167,144 @@ class TestNeedsAttentionDetectionAndRespond(unittest.TestCase):
                     orig_inf,
                 )
 
+    def test_settings_window_skipped_in_find_gemini_window_native_o1_fast_path_and_bounds_width_height(self):
+        # 1. `CuaClient.find_gemini_window` uses `width`/`height` (real cua-driver schema!) AND skips
+        #    Settings window (`title='常规'`, `700x600`, `z_index=0`) in favor of main window (`1595x900`, `z_index=1`).
+        cua = gad.CuaClient(binary="/usr/bin/true")
+        windows_payload = {
+            "windows": [
+                {
+                    "pid": 764,
+                    "window_id": 5001,
+                    "layer": 0,
+                    "z_index": 0,
+                    "title": "常规",
+                    "bounds": {"x": 500.0, "y": 200.0, "width": 700.0, "height": 600.0},
+                    "on_current_space": True,
+                },
+                {
+                    "pid": 764,
+                    "window_id": 96,
+                    "layer": 0,
+                    "z_index": 1,
+                    "title": "",
+                    "bounds": {"x": 325.0, "y": 147.0, "width": 1595.0, "height": 900.0},
+                    "on_current_space": True,
+                },
+            ]
+        }
+        with mock.patch.object(cua, "call", return_value=windows_payload):
+            pid, wid, win = cua.find_gemini_window()
+        self.assertEqual((pid, wid), (764, 96))
+        self.assertEqual(win["bounds"]["width"], 1595.0)
+
+        # Even if Settings window were somehow larger, Settings title still loses to non-Settings main window!
+        bigger_settings = {
+            "windows": [
+                {
+                    "pid": 764,
+                    "window_id": 5002,
+                    "layer": 0,
+                    "title": "Usage limits",
+                    "bounds": {"x": 0.0, "y": 0.0, "width": 2000.0, "height": 1200.0},
+                },
+                {
+                    "pid": 764,
+                    "window_id": 96,
+                    "layer": 0,
+                    "title": "Gemini - Work",
+                    "bounds": {"x": 100.0, "y": 100.0, "width": 1100.0, "height": 800.0},
+                },
+            ]
+        }
+        with mock.patch.object(cua, "call", return_value=bigger_settings):
+            _, wid2, _ = cua.find_gemini_window()
+        self.assertEqual(wid2, 96)
+
+        # 2. `NativeGeminiSession.__enter__` O(1) `window_id` fast path MUST reject a Settings window
+        #    (both by `SETTINGS_WINDOW_TITLES` and by `settings_search_field`) and select the real chat window!
+        class SettingsRejectAppSvc:
+            def AXUIElementCreateApplication(self, pid):
+                return 800
+
+        class SettingsRejectAX:
+            def __init__(self, settings_title: str):
+                self.app_svc = SettingsRejectAppSvc()
+                self.settings_title = settings_title
+
+            def is_trusted(self):
+                return True
+
+            def set_timeout(self, el, sec):
+                return 0
+
+            def attr_children(self, el, attr="AXWindows"):
+                if el == 800 and attr == "AXWindows":
+                    return [801, 802]
+                if el == 801:
+                    return [811]
+                if el == 802:
+                    return [821]
+                return []
+
+            def window_id_for_element(self, w):
+                return {801: 5001, 802: 96}.get(w)
+
+            def attr_str(self, el, attr):
+                if el == 801:
+                    if attr == "AXTitle":
+                        return self.settings_title
+                    if attr == "AXSubrole":
+                        return "AXStandardWindow"
+                if el == 802:
+                    if attr == "AXTitle":
+                        return "Gemini - Chat"
+                    if attr == "AXSubrole":
+                        return "AXStandardWindow"
+                if el == 811:
+                    if attr == "AXRole":
+                        return "AXTextField"
+                    if attr == "AXIdentifier":
+                        return "settings_search_field"
+                if el == 821:
+                    if attr == "AXRole":
+                        return "AXButton"
+                    if attr == "AXIdentifier":
+                        return "sidebar_toggle"
+                return ""
+
+            def retain(self, ref):
+                return ref
+
+            def release(self, ref):
+                pass
+
+        # 2a. Known Settings title ('常规') rejected cleanly
+        ax_zh = SettingsRejectAX("常规")
+        with mock.patch("gemini_app_delegate.native_ax._get_ax", return_value=ax_zh):
+            with gad._make_native_session(764, window_id=5001) as sess_zh:
+                self.assertEqual(sess_zh.win, 802)
+
+        # 2b. Unlisted locale Settings title ('Allgemein') still rejected via `settings_search_field`!
+        ax_de = SettingsRejectAX("Allgemein")
+        with mock.patch("gemini_app_delegate.native_ax._get_ax", return_value=ax_de):
+            with gad._make_native_session(764, window_id=5001) as sess_de:
+                self.assertEqual(sess_de.win, 802)
+
+        # 3. Virtual display mirror guard & bounds preservation work with real cua-driver `width`/`height` bounds!
+        cua_mir = gad.CuaClient(binary="/usr/bin/true", session=gad.DEFAULT_AGENT_DISPLAY_SESSION)
+        with mock.patch.object(cua_mir, "remove_agent_display") as m_rm:
+            with self.assertRaises(gad.DelegateError) as ctx_m:
+                gad._verify_extended_virtual_display_not_mirrored(
+                    cua_mir,
+                    {"display_id": 77, "x": 0, "y": 0, "width": 1440, "height": 900},
+                    orig_bounds={"x": 325.0, "y": 147.0, "width": 1595.0, "height": 900.0},
+                    created_now=True,
+                    session=gad.DEFAULT_AGENT_DISPLAY_SESSION,
+                )
+        self.assertEqual(ctx_m.exception.code, "VIRTUAL_DISPLAY_MIRRORED_UNSAFE")
+        m_rm.assert_called_once_with(77, session=gad.DEFAULT_AGENT_DISPLAY_SESSION)
+
 
 if __name__ == "__main__":
     unittest.main()

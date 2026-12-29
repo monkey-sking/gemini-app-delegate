@@ -1663,6 +1663,39 @@ def _is_cua_user_busy_error(exc: BaseException) -> bool:
     return "user_busy" in str(exc).lower()
 
 
+def _bounds_wh(
+    bounds: Optional[Dict[str, Any]],
+    *,
+    default_w: float = 0.0,
+    default_h: float = 0.0,
+) -> Tuple[float, float]:
+    """Read `(width, height)` from a window/display bounds dict supporting both `w`/`h` and `width`/`height`."""
+    if not isinstance(bounds, dict):
+        return float(default_w), float(default_h)
+    raw_w = bounds.get("w")
+    if raw_w is None:
+        raw_w = bounds.get("width")
+    raw_h = bounds.get("h")
+    if raw_h is None:
+        raw_h = bounds.get("height")
+    try:
+        w = float(raw_w) if raw_w is not None else float(default_w)
+    except Exception:
+        w = float(default_w)
+    try:
+        h = float(raw_h) if raw_h is not None else float(default_h)
+    except Exception:
+        h = float(default_h)
+    return w, h
+
+
+def _is_gemini_settings_window_info(win: Dict[str, Any]) -> bool:
+    title = str(win.get("title") or "").strip().lower()
+    if not title or title.startswith("gemini"):
+        return False
+    return title in native_ax.SETTINGS_WINDOW_TITLES
+
+
 class CuaClient:
     def __init__(self, binary: Optional[str] = None, session: Optional[str] = None):
         self.binary = resolve_cua_driver_bin(binary)
@@ -1841,10 +1874,15 @@ class CuaClient:
         candidates = non_indicator or windows
         layer0 = [w for w in candidates if w.get("layer", 0) == 0]
         pool = layer0 or candidates
-        pool.sort(
-            key=lambda w: float((w.get("bounds") or {}).get("w", 0)) * float((w.get("bounds") or {}).get("h", 0)),
-            reverse=True,
-        )
+        non_settings = [w for w in pool if not _is_gemini_settings_window_info(w)]
+        if non_settings:
+            pool = non_settings
+
+        def _window_sort_key(w: Dict[str, Any]) -> Tuple[int, float]:
+            bw, bh = _bounds_wh(w.get("bounds"))
+            return (0 if _is_gemini_settings_window_info(w) else 1, bw * bh)
+
+        pool.sort(key=_window_sort_key, reverse=True)
         win = pool[0]
         return int(win["pid"]), int(win["window_id"]), win
 
@@ -5704,7 +5742,8 @@ def _verify_extended_virtual_display_not_mirrored(
     if dx != 0.0 or dy != 0.0:
         return
     # If an external/built-in primary monitor already hosts Gemini near >=0, an extended display cannot sit at (0, 0).
-    if isinstance(orig_bounds, dict) and float(orig_bounds.get("w", 0)) > 0:
+    orig_w, _ = _bounds_wh(orig_bounds)
+    if orig_w > 0:
         if created_now and disp.get("display_id") is not None:
             try:
                 cua.remove_agent_display(int(disp["display_id"]), session=session)
@@ -5757,10 +5796,12 @@ def enable_virtual_display(
 
                 already_on_vd = _window_bounds_on_display(cur_bounds, disp)
                 saved_orig = existing_state.get("original_bounds")
-                if already_on_vd and isinstance(saved_orig, dict) and float(saved_orig.get("w", 0)) > 0:
+                saved_w, _ = _bounds_wh(saved_orig)
+                cur_w, _ = _bounds_wh(cur_bounds)
+                if already_on_vd and saved_w > 0:
                     original_bounds = dict(saved_orig)
                 else:
-                    original_bounds = cur_bounds if float(cur_bounds.get("w", 0)) > 0 else {"x": 80, "y": 80, "w": 1200, "h": 820}
+                    original_bounds = cur_bounds if cur_w > 0 else {"x": 80, "y": 80, "w": 1200, "h": 820}
 
                 parked = _compute_parked_window_frame(original_bounds, disp)
                 with native_ax.session_focus_guard(pid):
@@ -5920,7 +5961,8 @@ def disable_virtual_display(
         with dispatch_lock():
             displays = cua.list_agent_displays(session=eff_session)
             orig_bounds = saved.get("original_bounds")
-            if isinstance(orig_bounds, dict) and float(orig_bounds.get("w", 0)) > 0:
+            orig_w, orig_h = _bounds_wh(orig_bounds, default_w=0.0, default_h=0.0)
+            if isinstance(orig_bounds, dict) and orig_w > 0:
                 try:
                     pid, wid, _ = _find_gemini_window_waiting_lease(cua, timeout_sec=5.0)
                     with native_ax.session_focus_guard(pid):
@@ -5929,8 +5971,8 @@ def disable_virtual_display(
                             wid,
                             float(orig_bounds.get("x", 80)),
                             float(orig_bounds.get("y", 80)),
-                            float(orig_bounds.get("w", 1200)),
-                            float(orig_bounds.get("h", 820)),
+                            orig_w if orig_w > 0 else 1200.0,
+                            orig_h if orig_h > 0 else 820.0,
                             session=eff_session,
                         )
                     restored_window = True
