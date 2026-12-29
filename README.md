@@ -21,7 +21,12 @@ No OAuth token extraction. No cookie scraping. No private API reverse engineerin
   - **Restart Lease (`switch.lease`)**: Account switches write a 35s lease around `Gemini.app`'s restart window and perform window lookup inside `dispatch.lock`, so concurrent agents wait cleanly for the new PID instead of failing with `GEMINI_WINDOW_NOT_FOUND`.
   - **Cross-Process In-Flight Registry (`in_flight.json`)**: Tracks every active delegated job across processes (lazily pruned on completion sentinel or after 2h) and merges with UI sidebar checks to block account switches (`ACCOUNT_SWITCH_BLOCKED_BY_ACTIVE_TASK`) even during the gap before `Gemini.app`'s sidebar renders `"in progress"`.
   - **One-Shot Multi-Account Init (`accounts init --scan`)**: Scans all signed-in accounts, classifies badge-free footer pills as `free` (`vision_ocr_no_badge`), enables `auto_switch: true`, and pins discovered tiers in `~/.config/gemini-app-delegate/accounts.json`.
-  - **Optional `peer-bus` Broadcasts**: When `peer-bus` is on `PATH` and active in the workspace, broadcasts non-blocking `[FYI|NO_REPLY]` notices on account switches, quota cooldowns, and failovers.
+  - **Optional `peer-bus` Broadcasts**: When `peer-bus` is on `PATH` and active in the workspace, broadcasts non-blocking `[FYI|NO_REPLY]` notices on account switches, quota cooldowns, failovers, and job completion sync-back.
+- **Layer 2 Automatic Context & Skill Packaging (`--auto-context` / `--no-auto-context` + `--skill <name>`)**:
+  - Before writing `task.md` in Task Mode, `--auto-context` (on by default) writes `<job_dir>/context/` inside the git-excluded `.gemini-handoff/<job_id>/` directory: refreshes `~/dev/_agent-context` via `~/.local/bin/sync-gemini-context.sh` if stale (>5 min, 3s fail-open), captures `ai-memory-hub capture recall "<title + repo>" --limit 5` + `~/.ai-memory/BOOTSTRAP.md` (only when `_agent-context` is not mounted in the sandbox, with regex secret redaction) into `context/amh-recall.md`, captures read-only `git status --short` + `peer-bus roster` into `context/workspace-live-state.md`, and indexes them at the top of `task.md`.
+  - Repeatable `--skill <name>` (and automatic `skill://<name>` prompt scanning) copies pure `.md` files (`SKILL.md` + `references/*.md`) from `~/.config/organon/skills/<name>/` or `~/.agents/skills/<name>/` into `<job_dir>/context/skills/<name>/` with size and fail-closed secret guards.
+- **Layer 3 Idempotent Completion Sync-Back (`wait` / `read`)**:
+  - When `wait` or `read` first observes `result.md` with the completion sentinel (`synced_back: true` idempotency guard), it emits a concise `[FYI|NO_REPLY]` `peer-bus broadcast` and parses optional `<!-- AMH_DECISIONS_JSON [...] -->` blocks — recording validated, secret-free facts via `ai-memory-hub record "<fact>" --source gemini --kind workflow|project --project <repo>` (fail-open).
   - **3-Layer Fullscreen Video & Cross-Space Zero-Interruption Dispatch (`display on|off|status` + `--virtual-display off|auto|persistent`)**:
     1. **Layer 1 — All-Layer Popup Scan & Concurrent Async `NSMenu` Polling**: Queries `cua-driver list_windows({"pid": pid})` to capture layer-101 (`NSPopUpMenuWindowLevel`) standalone `NSMenu` popup windows while polling concurrently alongside an async background `AXPress` (reading items immediately without waiting for AppKit `NSEventTrackingRunLoopMode` `-25204` timeout, plus transient `user_busy` backoff retry).
     2. **Layer 2 — Parent-Mount & History-Enriched Zero-Menu Thread Reuse (`--reuse-conversation <cid|auto>`)**: When macOS WindowServer suppresses off-Space `NSMenu` instantiation (`FOLDER_MENU_EMPTY`), automatically matches idle Task threads whose `workdir` or narrowest-first `mounted_folders` already cover `--workdir` (enriched from recent job history with sibling-project title anti-cross-contamination guards).
@@ -145,7 +150,7 @@ gemini-app-delegate display status
 # Restore Gemini.app to your main display when done:
 gemini-app-delegate display off
 
-# 1. Task Mode + workdir-aware Ultra > Pro > Plus > Free routing + readable sidebar title + auto folder auth
+# 1. Task Mode + workdir-aware Ultra > Pro > Plus > Free routing + readable sidebar title + auto folder auth + auto-context & skills
 gemini-app-delegate run \
   --account auto \
   --mode task \
@@ -153,9 +158,13 @@ gemini-app-delegate run \
   --title "Architecture audit & refactor plan" \
   --workdir ~/dev/my-app \
   --auto-authorize-folder \
+  --skill flagship-ui-craft-pipeline \
   --context-file ~/dev/my-app/README.md \
   --prompt "Audit the architecture and propose a minimal refactor plan" \
   --no-wait
+
+# Pass --no-auto-context to skip Layer 2A workspace/AMH context bundling when needed:
+gemini-app-delegate run --mode task --workdir ~/dev/my-app --no-auto-context --prompt "Quick check" --no-wait
 
 # 2. Ask Mode + Model + Thinking level (no Connected Folder needed; blocks silent model downgrade)
 gemini-app-delegate run \
@@ -203,7 +212,7 @@ gemini-app-delegate jobs
 - `gemini_app_accounts` — `list`, `quota`, `scan`, `init`, `set_tier`, and `config` across signed-in accounts (including `virtual_display_mode`)
 - `gemini_app_display` — manage a persistent background `CGVirtualDisplay` workspace (`action`: `"on"` | `"status"` | `"off"`, `width`, `height`, `name`) so `Gemini.app` stays `on_current_space: true` during Fullscreen Video
 - `gemini_app_switch_account` — safely switch active `Gemini.app` account (guarded by `in_flight.json` + UI Active-Task Safety Lock)
-- `gemini_app_delegate` — dispatch `task`, `ask`, or `deep-research` jobs (`mode`, `model`, `thinking`, `title`, `account`, `quota_threshold`, `force_switch`, `failover`, `auto_authorize_folder`, `reuse_conversation`, `max_concurrent`, `virtual_display`, `auto_confirm`, `plan_confirm_timeout`)
+- `gemini_app_delegate` — dispatch `task`, `ask`, or `deep-research` jobs (`mode`, `model`, `thinking`, `title`, `account`, `quota_threshold`, `force_switch`, `failover`, `auto_authorize_folder`, `auto_context`, `skills`, `reuse_conversation`, `max_concurrent`, `virtual_display`, `auto_confirm`, `plan_confirm_timeout`)
 - `gemini_app_status`, `gemini_app_wait`, `gemini_app_respond` (detect & programmatically handle paused `needs_attention` prompts like 100,000-file backup warnings or approval cards), `gemini_app_read_result`, `gemini_app_jobs`
 
 Add to your MCP config (`claude_desktop_config.json`, `.mcp.json`, `~/.codex/config.toml`, Cursor MCP settings, or Antigravity `mcp_config.json`):

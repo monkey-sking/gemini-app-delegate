@@ -105,6 +105,15 @@ VALID_RESPOND_ACTIONS = (
     "skip",
 )
 INLINE_CONTEXT_BUDGET_CHARS = 48_000
+SYNC_GEMINI_CONTEXT_SCRIPT = Path.home() / ".local" / "bin" / "sync-gemini-context.sh"
+AGENT_CONTEXT_DIR = Path.home() / "dev" / "_agent-context"
+AGENT_CONTEXT_STALE_SEC = 300.0
+AMH_BOOTSTRAP_FILE = Path.home() / ".ai-memory" / "BOOTSTRAP.md"
+ORGANON_SKILLS_DIR = Path.home() / ".config" / "organon" / "skills"
+AGENTS_SKILLS_DIR = Path.home() / ".agents" / "skills"
+SKILL_MAX_FILE_BYTES = 512_000
+SKILL_MAX_TOTAL_BYTES = 1_500_000
+AMH_DECISIONS_MAX_ITEMS = 10
 GEMINI_APP_BUNDLE = Path("/Applications/Gemini.app")
 GEMINI_APP_BUNDLE_ID = "com.google.GeminiMacOS"
 APP_LEASE_SOCKET_ENV = "GEMINI_DELEGATE_APP_LEASE_SOCKET"
@@ -709,6 +718,392 @@ def build_inline_prompt_with_context(
     }
 
 
+_SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    (
+        "private_key",
+        re.compile(
+            r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----"
+            r"|-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----"
+            r"|\bBEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY\b"
+        ),
+    ),
+    ("bearer_token", re.compile(r"\bBearer\s+[A-Za-z0-9._\-]{16,}")),
+    ("github_token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
+    ("sk_api_key", re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}\b")),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b")),
+    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("slack_token", re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{10,}\b")),
+)
+_SKILL_URI_RE = re.compile(r"skill://([A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*)")
+_VALID_SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_AMH_DECISIONS_BLOCK_RE = re.compile(r"<!--\s*AMH_DECISIONS_JSON\s*(.*?)\s*-->", re.DOTALL)
+
+
+def _find_secret_match(text: str) -> Optional[str]:
+    """Return the first matching secret category label if `text` contains a secret-like pattern."""
+    if not text:
+        return None
+    for label, pat in _SECRET_PATTERNS:
+        if pat.search(text):
+            return label
+    return None
+
+
+def _redact_secrets(text: str) -> str:
+    """Replace any secret-like tokens or private key blocks in `text` with `[REDACTED:<kind>]`."""
+    if not text:
+        return text
+    out = text
+    for label, pat in _SECRET_PATTERNS:
+        out = pat.sub(f"[REDACTED:{label}]", out)
+    return out
+
+
+def extract_prompt_skill_names(prompt: str) -> List[str]:
+    """Extract unique `skill://<name>` identifiers from `prompt` in first-seen order."""
+    seen: set[str] = set()
+    ordered: List[str] = []
+    for m in _SKILL_URI_RE.finditer(prompt or ""):
+        name = m.group(1).strip()
+        if name and name not in seen:
+            seen.add(name)
+            ordered.append(name)
+    return ordered
+
+
+def _validate_skill_name(name: str) -> str:
+    clean = str(name or "").strip()
+    if not clean or ".." in clean or "/" in clean or "\\" in clean or not _VALID_SKILL_NAME_RE.match(clean):
+        raise DelegateError(
+            f"Invalid skill name '{name}'.",
+            code="INVALID_SKILL_NAME",
+            details={"skill": name},
+        )
+    return clean
+
+
+def resolve_skill_payloads(
+    explicit_skills: Sequence[str],
+    prompt: str,
+    *,
+    scan_prompt: bool = True,
+) -> List[Dict[str, Any]]:
+    """
+    Resolve and validate pure-Markdown skill files (`SKILL.md` + `references/*.md`) from
+    `ORGANON_SKILLS_DIR` / `AGENTS_SKILLS_DIR` before dispatching, failing closed on missing
+    explicit skills, size limits, or secret-like content.
+    """
+    explicit_ordered: List[str] = []
+    explicit_set: set[str] = set()
+    for raw in explicit_skills:
+        nm = _validate_skill_name(raw)
+        if nm not in explicit_set:
+            explicit_set.add(nm)
+            explicit_ordered.append(nm)
+
+    ordered = list(explicit_ordered)
+    if scan_prompt:
+        for nm in extract_prompt_skill_names(prompt):
+            if nm not in explicit_set and nm not in ordered:
+                ordered.append(_validate_skill_name(nm))
+
+    if not ordered:
+        return []
+
+    total_bytes = 0
+    resolved_payloads: List[Dict[str, Any]] = []
+    for name in ordered:
+        src_dir: Optional[Path] = None
+        for root in (ORGANON_SKILLS_DIR, AGENTS_SKILLS_DIR):
+            cand = root / name
+            if cand.is_dir():
+                src_dir = cand
+                break
+        if src_dir is None:
+            if name in explicit_set:
+                raise DelegateError(
+                    f"Skill '{name}' not found in {ORGANON_SKILLS_DIR} or {AGENTS_SKILLS_DIR}.",
+                    code="SKILL_NOT_FOUND",
+                    details={"skill": name},
+                )
+            continue
+
+        src_root_resolved = src_dir.resolve()
+        candidate_files: List[Tuple[str, Path]] = []
+        skill_md = src_dir / "SKILL.md"
+        if skill_md.is_file():
+            candidate_files.append(("SKILL.md", skill_md))
+        refs_dir = src_dir / "references"
+        if refs_dir.is_dir():
+            for rf in sorted(refs_dir.glob("*.md")):
+                if rf.is_file():
+                    candidate_files.append((f"references/{rf.name}", rf))
+
+        if not candidate_files:
+            if name in explicit_set:
+                raise DelegateError(
+                    f"Skill '{name}' in {src_dir} has no SKILL.md or references/*.md files.",
+                    code="SKILL_NOT_FOUND",
+                    details={"skill": name, "source_dir": str(src_dir)},
+                )
+            continue
+
+        entries: List[Dict[str, str]] = []
+        for rel_path, src_file in candidate_files:
+            resolved_file = src_file.resolve()
+            if not is_subpath(resolved_file, src_root_resolved):
+                raise DelegateError(
+                    f"Refusing symlink escape in skill '{name}': {rel_path}",
+                    code="SKILL_UNSAFE_PATH",
+                    details={"skill": name, "file": rel_path},
+                )
+            fsize = resolved_file.stat().st_size
+            if fsize > SKILL_MAX_FILE_BYTES:
+                raise DelegateError(
+                    f"Skill file '{name}/{rel_path}' exceeds per-file limit ({fsize} > {SKILL_MAX_FILE_BYTES} bytes).",
+                    code="SKILL_SIZE_LIMIT_EXCEEDED",
+                    details={"skill": name, "file": rel_path, "bytes": fsize, "limit": SKILL_MAX_FILE_BYTES},
+                )
+            total_bytes += fsize
+            if total_bytes > SKILL_MAX_TOTAL_BYTES:
+                raise DelegateError(
+                    f"Packaged skills exceed total size limit ({total_bytes} > {SKILL_MAX_TOTAL_BYTES} bytes).",
+                    code="SKILL_SIZE_LIMIT_EXCEEDED",
+                    details={"skill": name, "file": rel_path, "total_bytes": total_bytes, "limit": SKILL_MAX_TOTAL_BYTES},
+                )
+            content = resolved_file.read_text(encoding="utf-8", errors="replace")
+            secret_kind = _find_secret_match(content)
+            if secret_kind is not None:
+                raise DelegateError(
+                    f"Secret-like pattern ({secret_kind}) detected in skill '{name}/{rel_path}'; refusing to package.",
+                    code="SKILL_SECRET_DETECTED",
+                    details={"skill": name, "file": rel_path, "pattern": secret_kind},
+                )
+            entries.append({"rel_path": rel_path, "content": content})
+
+        resolved_payloads.append(
+            {
+                "name": name,
+                "source_dir": str(src_dir),
+                "entries": entries,
+            }
+        )
+    return resolved_payloads
+
+
+def _maybe_refresh_agent_context_mirror() -> Dict[str, Any]:
+    """
+    Silently refresh `~/dev/_agent-context/` via `~/.local/bin/sync-gemini-context.sh` if present
+    and `README.md` is missing or older than `AGENT_CONTEXT_STALE_SEC` (fail-open, 3s timeout).
+    """
+    script = SYNC_GEMINI_CONTEXT_SCRIPT
+    if not script.is_file():
+        return {"refreshed": False, "reason": "script_missing"}
+    readme = AGENT_CONTEXT_DIR / "README.md"
+    try:
+        if readme.is_file():
+            age = time.time() - readme.stat().st_mtime
+            if age <= AGENT_CONTEXT_STALE_SEC:
+                return {"refreshed": False, "reason": "fresh", "age_sec": round(age, 1)}
+    except Exception:
+        pass
+    cmd = [str(script)] if os.access(script, os.X_OK) else ["bash", str(script)]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            stdin=subprocess.DEVNULL,
+        )
+        return {"refreshed": proc.returncode == 0, "returncode": proc.returncode}
+    except Exception as exc:
+        return {"refreshed": False, "reason": f"error:{type(exc).__name__}"}
+
+
+def _is_agent_context_mounted_in_sandbox(
+    mounted_roots: Sequence[Path],
+) -> bool:
+    """Return True if `AGENT_CONTEXT_DIR/BOOTSTRAP.md` is accessible inside one of `mounted_roots`."""
+    ctx_bootstrap = AGENT_CONTEXT_DIR / "BOOTSTRAP.md"
+    if not ctx_bootstrap.is_file():
+        return False
+    try:
+        ctx_resolved = AGENT_CONTEXT_DIR.resolve()
+    except Exception:
+        return False
+    for root in mounted_roots:
+        try:
+            if is_subpath(ctx_resolved, root.resolve()):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _collect_auto_context_snapshots(
+    *,
+    workdir: Path,
+    title: str,
+    agent_context_mounted: bool,
+) -> Dict[str, str]:
+    """
+    Collect Layer 2A context snapshots (`amh-recall.md` and `workspace-live-state.md`) fail-open
+    with strict timeouts and regex secret redaction.
+    """
+    repo_name = workdir.name.strip()
+    recall_query = (
+        title
+        if (repo_name and repo_name.lower() in title.lower())
+        else f"{title} {repo_name}".strip()
+    )
+
+    recall_output = ""
+    amh_bin = shutil.which("ai-memory-hub")
+    if amh_bin and recall_query:
+        try:
+            proc = subprocess.run(
+                [amh_bin, "capture", "recall", recall_query, "--limit", "5"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                stdin=subprocess.DEVNULL,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                recall_output = proc.stdout.strip()
+        except Exception:
+            recall_output = ""
+
+    bootstrap_section = ""
+    ctx_bootstrap = AGENT_CONTEXT_DIR / "BOOTSTRAP.md"
+    if agent_context_mounted and ctx_bootstrap.is_file():
+        bootstrap_section = (
+            "## AMH Durable Snapshot (BOOTSTRAP.md)\n\n"
+            f"Mounted via shared `_agent-context`: `{ctx_bootstrap}`\n"
+        )
+    elif AMH_BOOTSTRAP_FILE.is_file():
+        try:
+            boot_text = AMH_BOOTSTRAP_FILE.read_text(encoding="utf-8", errors="replace").strip()
+            if boot_text:
+                bootstrap_section = f"## AMH Durable Snapshot (BOOTSTRAP.md)\n\n{boot_text}\n"
+        except Exception:
+            bootstrap_section = ""
+
+    amh_parts = [
+        "# AMH Context Recall & Durable Snapshot",
+        "",
+        f"- **Query**: `{recall_query}`",
+        f"- **Generated At**: `{datetime.now(timezone.utc).isoformat()}`",
+        "",
+        "## Relevant Memory Recall (`ai-memory-hub capture recall --limit 5`)",
+        "",
+        recall_output if recall_output else "_(No AMH recall entries matched or `ai-memory-hub` unavailable.)_",
+    ]
+    if bootstrap_section:
+        amh_parts.extend(["", bootstrap_section.rstrip()])
+    amh_md = _redact_secrets("\n".join(amh_parts).rstrip() + "\n")
+
+    git_status_text = ""
+    try:
+        gproc = subprocess.run(
+            ["git", "-C", str(workdir), "status", "--short"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            stdin=subprocess.DEVNULL,
+        )
+        if gproc.returncode == 0:
+            git_status_text = gproc.stdout.strip() or "(clean working tree)"
+        else:
+            git_status_text = "(not a git repository or git status unavailable)"
+    except Exception:
+        git_status_text = "(git status timed out or unavailable)"
+
+    roster_text = ""
+    peer_bus_bin = shutil.which("peer-bus")
+    if peer_bus_bin:
+        try:
+            pproc = subprocess.run(
+                [peer_bus_bin, "roster"],
+                cwd=str(workdir) if workdir.is_dir() else None,
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                stdin=subprocess.DEVNULL,
+            )
+            if pproc.returncode == 0 and pproc.stdout.strip():
+                roster_text = pproc.stdout.strip()
+        except Exception:
+            roster_text = ""
+
+    live_parts = [
+        "# Workspace Live State & Concurrency Boundaries",
+        "",
+        f"- **Workdir**: `{workdir}`",
+        f"- **Captured At**: `{datetime.now(timezone.utc).isoformat()}`",
+        "",
+        "> **Concurrency Guardrail**: Respect dirty files in `git status --short` and active sibling "
+        "conversations in `peer-bus roster`. Do not revert unrelated changes or edit files owned by an active peer.",
+        "",
+        "## Git Working Tree Status (`git status --short`)",
+        "",
+        "```text",
+        git_status_text,
+        "```",
+        "",
+        "## Active Peer Conversations (`peer-bus roster`)",
+        "",
+        "```text",
+        roster_text if roster_text else "(no peer-bus roster output or peer-bus unavailable)",
+        "```",
+    ]
+    live_md = _redact_secrets("\n".join(live_parts).rstrip() + "\n")
+    return {
+        "amh_recall_md": amh_md,
+        "workspace_live_state_md": live_md,
+    }
+
+
+def _materialize_job_context_bundle(
+    job_dir: Path,
+    *,
+    auto_context_snapshots: Optional[Dict[str, str]],
+    skill_payloads: Sequence[Dict[str, Any]],
+    agent_context_mounted: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Write packaged Layer 2A/2B markdown files under `<job_dir>/context/` and return an index dict."""
+    if not auto_context_snapshots and not skill_payloads:
+        return None
+    context_dir = job_dir / "context"
+    context_dir.mkdir(parents=True, exist_ok=True)
+    info: Dict[str, Any] = {
+        "context_dir": str(context_dir),
+        "agent_context_mounted": agent_context_mounted,
+        "files": [],
+        "skills": [],
+    }
+    if auto_context_snapshots:
+        live_path = context_dir / "workspace-live-state.md"
+        amh_path = context_dir / "amh-recall.md"
+        atomic_write_text(live_path, auto_context_snapshots["workspace_live_state_md"])
+        atomic_write_text(amh_path, auto_context_snapshots["amh_recall_md"])
+        info["workspace_live_state_file"] = str(live_path)
+        info["amh_recall_file"] = str(amh_path)
+        info["files"].extend([str(live_path), str(amh_path)])
+    if agent_context_mounted and (AGENT_CONTEXT_DIR / "README.md").is_file():
+        info["agent_context_readme"] = str(AGENT_CONTEXT_DIR / "README.md")
+    for sp in skill_payloads:
+        sk_name = sp["name"]
+        sk_dir = context_dir / "skills" / sk_name
+        written_files: List[str] = []
+        for entry in sp["entries"]:
+            dest = sk_dir / entry["rel_path"]
+            atomic_write_text(dest, entry["content"])
+            written_files.append(str(dest))
+        info["skills"].append({"name": sk_name, "files": written_files})
+    return info
+
+
 def build_task_markdown(
     *,
     job_id: str,
@@ -722,6 +1117,7 @@ def build_task_markdown(
     mode: str = "task",
     model: Optional[str] = None,
     thinking: Optional[str] = None,
+    auto_context_info: Optional[Dict[str, Any]] = None,
 ) -> str:
     sentinel = make_sentinel(job_id)
     resolved_lang = detect_prompt_lang(prompt, lang)
@@ -755,6 +1151,27 @@ def build_task_markdown(
         if context_files:
             lines = "\n".join(f"- `{p}`" for p in context_files)
             ctx_block = f"\n## 参考上下文文件\n{lines}\n"
+        auto_ctx_block = ""
+        if auto_context_info:
+            ac_lines: List[str] = []
+            if auto_context_info.get("workspace_live_state_file"):
+                ac_lines.append(
+                    f"- **并发态与工作区实时状态（必读）**: `{auto_context_info['workspace_live_state_file']}` "
+                    "（含只读 `git status --short` 与 `peer-bus roster` 兄弟会话边界）"
+                )
+            if auto_context_info.get("amh_recall_file"):
+                ac_lines.append(
+                    f"- **AMH 记忆召回与持久化摘要**: `{auto_context_info['amh_recall_file']}`"
+                )
+            if auto_context_info.get("agent_context_readme"):
+                ac_lines.append(
+                    f"- **共享规则与技能镜像索引**: `{auto_context_info['agent_context_readme']}`"
+                )
+            for sk in auto_context_info.get("skills") or []:
+                sk_files = ", ".join(f"`{fp}`" for fp in sk.get("files") or [])
+                ac_lines.append(f"- **已打包技能 `{sk['name']}`**: {sk_files}")
+            if ac_lines:
+                auto_ctx_block = "\n## 自动注入上下文索引（开工前必读）\n" + "\n".join(ac_lines) + "\n"
         edit_policy = (
             f"- **允许直接修改工作目录 `{workdir}` 内的目标文件**（仅限任务明确要求修改的范围，禁止修改无关文件或运行破坏性 git 命令），"
             f"并在 `{result_file}` 中汇总改了哪些文件、核心变更与验证结果。"
@@ -767,7 +1184,7 @@ def build_task_markdown(
 - **Caller**: `{caller}`{model_meta}
 - **Workdir**: `{workdir}`
 - **Result File**: `{result_file}`
-{ctx_block}
+{auto_ctx_block}{ctx_block}
 ## 任务目标
 
 {prompt.strip()}
@@ -778,6 +1195,7 @@ def build_task_markdown(
 - **禁止停下来反问澄清**：若存在非关键细节不确定，请采用最合理的默认方案直接完成，并在报告末尾列出假设。
 - **善用内置免审批能力**：可直接读写已授权目录内的本地文件，使用离线 `bash`/`python3`/`swift`/`git`（以及 Homebrew 二进制），并可直接调用内置免审批的 `google:search` / `google:browse` 联网检索。
 - **禁止触发终端联网审批阻塞**：不要在终端里发起会弹人工确认卡片的 `RequiresNetworkAccess: true` 网络请求（如 `curl`/`pip install`/`npm install`/`git push`）。如果某一步必须依赖宿主浏览器登录态、完整 `xcodebuild`/Simulator、或终端出网，请把所需步骤清楚写在报告的 `## Host Agent Follow-ups` 小节中，然后立即写回结果文件。
+- **可选跨会话决策回流**：若本次产出了可复用的跨会话工作流/项目事实（不含任何密钥或私人信息），可在结尾完成标记之前附加一行 `<!-- AMH_DECISIONS_JSON [{{"fact":"...","kind":"project","project":"{workdir.name}"}}] -->`。
 - **完成标记（必须包含）**：在全部工作完成并写完 `{result_file}` 后，请确保 `{result_file}` 的**最后一行**严格包含以下标记：
 
 {sentinel}
@@ -787,6 +1205,28 @@ def build_task_markdown(
     if context_files:
         lines = "\n".join(f"- `{p}`" for p in context_files)
         ctx_block = f"\n## Context Files\n{lines}\n"
+    auto_ctx_block = ""
+    if auto_context_info:
+        ac_lines = []
+        if auto_context_info.get("workspace_live_state_file"):
+            ac_lines.append(
+                f"- **Workspace Live State & Concurrency Boundaries (read first)**: "
+                f"`{auto_context_info['workspace_live_state_file']}` "
+                "(live `git status --short` + `peer-bus roster` active sibling sessions)"
+            )
+        if auto_context_info.get("amh_recall_file"):
+            ac_lines.append(
+                f"- **AMH Memory Recall & Snapshot**: `{auto_context_info['amh_recall_file']}`"
+            )
+        if auto_context_info.get("agent_context_readme"):
+            ac_lines.append(
+                f"- **Shared Rules & Skills Mirror Index**: `{auto_context_info['agent_context_readme']}`"
+            )
+        for sk in auto_context_info.get("skills") or []:
+            sk_files = ", ".join(f"`{fp}`" for fp in sk.get("files") or [])
+            ac_lines.append(f"- **Packaged Skill `{sk['name']}`**: {sk_files}")
+        if ac_lines:
+            auto_ctx_block = "\n## Auto-Injected Context Index (Read Before Starting)\n" + "\n".join(ac_lines) + "\n"
     edit_policy = (
         f"- **Direct edits permitted inside `{workdir}`**: edit only files strictly required by the task "
         f"(never run destructive git commands or touch unrelated files), and summarize all changed files in `{result_file}`."
@@ -800,7 +1240,7 @@ def build_task_markdown(
 - **Caller**: `{caller}`{model_meta}
 - **Workdir**: `{workdir}`
 - **Result File**: `{result_file}`
-{ctx_block}
+{auto_ctx_block}{ctx_block}
 ## Task Objective
 
 {prompt.strip()}
@@ -811,6 +1251,7 @@ def build_task_markdown(
 - **Do not pause to ask clarifying questions**: pick sensible defaults, document any assumptions at the end of the report, and complete the task end-to-end.
 - **Use approval-free capabilities**: read/write local files in the connected folder(s), run offline `bash`/`python3`/`swift`/`git` (and Homebrew tools in `/opt/homebrew/bin`), and use built-in approval-free `google:search` / `google:browse` when web research is needed.
 - **Avoid terminal network approval prompts**: do not run commands that require `RequiresNetworkAccess: true` (such as `curl`, `pip install`, `npm install`, or `git push`), because interactive approval cards block unattended execution. If a step requires host browser login, full `xcodebuild`/Simulator, or terminal networking, list the exact handoff steps under `## Host Agent Follow-ups` and finish writing the result file.
+- **Optional durable memory sync-back**: if you establish durable cross-session workflow/project facts (no secrets or PII), you may append `<!-- AMH_DECISIONS_JSON [{{"fact":"...","kind":"project","project":"{workdir.name}"}}] -->` right before the completion marker.
 - **Completion sentinel (required)**: once all work is complete, ensure the **final line** of `{result_file}` contains this exact marker:
 
 {sentinel}
@@ -8354,6 +8795,8 @@ def dispatch_task(
     reuse_conversation: Optional[str] = None,
     max_concurrent: Optional[int] = None,
     virtual_display: Optional[str] = None,
+    auto_context: bool = True,
+    skills: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     config = load_accounts_config()
     eff_max_concurrent = _resolve_max_concurrent(max_concurrent, config)
@@ -8404,6 +8847,13 @@ def dispatch_task(
     job_id = make_job_id()
     resolved_extras = [p.resolve() for p in extra_folders]
     explicit_result_file = result_file.resolve() if result_file is not None else None
+    skill_payloads: List[Dict[str, Any]] = []
+    if mode == "task" or skills:
+        skill_payloads = resolve_skill_payloads(
+            skills or (),
+            prompt,
+            scan_prompt=bool(auto_context and mode == "task"),
+        )
 
     # Paths known independently of any account's default_root for workdir-aware account ranking
     routing_required_paths: List[Path] = []
@@ -8414,9 +8864,14 @@ def dispatch_task(
             routing_required_paths.append(explicit_result_file.parent)
         routing_required_paths.extend(resolved_extras)
 
+    mirror_refreshed = False
+    auto_context_cache: Dict[Tuple[Path, bool], Dict[str, str]] = {}
+    auto_context_info_final: Optional[Dict[str, Any]] = None
+
     def _prepare_job_artifacts_for_account(
         target_acct: Optional[str],
-    ) -> Tuple[Path, Path, Path, Path, str, List[Path]]:
+    ) -> Tuple[Path, Path, Path, Path, str, List[Path], str]:
+        nonlocal mirror_refreshed, auto_context_info_final
         acct_folders = _read_cached_folders(account=target_acct)
         default_root = choose_default_handoff_root(acct_folders)
         eff_wd = explicit_workdir if explicit_workdir is not None else default_root
@@ -8431,6 +8886,45 @@ def dispatch_task(
         t_file = j_dir / "task.md"
         r_file = explicit_result_file if explicit_result_file is not None else (j_dir / "result.md")
         r_file.parent.mkdir(parents=True, exist_ok=True)
+        resolved_title = derive_task_title(prompt, workdir=eff_wd, explicit_title=title)
+
+        auto_ctx_info: Optional[Dict[str, Any]] = None
+        if mode == "task" or skill_payloads:
+            mounted_roots: List[Path] = []
+            for cand_p in [eff_wd, j_dir, r_file.parent] + list(resolved_extras):
+                if acct_folders:
+                    try:
+                        matched_f = resolve_authorized_folder(cand_p, acct_folders, allow_home=allow_home)
+                        raw_fp = matched_f.get("resolved_path") or matched_f.get("path")
+                        if raw_fp:
+                            mounted_roots.append(Path(os.path.expanduser(str(raw_fp))).resolve())
+                            continue
+                    except Exception:
+                        pass
+                mounted_roots.append(cand_p.resolve())
+            agent_ctx_mounted = _is_agent_context_mounted_in_sandbox(mounted_roots)
+            snapshots: Optional[Dict[str, str]] = None
+            if mode == "task" and auto_context:
+                if not mirror_refreshed:
+                    _maybe_refresh_agent_context_mirror()
+                    mirror_refreshed = True
+                cache_key = (eff_wd.resolve(), agent_ctx_mounted)
+                snapshots = auto_context_cache.get(cache_key)
+                if snapshots is None:
+                    snapshots = _collect_auto_context_snapshots(
+                        workdir=eff_wd,
+                        title=resolved_title,
+                        agent_context_mounted=agent_ctx_mounted,
+                    )
+                    auto_context_cache[cache_key] = snapshots
+            auto_ctx_info = _materialize_job_context_bundle(
+                j_dir,
+                auto_context_snapshots=snapshots,
+                skill_payloads=skill_payloads,
+                agent_context_mounted=agent_ctx_mounted,
+            )
+        auto_context_info_final = auto_ctx_info
+
         t_md = build_task_markdown(
             job_id=job_id,
             prompt=prompt,
@@ -8443,9 +8937,9 @@ def dispatch_task(
             mode=mode,
             model=model,
             thinking=thinking,
+            auto_context_info=auto_ctx_info,
         )
         t_file.write_text(t_md, encoding="utf-8")
-        resolved_title = derive_task_title(prompt, workdir=eff_wd, explicit_title=title)
         if mode == "task":
             c_prompt = build_dispatch_prompt(t_file, r_file, resolved_lang, title=resolved_title)
             req_p = [eff_wd, t_file.parent, r_file.parent] + list(resolved_extras)
@@ -8970,7 +9464,12 @@ def dispatch_task(
         "conversation_id": conversation_id,
         "window_title": window_title,
         "sentinel": make_sentinel(job_id),
+        "auto_context": bool(auto_context),
     }
+    if auto_context_info_final is not None:
+        meta["context_dir"] = auto_context_info_final.get("context_dir")
+        if auto_context_info_final.get("skills"):
+            meta["packaged_skills"] = [s["name"] for s in auto_context_info_final["skills"]]
     if attempt_res.get("gemini_pid"):
         meta["gemini_pid"] = int(attempt_res["gemini_pid"])
     if attempt_res.get("window_id"):
@@ -9744,6 +10243,156 @@ def _check_task_attention_for_wait(
     return None, False
 
 
+def _parse_amh_decisions_from_result(
+    result_text: str,
+    *,
+    default_project: str,
+) -> Tuple[List[Dict[str, str]], Optional[str]]:
+    """
+    Extract optional `<!-- AMH_DECISIONS_JSON [...] -->` blocks from `result_text`, validating JSON
+    structure and normalizing `(fact, kind, project)` entries. Never raises on malformed input.
+    """
+    matches = _AMH_DECISIONS_BLOCK_RE.findall(result_text or "")
+    if not matches:
+        return [], None
+    decisions: List[Dict[str, str]] = []
+    parse_error: Optional[str] = None
+    for raw_block in matches:
+        stripped = raw_block.strip()
+        if not stripped:
+            continue
+        try:
+            parsed = json.loads(stripped)
+        except Exception as exc:
+            parse_error = f"json_decode_error:{exc}"
+            continue
+        if not isinstance(parsed, list):
+            parse_error = "amh_decisions_not_list"
+            continue
+        for item in parsed:
+            if len(decisions) >= AMH_DECISIONS_MAX_ITEMS:
+                break
+            if isinstance(item, str):
+                fact = item.strip()
+                kind = "project"
+                project = default_project
+            elif isinstance(item, dict):
+                fact = str(
+                    item.get("fact") or item.get("text") or item.get("decision") or ""
+                ).strip()
+                kind_raw = str(item.get("kind") or "project").strip().lower()
+                kind = kind_raw if kind_raw in ("workflow", "project") else "project"
+                project = str(item.get("project") or default_project).strip() or default_project
+            else:
+                continue
+            if not fact:
+                continue
+            decisions.append({"fact": fact, "kind": kind, "project": project})
+    return decisions, parse_error
+
+
+def sync_back_completed_job(
+    job_id: str,
+    *,
+    result_text: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Layer 3 idempotent completion hook: when `wait` or `read` first observes `result.md`
+    containing the completion sentinel, emit one concise non-waking `peer-bus broadcast`
+    and persist validated, secret-free `<!-- AMH_DECISIONS_JSON [...] -->` facts via
+    `ai-memory-hub record` (fail-open; guarded by `meta['synced_back'] = True`).
+    """
+    meta = load_job(job_id)
+    if meta.get("synced_back"):
+        return {"synced_back": True, "already_synced": True}
+
+    result_path = Path(meta["result_file"])
+    if result_text is None:
+        if not result_path.exists():
+            return {"synced_back": False, "reason": "result_missing"}
+        try:
+            result_text = result_path.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            return {"synced_back": False, "reason": "result_unreadable"}
+
+    if not has_sentinel(result_text, job_id):
+        return {"synced_back": False, "reason": "sentinel_missing"}
+
+    # Persist idempotency flag immediately before side-effectful CLI calls so concurrent wait/read never doubles.
+    meta["synced_back"] = True
+    meta["synced_back_at"] = datetime.now(timezone.utc).isoformat()
+    save_job(meta)
+
+    wd_raw = str(meta.get("workdir") or "").strip()
+    wd_path = Path(os.path.expanduser(wd_raw)) if wd_raw else None
+    default_project = wd_path.name if (wd_path and wd_path.name) else "default"
+    title_label = str(meta.get("title") or job_id).strip()
+    peer_bus_emitted = _maybe_emit_peer_bus_event(
+        f"Job {job_id} ({title_label}) completed -> {result_path}",
+        workdir=wd_path if (wd_path and wd_path.exists()) else None,
+    )
+
+    decisions, parse_err = _parse_amh_decisions_from_result(
+        result_text,
+        default_project=default_project,
+    )
+    amh_recorded = 0
+    amh_skipped_secrets = 0
+    amh_errors = 0
+    amh_bin = shutil.which("ai-memory-hub") if decisions else None
+    for entry in decisions:
+        fact = entry["fact"]
+        project = entry["project"]
+        kind = entry["kind"]
+        if _find_secret_match(fact) is not None or _find_secret_match(project) is not None:
+            amh_skipped_secrets += 1
+            continue
+        if not amh_bin:
+            continue
+        try:
+            proc = subprocess.run(
+                [
+                    amh_bin,
+                    "record",
+                    fact,
+                    "--source",
+                    "gemini",
+                    "--kind",
+                    kind,
+                    "--project",
+                    project,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                stdin=subprocess.DEVNULL,
+            )
+            if proc.returncode == 0:
+                amh_recorded += 1
+            else:
+                amh_errors += 1
+        except Exception:
+            amh_errors += 1
+
+    sync_summary: Dict[str, Any] = {
+        "peer_bus_emitted": bool(peer_bus_emitted),
+        "amh_decisions_found": len(decisions),
+        "amh_recorded": amh_recorded,
+        "amh_skipped_secrets": amh_skipped_secrets,
+    }
+    if amh_errors:
+        sync_summary["amh_errors"] = amh_errors
+    if parse_err:
+        sync_summary["amh_parse_error"] = parse_err
+
+    meta_latest = load_job(job_id)
+    meta_latest["synced_back"] = True
+    meta_latest.setdefault("synced_back_at", meta["synced_back_at"])
+    meta_latest["sync_back"] = sync_summary
+    save_job(meta_latest)
+    return {"synced_back": True, "already_synced": False, **sync_summary}
+
+
 def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: float = 5.0) -> Dict[str, Any]:
     deadline = time.monotonic() + float(timeout_sec)
     meta = load_job(job_id)
@@ -9757,6 +10406,14 @@ def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: floa
         if (now_mono - last_lease_renew) > APP_LEASE_RENEW_INTERVAL_SEC:
             _APP_LEASE_CLIENT.renew_lease(job_id, lease_seconds=APP_LEASE_DEFAULT_SECONDS)
             last_lease_renew = now_mono
+
+    def _finish_completed_wait(done_info: Dict[str, Any]) -> Dict[str, Any]:
+        _prune_in_flight_job(job_id)
+        if done_info.get("status") == "completed" or done_info.get("sentinel_found"):
+            sb = sync_back_completed_job(job_id)
+            if sb.get("synced_back"):
+                done_info["synced_back"] = True
+        return done_info
 
     # 1. Task mode: fast local result.md polling + zero-mutation passive `needs_attention` check (NEVER spawns `log stream`!)
     if mode == "task":
@@ -9778,8 +10435,7 @@ def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: floa
         while True:
             info = inspect_job_status(job_id, check_ui=False, sync_ui=False)
             if info["status"] in ("completed", "completed_no_sentinel"):
-                _prune_in_flight_job(job_id)
-                return info
+                return _finish_completed_wait(info)
             now = time.monotonic()
             _maybe_renew_app_lease(now)
 
@@ -9796,8 +10452,7 @@ def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: floa
             if now >= deadline:
                 info = inspect_job_status(job_id, check_ui=True, sync_ui=False)
                 if info["status"] in ("completed", "completed_no_sentinel"):
-                    _prune_in_flight_job(job_id)
-                    return info
+                    return _finish_completed_wait(info)
                 if info["status"] == "needs_attention":
                     return info
                 info["status"] = "timeout"
@@ -9811,8 +10466,7 @@ def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: floa
     # 2. Ask / Deep Research mode: fast local file check first
     fast_info = inspect_job_status(job_id, check_ui=False, sync_ui=False)
     if fast_info["status"] in ("completed", "completed_no_sentinel"):
-        _prune_in_flight_job(job_id)
-        return fast_info
+        return _finish_completed_wait(fast_info)
     if mode == "deep-research" and not fast_info.get("auto_confirm", True):
         if fast_info["status"] == "awaiting_plan_confirmation":
             return fast_info
@@ -9837,8 +10491,7 @@ def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: floa
     if _passive_probe_indicates_action_needed(meta, init_probe):
         info, hint = _sync_and_inspect_for_wait(job_id)
         if info["status"] in ("completed", "completed_no_sentinel"):
-            _prune_in_flight_job(job_id)
-            return info
+            return _finish_completed_wait(info)
         if info["status"] == "needs_attention":
             return info
         if mode == "deep-research" and not info.get("auto_confirm", True):
@@ -9866,16 +10519,14 @@ def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: floa
             # Quick local file check in case external inspect_job_status already extracted it
             local_info = inspect_job_status(job_id, check_ui=False, sync_ui=False)
             if local_info["status"] in ("completed", "completed_no_sentinel"):
-                _prune_in_flight_job(job_id)
-                return local_info
+                return _finish_completed_wait(local_info)
 
             now = time.monotonic()
             _maybe_renew_app_lease(now)
             if now >= deadline:
                 info = inspect_job_status(job_id, check_ui=True, sync_ui=True)
                 if info["status"] in ("completed", "completed_no_sentinel"):
-                    _prune_in_flight_job(job_id)
-                    return info
+                    return _finish_completed_wait(info)
                 if info["status"] == "needs_attention":
                     return info
                 info["status"] = "timeout"
@@ -9898,8 +10549,7 @@ def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: floa
                 info, hint = _sync_and_inspect_for_wait(job_id)
                 last_bg_verify = time.monotonic()
                 if info["status"] in ("completed", "completed_no_sentinel"):
-                    _prune_in_flight_job(job_id)
-                    return info
+                    return _finish_completed_wait(info)
                 if info["status"] == "needs_attention":
                     return info
                 if mode == "deep-research" and not info.get("auto_confirm", True):
@@ -9942,8 +10592,7 @@ def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: floa
                     info, hint = _sync_and_inspect_for_wait(job_id)
                     last_bg_verify = time.monotonic()
                     if info["status"] in ("completed", "completed_no_sentinel"):
-                        _prune_in_flight_job(job_id)
-                        return info
+                        return _finish_completed_wait(info)
                     if info["status"] == "needs_attention":
                         return info
                     if mode == "deep-research" and not info.get("auto_confirm", True):
@@ -9957,8 +10606,7 @@ def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: floa
                 info, hint = _sync_and_inspect_for_wait(job_id)
                 last_bg_verify = time.monotonic()
                 if info["status"] in ("completed", "completed_no_sentinel"):
-                    _prune_in_flight_job(job_id)
-                    return info
+                    return _finish_completed_wait(info)
                 if info["status"] == "needs_attention":
                     return info
                 if mode == "deep-research" and not info.get("auto_confirm", True):
@@ -9976,8 +10624,7 @@ def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: floa
                     info, hint = _sync_and_inspect_for_wait(job_id)
                     last_bg_verify = time.monotonic()
                     if info["status"] in ("completed", "completed_no_sentinel"):
-                        _prune_in_flight_job(job_id)
-                        return info
+                        return _finish_completed_wait(info)
                     if info["status"] == "needs_attention":
                         return info
                     if mode == "deep-research" and not info.get("auto_confirm", True):
@@ -10225,6 +10872,10 @@ def read_job_result(job_id: str) -> Dict[str, Any]:
             details=info,
         )
     raw = result_path.read_text(encoding="utf-8", errors="replace")
+    if has_sentinel(raw, job_id):
+        sb = sync_back_completed_job(job_id, result_text=raw)
+        if sb.get("synced_back"):
+            info["synced_back"] = True
     info["content"] = strip_sentinel(raw, job_id)
     return info
 
@@ -10569,6 +11220,23 @@ MCP_TOOLS = [
                     "items": {"type": "string"},
                     "description": "Optional file paths (referenced in 'task' mode; inlined up to 48k chars in 'ask'/'deep-research').",
                 },
+                "auto_context": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": (
+                        "Auto-package workspace live state (git status + peer-bus roster), AMH recall/BOOTSTRAP, "
+                        "stale-checked _agent-context mirror refresh, and `skill://<name>` prompts into `<job_dir>/context/` "
+                        "before writing `task.md` ('task' mode, default true)."
+                    ),
+                },
+                "skills": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Optional Organon/agent skill names to package pure Markdown files (`SKILL.md` + `references/*.md`) "
+                        "into `<job_dir>/context/skills/<name>/` with size and fail-closed secret guards."
+                    ),
+                },
                 "result_file": {"type": "string", "description": "Optional explicit path for result.md."},
                 "direct_edit": {
                     "type": "boolean",
@@ -10818,6 +11486,8 @@ def _handle_mcp_tool(name: str, args: Dict[str, Any]) -> Any:
             reuse_conversation=str(args["reuse_conversation"]) if args.get("reuse_conversation") is not None else None,
             max_concurrent=int(args["max_concurrent"]) if args.get("max_concurrent") is not None else None,
             virtual_display=str(args["virtual_display"]) if args.get("virtual_display") is not None else None,
+            auto_context=bool(args.get("auto_context", True)),
+            skills=list(args.get("skills") or []),
         )
         if args.get("wait", False):
             return wait_for_job(meta["job_id"], timeout_sec=float(args.get("timeout_sec", 600)))
@@ -11213,6 +11883,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--workdir", help="Working directory (inside an authorized folder for task mode).")
     p_run.add_argument("--folder", action="append", default=[], help="Extra pre-authorized folder(s) to mount in task mode.")
     p_run.add_argument("--context-file", action="append", default=[], help="Reference file(s) to include or inline.")
+    p_run.add_argument(
+        "--skill",
+        dest="skills",
+        metavar="NAME",
+        action="append",
+        default=[],
+        help=(
+            "Repeatable skill name to package (`SKILL.md` + `references/*.md` from ~/.config/organon/skills/ "
+            "or ~/.agents/skills/) into `<job_dir>/context/skills/<name>/` (pure .md, size & secret guarded)."
+        ),
+    )
+    auto_ctx_grp = p_run.add_mutually_exclusive_group()
+    auto_ctx_grp.add_argument(
+        "--auto-context",
+        dest="auto_context",
+        action="store_true",
+        default=True,
+        help=(
+            "Auto-package AMH recall/BOOTSTRAP, live `git status --short` + `peer-bus roster`, "
+            "`skill://<name>` references, and stale-checked `_agent-context` mirror refresh into "
+            "`<job_dir>/context/` before writing `task.md` (default: on)."
+        ),
+    )
+    auto_ctx_grp.add_argument(
+        "--no-auto-context",
+        dest="auto_context",
+        action="store_false",
+        help="Disable automatic Layer 2A context packaging and `skill://` prompt scanning.",
+    )
     p_run.add_argument("--result-file", help="Explicit output result.md path.")
     p_run.add_argument("--direct", action="store_true", help="Allow direct edits to project files inside workdir (task mode).")
     p_run.add_argument("--allow-home", action="store_true", help="Explicitly permit mounting '~' if needed.")
@@ -11447,6 +12146,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 reuse_conversation=args.reuse_conversation,
                 max_concurrent=args.max_concurrent,
                 virtual_display=args.virtual_display,
+                auto_context=args.auto_context,
+                skills=args.skills,
             )
             if not args.wait:
                 _emit(meta)

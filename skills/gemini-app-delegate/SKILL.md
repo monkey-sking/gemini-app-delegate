@@ -151,7 +151,7 @@ gemini-app-delegate jobs
 - `gemini_app_accounts` — multi-account `list`, `quota`, `scan`, `init`, `set_tier`, and `config` (including `virtual_display_mode`)
 - `gemini_app_display` — manage a persistent background `CGVirtualDisplay` workspace (`action`: `"on"` | `"status"` | `"off"`, `width`, `height`, `name`) for zero-interruption Fullscreen Video dispatch
 - `gemini_app_switch_account` — safely switch active `Gemini.app` account (guarded by `in_flight.json` + UI Active-Task Safety Lock)
-- `gemini_app_delegate` — dispatch a background `task`, `ask`, or `deep-research` job (`mode`, `model`, `thinking`, `title`, `account`, `quota_threshold`, `force_switch`, `failover`, `auto_authorize_folder`, `reuse_conversation`, `max_concurrent`, `virtual_display`, `auto_confirm`, `plan_confirm_timeout`, `wait: false` by default)
+- `gemini_app_delegate` — dispatch a background `task`, `ask`, or `deep-research` job (`mode`, `model`, `thinking`, `title`, `account`, `quota_threshold`, `force_switch`, `failover`, `auto_authorize_folder`, `auto_context`, `skills`, `reuse_conversation`, `max_concurrent`, `virtual_display`, `auto_confirm`, `plan_confirm_timeout`, `wait: false` by default)
 - `gemini_app_status` / `gemini_app_wait` / `gemini_app_respond` (`action`: `continue` | `stop` | `allow` | `always_allow` | `deny` | `cancel` | `approve` | `confirm` | `skip`, or `button`, `wait`) / `gemini_app_read_result` / `gemini_app_jobs`
 
 ## 5. Field-Tested Dispatch & Recovery Practices

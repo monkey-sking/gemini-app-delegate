@@ -21,7 +21,12 @@
   - **切号重启租约（`switch.lease`）**：切号重启 `Gemini.app` 期间写入 35 秒租约并将窗口查找移入 `dispatch.lock` 内，并发进程会自动等待新 PID 就绪，彻底消除重启瞬间的 `GEMINI_WINDOW_NOT_FOUND` 竞态报错。
   - **跨进程在途任务账本（`in_flight.json`）**：跨会话实时登记已派发任务（检测到完成标记或超过 2 小时自动清理），与侧边栏 `"进行中"` / `stop_button` 联合判定，堵住任务刚提交、侧边栏尚未刷出 `"进行中"` 标签前被另一会话误切号重启的窗口期（`ACCOUNT_SWITCH_BLOCKED_BY_ACTIVE_TASK`）。
   - **一条命令完成多账号固化初始化（`accounts init --scan`）**：空闲时一键扫描所有已登录账号（新增左下角无徽标胶囊自动识别为 `free` / `vision_ocr_no_badge`），自动开启 `auto_switch: true` 并将已识别等级固化写入 `~/.config/gemini-app-delegate/accounts.json`，让多会话共享确定性等级表。
-  - **可选 `peer-bus` 协同广播**：当环境安装且工作区启用 `peer-bus` 时，切号、配额冷却与故障转移会自动发送 `[FYI|NO_REPLY]` 非阻塞通知。
+  - **可选 `peer-bus` 协同广播**：当环境安装且工作区启用 `peer-bus` 时，切号、配额冷却、故障转移与任务完工回流会自动发送 `[FYI|NO_REPLY]` 非阻塞通知。
+- **层 2 自动上下文与技能打包（`--auto-context` / `--no-auto-context` + `--skill <name>`）**：
+  - 任务模式写入 `task.md` 前，`--auto-context`（默认开启）会在 `.git/info/exclude` 忽略的 `<job_dir>/context/` 中自动打包：若 `~/.local/bin/sync-gemini-context.sh` 存在且 `~/dev/_agent-context/README.md` 超过 5 分钟未刷新则静默刷新（3s 超时 fail-open）；调用 `ai-memory-hub capture recall "<title + repo>" --limit 5` 并（当 `_agent-context` 未挂载时）附带 `~/.ai-memory/BOOTSTRAP.md` 写入 `context/amh-recall.md`（附正则密钥脱敏兜底）；采集只读 `git status --short` + `peer-bus roster` 写入 `context/workspace-live-state.md`，并在 `task.md` 顶部生成索引。
+  - 支持可重复 `--skill <name>` 及自动扫描 prompt 中的 `skill://<name>`，从 `~/.config/organon/skills/<name>/` 或 `~/.agents/skills/<name>/` 拷贝纯 `.md` 文件（`SKILL.md` + `references/*.md`）至 `<job_dir>/context/skills/<name>/`，带大小限制与 fail-closed 密钥守卫。
+- **层 3 完成幂等回流（`wait` / `read`）**：
+  - `wait` 或 `read` 首次检测到 `result.md` 完成标记时（通过 `synced_back: true` 保证幂等只跑一次），自动发送精简 `[FYI|NO_REPLY]` `peer-bus broadcast`，并解析可选 `<!-- AMH_DECISIONS_JSON [...] -->` 尾部块，经脱敏校验后通过 `ai-memory-hub record "<fact>" --source gemini --kind workflow|project --project <repo>` 自动持久化（fail-open，不阻塞返回）。
   - **全屏看视频 / 跨 Space 无打扰派发三层架构（`display on|off|status` + `--virtual-display off|auto|persistent`）**：
     1. **Layer 1 — 全图层独立弹窗扫描与并发异步 `NSMenu` 轮询**：通过 `cua-driver list_windows({"pid": pid})` 扫描全部图层（优先命中 `layer=101` `NSPopUpMenuWindowLevel` 独立菜单窗），并在后台线程发起异步 `AXPress` 的同时主线程高频并发轮询菜单项，无需苦等 AppKit `NSEventTrackingRunLoopMode` 的 `-25204` 阻塞返回（内置瞬时 `user_busy` 自动退避重试）。
     2. **Layer 2 — 父目录挂载匹配与历史增强零菜单线程复用（`--reuse-conversation <cid|auto>`）**：当 macOS WindowServer 在全屏视频 Space 彻底抑制后台 Space 实例化 `NSMenu`（`FOLDER_MENU_EMPTY`）时，自动从最近任务历史补全 `mounted_folders`，按“精确同目录 → 最窄已挂载父目录优先”匹配空闲线程并执行兄弟项目标题防串台校验，零菜单完成派发。
@@ -154,7 +159,7 @@ gemini-app-delegate jobs
 - `gemini_app_accounts` — 多账号 `list`、`quota`、`scan`、`init`、`set_tier` 与 `config`（含 `virtual_display_mode`）
 - `gemini_app_display` — 管理后台 `CGVirtualDisplay` 虚拟扩展屏（`action`: `"on"` | `"status"` | `"off"`、`width`、`height`、`name`），全屏看视频时保持 `Gemini.app` 拥有独立活跃 Space
 - `gemini_app_switch_account` — 安全切换 `Gemini.app` 当前登录账号（带 `in_flight.json` + UI 在途任务安全锁）
-- `gemini_app_delegate` — 后台派发 `task` / `ask` / `deep-research` 任务（支持 `title`、`account`、`auto_authorize_folder`、`reuse_conversation`、`max_concurrent`、`virtual_display`、`quota_threshold`、`force_switch`、`failover`、`mode`、`model`、`thinking`）
+- `gemini_app_delegate` — 后台派发 `task` / `ask` / `deep-research` 任务（支持 `title`、`account`、`auto_authorize_folder`、`auto_context`、`skills`、`reuse_conversation`、`max_concurrent`、`virtual_display`、`quota_threshold`、`force_switch`、`failover`、`mode`、`model`、`thinking`）
 - `gemini_app_status`、`gemini_app_wait`、`gemini_app_respond`（检测并零抢焦点响应 `needs_attention` 确认卡，如 10 万文件备份上限提示或权限/命令审批）、`gemini_app_read_result`、`gemini_app_jobs`
 
 ```json

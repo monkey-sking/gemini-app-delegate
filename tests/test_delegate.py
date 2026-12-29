@@ -7306,5 +7306,533 @@ class TestNeedsAttentionDetectionAndRespond(unittest.TestCase):
         m_rm.assert_called_once_with(77, session=gad.DEFAULT_AGENT_DISPLAY_SESSION)
 
 
+class TestLayer2AndLayer3AutoContextSkillsSyncBack(unittest.TestCase):
+    def test_layer2_auto_context_mirror_refresh_recall_redaction_and_git_exclude(self):
+        cua = gad.CuaClient(binary="/usr/bin/true")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td).resolve()
+            repo_dir = td_path / "sample-repo"
+            repo_dir.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
+            (repo_dir / "dirty.txt").write_text("untracked\n", encoding="utf-8")
+
+            mirror_dir = td_path / "_agent-context"
+            mirror_dir.mkdir()
+            mirror_readme = mirror_dir / "README.md"
+            mirror_readme.write_text("# Mirror\n", encoding="utf-8")
+            mirror_boot = mirror_dir / "BOOTSTRAP.md"
+            mirror_boot.write_text("# Mirror Bootstrap\n", encoding="utf-8")
+            # Force README mtime > 5 min old so refresh triggers
+            old_ts = time.time() - 400.0
+            os.utime(mirror_readme, (old_ts, old_ts))
+
+            sync_script = td_path / "sync-gemini-context.sh"
+            sync_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            sync_script.chmod(0o755)
+
+            amh_boot = td_path / "BOOTSTRAP.md"
+            amh_boot.write_text(
+                "Durable rule\nLeaked token sk-1234567890abcdefghijklmnop\n",
+                encoding="utf-8",
+            )
+
+            orig_attrs = (
+                gad.CACHE_DIR,
+                gad.JOBS_DIR,
+                gad.LOCK_FILE,
+                gad.IN_FLIGHT_FILE,
+                gad.ACCOUNTS_CONFIG_FILE,
+                gad.SYNC_GEMINI_CONTEXT_SCRIPT,
+                gad.AGENT_CONTEXT_DIR,
+                gad.AMH_BOOTSTRAP_FILE,
+            )
+            try:
+                gad.CACHE_DIR = td_path / "cache"
+                gad.JOBS_DIR = gad.CACHE_DIR / "jobs"
+                gad.LOCK_FILE = gad.CACHE_DIR / "dispatch.lock"
+                gad.IN_FLIGHT_FILE = gad.CACHE_DIR / "in_flight.json"
+                gad.ACCOUNTS_CONFIG_FILE = td_path / "config" / "accounts.json"
+                gad.SYNC_GEMINI_CONTEXT_SCRIPT = sync_script
+                gad.AGENT_CONTEXT_DIR = mirror_dir
+                gad.AMH_BOOTSTRAP_FILE = amh_boot
+
+                gad._write_cached_folders(
+                    [{"name": "sample-repo", "path": str(repo_dir), "resolved_path": str(repo_dir)}],
+                    account="acct@example.com",
+                )
+                gad.save_accounts_state(
+                    {"active_account": "acct@example.com", "accounts": {"acct@example.com": {"tier": "ultra"}}}
+                )
+
+                called_cmds = []
+                real_subproc_run = subprocess.run
+
+                def fake_subproc_run(cmd, **kwargs):
+                    called_cmds.append(list(cmd))
+                    cmd_str = " ".join(str(x) for x in cmd)
+                    if "rev-parse" in cmd:
+                        return real_subproc_run(cmd, **kwargs)
+                    if "sync-gemini-context.sh" in cmd_str:
+                        return mock.MagicMock(returncode=0, stdout="SYNC_OK\n", stderr="")
+                    if "capture" in cmd and "recall" in cmd:
+                        return mock.MagicMock(
+                            returncode=0,
+                            stdout="- [project] Keep lock scope tight ghp_abcdefghijklmnopqrstuvwxyz12\n",
+                            stderr="",
+                        )
+                    if "status" in cmd and "--short" in cmd:
+                        return mock.MagicMock(returncode=0, stdout="?? dirty.txt\n", stderr="")
+                    if "roster" in cmd:
+                        return mock.MagicMock(
+                            returncode=0,
+                            stdout="Peer Roster — 1 conversation:\n  - peer1 | WORKING | sample-repo | src/app.py\n",
+                            stderr="",
+                        )
+                    return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+                def fake_which(bin_name):
+                    if bin_name == "ai-memory-hub":
+                        return "/opt/homebrew/bin/ai-memory-hub"
+                    if bin_name == "peer-bus":
+                        return "/usr/local/bin/peer-bus"
+                    return None
+
+                fake_attempt = {
+                    "backend": "native_ax",
+                    "mounted_folders": [{"name": "sample-repo", "path": str(repo_dir), "resolved_path": str(repo_dir)}],
+                    "model_selection_info": {"selected_model": "carbon"},
+                    "window_title": "Gemini",
+                    "started": True,
+                    "conversation_id": "c_autoctx_1",
+                    "active_account": "acct@example.com",
+                }
+                with mock.patch.object(cua, "find_gemini_window", return_value=(11, 22, {"on_current_space": True})), \
+                     mock.patch("gemini_app_delegate.native_ax.session_focus_guard", return_value=contextlib.nullcontext()), \
+                     mock.patch("gemini_app_delegate.cli._attempt_single_account_ui_dispatch_unlocked", return_value=fake_attempt), \
+                     mock.patch("gemini_app_delegate.cli.shutil.which", side_effect=fake_which), \
+                     mock.patch("gemini_app_delegate.cli.subprocess.run", side_effect=fake_subproc_run):
+                    meta = gad.dispatch_task(
+                        cua,
+                        prompt="Audit concurrency boundaries",
+                        workdir=repo_dir,
+                        extra_folders=[],
+                        context_files=[],
+                        result_file=None,
+                        direct_edit=False,
+                        allow_home=False,
+                        caller="antigravity",
+                        mode="task",
+                        auto_context=True,
+                    )
+
+                self.assertTrue(meta["auto_context"])
+                ctx_dir = Path(meta["context_dir"])
+                self.assertTrue(ctx_dir.is_dir())
+                self.assertIn(".gemini-handoff", str(ctx_dir))
+                # Git hygiene: .git/info/exclude updated, .gitignore untouched
+                self.assertFalse((repo_dir / ".gitignore").exists())
+                excl = (repo_dir / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+                self.assertIn(".gemini-handoff/", excl)
+
+                # Refresh script + recall + git status + peer-bus roster all ran
+                self.assertTrue(any("sync-gemini-context.sh" in str(c[0]) for c in called_cmds))
+                self.assertTrue(any(c[:3] == ["/opt/homebrew/bin/ai-memory-hub", "capture", "recall"] for c in called_cmds))
+                self.assertTrue(any("roster" in c for c in called_cmds))
+
+                amh_text = (ctx_dir / "amh-recall.md").read_text(encoding="utf-8")
+                self.assertIn("Keep lock scope tight", amh_text)
+                self.assertIn("Durable rule", amh_text)
+                self.assertNotIn("ghp_abcdefghijklmnopqrstuvwxyz12", amh_text)
+                self.assertNotIn("sk-1234567890abcdefghijklmnop", amh_text)
+                self.assertIn("[REDACTED:", amh_text)
+
+                live_text = (ctx_dir / "workspace-live-state.md").read_text(encoding="utf-8")
+                self.assertIn("?? dirty.txt", live_text)
+                self.assertIn("peer1 | WORKING | sample-repo", live_text)
+
+                task_text = Path(meta["task_file"]).read_text(encoding="utf-8")
+                self.assertIn("workspace-live-state.md", task_text)
+                self.assertIn("amh-recall.md", task_text)
+
+                # When mirror is fresh and parent folder covers `_agent-context`, no refresh & BOOTSTRAP is referenced (not duplicated)
+                now_ts = time.time()
+                os.utime(mirror_readme, (now_ts, now_ts))
+                gad._write_cached_folders(
+                    [{"name": "parent", "path": str(td_path), "resolved_path": str(td_path)}],
+                    account="acct@example.com",
+                )
+                called_cmds.clear()
+                with mock.patch.object(cua, "find_gemini_window", return_value=(11, 22, {"on_current_space": True})), \
+                     mock.patch("gemini_app_delegate.native_ax.session_focus_guard", return_value=contextlib.nullcontext()), \
+                     mock.patch("gemini_app_delegate.cli._attempt_single_account_ui_dispatch_unlocked", return_value=fake_attempt), \
+                     mock.patch("gemini_app_delegate.cli.shutil.which", side_effect=fake_which), \
+                     mock.patch("gemini_app_delegate.cli.subprocess.run", side_effect=fake_subproc_run):
+                    meta_mounted = gad.dispatch_task(
+                        cua,
+                        prompt="Second check",
+                        workdir=repo_dir,
+                        extra_folders=[],
+                        context_files=[],
+                        result_file=None,
+                        direct_edit=False,
+                        allow_home=False,
+                        caller="antigravity",
+                        mode="task",
+                        auto_context=True,
+                    )
+                self.assertFalse(any("sync-gemini-context.sh" in str(c[0]) for c in called_cmds))
+                amh_mounted = (Path(meta_mounted["context_dir"]) / "amh-recall.md").read_text(encoding="utf-8")
+                self.assertIn("Mounted via shared `_agent-context`", amh_mounted)
+                self.assertNotIn("Durable rule", amh_mounted)
+
+                # `--no-auto-context` (`auto_context=False`) skips all Layer 2A files & commands
+                called_cmds.clear()
+                with mock.patch.object(cua, "find_gemini_window", return_value=(11, 22, {"on_current_space": True})), \
+                     mock.patch("gemini_app_delegate.native_ax.session_focus_guard", return_value=contextlib.nullcontext()), \
+                     mock.patch("gemini_app_delegate.cli._attempt_single_account_ui_dispatch_unlocked", return_value=fake_attempt), \
+                     mock.patch("gemini_app_delegate.cli.shutil.which", side_effect=fake_which), \
+                     mock.patch("gemini_app_delegate.cli.subprocess.run", side_effect=fake_subproc_run):
+                    meta_off = gad.dispatch_task(
+                        cua,
+                        prompt="No context check mentioning skill://ignored-skill",
+                        workdir=repo_dir,
+                        extra_folders=[],
+                        context_files=[],
+                        result_file=None,
+                        direct_edit=False,
+                        allow_home=False,
+                        caller="antigravity",
+                        mode="task",
+                        auto_context=False,
+                    )
+                self.assertFalse(meta_off["auto_context"])
+                self.assertNotIn("context_dir", meta_off)
+                self.assertFalse((Path(meta_off["job_dir"]) / "context").exists())
+                self.assertFalse(any("sync-gemini-context.sh" in str(c[0]) for c in called_cmds))
+                self.assertFalse(any("recall" in c for c in called_cmds))
+                self.assertFalse(any("roster" in c for c in called_cmds))
+                self.assertFalse(any("--short" in c for c in called_cmds))
+
+                # Fail-open on subprocess timeouts
+                os.utime(mirror_readme, (old_ts, old_ts))
+                with mock.patch.object(cua, "find_gemini_window", return_value=(11, 22, {"on_current_space": True})), \
+                     mock.patch("gemini_app_delegate.native_ax.session_focus_guard", return_value=contextlib.nullcontext()), \
+                     mock.patch("gemini_app_delegate.cli._attempt_single_account_ui_dispatch_unlocked", return_value=fake_attempt), \
+                     mock.patch("gemini_app_delegate.cli.shutil.which", side_effect=fake_which), \
+                     mock.patch(
+                         "gemini_app_delegate.cli.subprocess.run",
+                         side_effect=subprocess.TimeoutExpired(cmd="timeout", timeout=2.0),
+                     ):
+                    meta_to = gad.dispatch_task(
+                        cua,
+                        prompt="Timeout resilience",
+                        workdir=repo_dir,
+                        extra_folders=[],
+                        context_files=[],
+                        result_file=None,
+                        direct_edit=False,
+                        allow_home=False,
+                        caller="antigravity",
+                        mode="task",
+                        auto_context=True,
+                    )
+                self.assertTrue(Path(meta_to["context_dir"]).is_dir())
+            finally:
+                (
+                    gad.CACHE_DIR,
+                    gad.JOBS_DIR,
+                    gad.LOCK_FILE,
+                    gad.IN_FLIGHT_FILE,
+                    gad.ACCOUNTS_CONFIG_FILE,
+                    gad.SYNC_GEMINI_CONTEXT_SCRIPT,
+                    gad.AGENT_CONTEXT_DIR,
+                    gad.AMH_BOOTSTRAP_FILE,
+                ) = orig_attrs
+
+    def test_layer2_skill_packaging_prompt_scan_and_fail_closed_guards(self):
+        cua = gad.CuaClient(binary="/usr/bin/true")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td).resolve()
+            repo_dir = td_path / "repo"
+            repo_dir.mkdir()
+            orgn_skills = td_path / "organon_skills"
+            agents_skills = td_path / "agents_skills"
+            (orgn_skills / "ui-craft" / "references").mkdir(parents=True)
+            (orgn_skills / "ui-craft" / "SKILL.md").write_text("# UI Craft\nUse porcelain tokens.\n", encoding="utf-8")
+            (orgn_skills / "ui-craft" / "references" / "checklist.md").write_text("# Checklist\n- Contrast\n", encoding="utf-8")
+            (orgn_skills / "ui-craft" / "references" / "helper.py").write_text("print('ignore non-md')\n", encoding="utf-8")
+
+            (agents_skills / "scanned-skill").mkdir(parents=True)
+            (agents_skills / "scanned-skill" / "SKILL.md").write_text("# Scanned Skill\n", encoding="utf-8")
+
+            (orgn_skills / "secret-skill").mkdir(parents=True)
+            (orgn_skills / "secret-skill" / "SKILL.md").write_text(
+                "# Bad\n-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----\n",
+                encoding="utf-8",
+            )
+
+            (orgn_skills / "huge-skill").mkdir(parents=True)
+            (orgn_skills / "huge-skill" / "SKILL.md").write_text("x" * (gad.SKILL_MAX_FILE_BYTES + 10), encoding="utf-8")
+
+            orig_attrs = (
+                gad.CACHE_DIR,
+                gad.JOBS_DIR,
+                gad.LOCK_FILE,
+                gad.IN_FLIGHT_FILE,
+                gad.ACCOUNTS_CONFIG_FILE,
+                gad.ORGANON_SKILLS_DIR,
+                gad.AGENTS_SKILLS_DIR,
+            )
+            try:
+                gad.CACHE_DIR = td_path / "cache"
+                gad.JOBS_DIR = gad.CACHE_DIR / "jobs"
+                gad.LOCK_FILE = gad.CACHE_DIR / "dispatch.lock"
+                gad.IN_FLIGHT_FILE = gad.CACHE_DIR / "in_flight.json"
+                gad.ACCOUNTS_CONFIG_FILE = td_path / "config" / "accounts.json"
+                gad.ORGANON_SKILLS_DIR = orgn_skills
+                gad.AGENTS_SKILLS_DIR = agents_skills
+
+                gad._write_cached_folders(
+                    [{"name": "repo", "path": str(repo_dir), "resolved_path": str(repo_dir)}],
+                    account="acct@example.com",
+                )
+                gad.save_accounts_state(
+                    {"active_account": "acct@example.com", "accounts": {"acct@example.com": {"tier": "ultra"}}}
+                )
+
+                fake_attempt = {
+                    "backend": "native_ax",
+                    "mounted_folders": [{"name": "repo", "path": str(repo_dir), "resolved_path": str(repo_dir)}],
+                    "model_selection_info": {"selected_model": "carbon"},
+                    "window_title": "Gemini",
+                    "started": True,
+                    "conversation_id": "c_skill_1",
+                    "active_account": "acct@example.com",
+                }
+                with mock.patch.object(cua, "find_gemini_window", return_value=(11, 22, {"on_current_space": True})), \
+                     mock.patch("gemini_app_delegate.native_ax.session_focus_guard", return_value=contextlib.nullcontext()), \
+                     mock.patch("gemini_app_delegate.cli._attempt_single_account_ui_dispatch_unlocked", return_value=fake_attempt), \
+                     mock.patch("gemini_app_delegate.cli._collect_auto_context_snapshots", return_value={"amh_recall_md": "", "workspace_live_state_md": ""}), \
+                     mock.patch("gemini_app_delegate.cli._maybe_refresh_agent_context_mirror"):
+                    meta = gad.dispatch_task(
+                        cua,
+                        prompt="Apply skill://scanned-skill and ignore skill://nonexistent-prose-ref.",
+                        workdir=repo_dir,
+                        extra_folders=[],
+                        context_files=[],
+                        result_file=None,
+                        direct_edit=False,
+                        allow_home=False,
+                        caller="antigravity",
+                        mode="task",
+                        auto_context=True,
+                        skills=["ui-craft"],
+                    )
+
+                self.assertEqual(meta["packaged_skills"], ["ui-craft", "scanned-skill"])
+                sk_root = Path(meta["context_dir"]) / "skills"
+                self.assertTrue((sk_root / "ui-craft" / "SKILL.md").is_file())
+                self.assertTrue((sk_root / "ui-craft" / "references" / "checklist.md").is_file())
+                # Non-.md files MUST NOT be copied
+                self.assertFalse((sk_root / "ui-craft" / "references" / "helper.py").exists())
+                self.assertTrue((sk_root / "scanned-skill" / "SKILL.md").is_file())
+
+                task_md = Path(meta["task_file"]).read_text(encoding="utf-8")
+                self.assertIn("ui-craft/SKILL.md", task_md)
+                self.assertIn("ui-craft/references/checklist.md", task_md)
+                self.assertIn("scanned-skill/SKILL.md", task_md)
+
+                # Fail-closed on secret in skill
+                with self.assertRaises(gad.DelegateError) as ctx_sec:
+                    gad.dispatch_task(
+                        cua,
+                        prompt="Run",
+                        workdir=repo_dir,
+                        extra_folders=[],
+                        context_files=[],
+                        result_file=None,
+                        direct_edit=False,
+                        allow_home=False,
+                        caller="antigravity",
+                        mode="task",
+                        skills=["secret-skill"],
+                    )
+                self.assertEqual(ctx_sec.exception.code, "SKILL_SECRET_DETECTED")
+
+                # Fail-closed on oversized skill
+                with self.assertRaises(gad.DelegateError) as ctx_sz:
+                    gad.dispatch_task(
+                        cua,
+                        prompt="Run",
+                        workdir=repo_dir,
+                        extra_folders=[],
+                        context_files=[],
+                        result_file=None,
+                        direct_edit=False,
+                        allow_home=False,
+                        caller="antigravity",
+                        mode="task",
+                        skills=["huge-skill"],
+                    )
+                self.assertEqual(ctx_sz.exception.code, "SKILL_SIZE_LIMIT_EXCEEDED")
+
+                # Fail-closed on missing explicit skill & invalid path traversal name
+                with self.assertRaises(gad.DelegateError) as ctx_miss:
+                    gad.resolve_skill_payloads(["does-not-exist"], "hi")
+                self.assertEqual(ctx_miss.exception.code, "SKILL_NOT_FOUND")
+                with self.assertRaises(gad.DelegateError) as ctx_inv:
+                    gad.resolve_skill_payloads(["../escape"], "hi")
+                self.assertEqual(ctx_inv.exception.code, "INVALID_SKILL_NAME")
+            finally:
+                (
+                    gad.CACHE_DIR,
+                    gad.JOBS_DIR,
+                    gad.LOCK_FILE,
+                    gad.IN_FLIGHT_FILE,
+                    gad.ACCOUNTS_CONFIG_FILE,
+                    gad.ORGANON_SKILLS_DIR,
+                    gad.AGENTS_SKILLS_DIR,
+                ) = orig_attrs
+
+    def test_layer3_idempotent_sync_back_and_cli_mcp_wiring(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td).resolve()
+            repo_dir = td_path / "LifeOS"
+            repo_dir.mkdir()
+            orig_attrs = (gad.CACHE_DIR, gad.JOBS_DIR, gad.LOCK_FILE, gad.IN_FLIGHT_FILE)
+            try:
+                gad.CACHE_DIR = td_path / "cache"
+                gad.JOBS_DIR = gad.CACHE_DIR / "jobs"
+                gad.LOCK_FILE = gad.CACHE_DIR / "dispatch.lock"
+                gad.IN_FLIGHT_FILE = gad.CACHE_DIR / "in_flight.json"
+
+                # 1. `wait_for_job` triggers sync-back once; subsequent `read_job_result` is idempotent
+                jid1 = "gem-20261229-090001-sync01"
+                res1 = td_path / "result1.md"
+                decisions = [
+                    {"fact": "Use porcelain tokens in Settings", "kind": "project", "project": "LifeOS"},
+                    {"fact": "Always run smoke build", "kind": "workflow"},
+                    {"fact": "Do NOT leak Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig", "kind": "project"},
+                ]
+                res1.write_text(
+                    "# Done\n\nAll good.\n\n"
+                    f"<!-- AMH_DECISIONS_JSON {json.dumps(decisions, ensure_ascii=False)} -->\n\n"
+                    f"{gad.make_sentinel(jid1)}\n",
+                    encoding="utf-8",
+                )
+                gad.save_job(
+                    {
+                        "job_id": jid1,
+                        "title": "[LifeOS] Settings polish",
+                        "mode": "task",
+                        "status": "running",
+                        "caller": "antigravity",
+                        "workdir": str(repo_dir),
+                        "task_file": str(td_path / "task1.md"),
+                        "result_file": str(res1),
+                        "created_ts": time.time(),
+                        "sentinel": gad.make_sentinel(jid1),
+                    }
+                )
+
+                recorded_calls = []
+
+                def fake_run(cmd, **kwargs):
+                    recorded_calls.append(list(cmd))
+                    return mock.MagicMock(returncode=0, stdout="ok\n", stderr="")
+
+                def fake_which(name):
+                    if name == "peer-bus":
+                        return "/usr/local/bin/peer-bus"
+                    if name == "ai-memory-hub":
+                        return "/opt/homebrew/bin/ai-memory-hub"
+                    return None
+
+                with mock.patch.dict(os.environ, {"GEMINI_DELEGATE_PEER_BUS_SYNC": "1"}), \
+                     mock.patch("gemini_app_delegate.cli.shutil.which", side_effect=fake_which), \
+                     mock.patch("gemini_app_delegate.cli.subprocess.run", side_effect=fake_run):
+                    wait_out = gad.wait_for_job(jid1, timeout_sec=5.0, poll_interval=0.05)
+                    read_out = gad.read_job_result(jid1)
+
+                self.assertEqual(wait_out["status"], "completed")
+                self.assertTrue(wait_out["synced_back"])
+                self.assertTrue(read_out["synced_back"])
+                meta_after = gad.load_job(jid1)
+                self.assertTrue(meta_after["synced_back"])
+                self.assertEqual(meta_after["sync_back"]["amh_decisions_found"], 3)
+                self.assertEqual(meta_after["sync_back"]["amh_recorded"], 2)
+                self.assertEqual(meta_after["sync_back"]["amh_skipped_secrets"], 1)
+
+                # Exactly 1 peer-bus broadcast + 2 ai-memory-hub record calls (none repeated on read!)
+                pb_calls = [c for c in recorded_calls if c[0] == "/usr/local/bin/peer-bus"]
+                amh_calls = [c for c in recorded_calls if c[0] == "/opt/homebrew/bin/ai-memory-hub"]
+                self.assertEqual(len(pb_calls), 1)
+                self.assertIn("[FYI|NO_REPLY]", pb_calls[0][2])
+                self.assertEqual(len(amh_calls), 2)
+                self.assertEqual(amh_calls[0][1:], ["record", "Use porcelain tokens in Settings", "--source", "gemini", "--kind", "project", "--project", "LifeOS"])
+                self.assertEqual(amh_calls[1][1:], ["record", "Always run smoke build", "--source", "gemini", "--kind", "workflow", "--project", "LifeOS"])
+
+                # 2. Direct `read_job_result` without prior `wait_for_job` triggers sync-back once even if JSON is malformed
+                jid2 = "gem-20261229-090002-sync02"
+                res2 = td_path / "result2.md"
+                res2.write_text(
+                    "# Report\n\n<!-- AMH_DECISIONS_JSON {bad json -->\n" + gad.make_sentinel(jid2) + "\n",
+                    encoding="utf-8",
+                )
+                gad.save_job(
+                    {
+                        "job_id": jid2,
+                        "title": "[LifeOS] Malformed block test",
+                        "mode": "task",
+                        "status": "running",
+                        "caller": "antigravity",
+                        "workdir": str(repo_dir),
+                        "task_file": str(td_path / "task2.md"),
+                        "result_file": str(res2),
+                        "created_ts": time.time(),
+                        "sentinel": gad.make_sentinel(jid2),
+                    }
+                )
+                recorded_calls.clear()
+                with mock.patch.dict(os.environ, {"GEMINI_DELEGATE_PEER_BUS_SYNC": "1"}), \
+                     mock.patch("gemini_app_delegate.cli.shutil.which", side_effect=fake_which), \
+                     mock.patch("gemini_app_delegate.cli.subprocess.run", side_effect=fake_run):
+                    r2_first = gad.read_job_result(jid2)
+                    r2_second = gad.read_job_result(jid2)
+
+                self.assertTrue(r2_first["synced_back"])
+                self.assertTrue(r2_second["synced_back"])
+                self.assertEqual(len(recorded_calls), 1)  # Only 1 peer-bus broadcast, 0 crash on malformed JSON
+                self.assertIn("json_decode_error", gad.load_job(jid2)["sync_back"]["amh_parse_error"])
+
+                # 3. CLI `--auto-context`, `--no-auto-context`, `--skill` and MCP `auto_context`, `skills` wiring
+                parser = gad.build_parser()
+                args_def = parser.parse_args(["run", "--prompt", "Hi"])
+                self.assertTrue(args_def.auto_context)
+                self.assertEqual(args_def.skills, [])
+
+                args_custom = parser.parse_args(
+                    ["run", "--no-auto-context", "--skill", "a", "--skill", "b", "--prompt", "Hi"]
+                )
+                self.assertFalse(args_custom.auto_context)
+                self.assertEqual(args_custom.skills, ["a", "b"])
+
+                del_tool = next(t for t in gad.MCP_TOOLS if t["name"] == "gemini_app_delegate")
+                self.assertIn("auto_context", del_tool["inputSchema"]["properties"])
+                self.assertIn("skills", del_tool["inputSchema"]["properties"])
+
+                fake_cua = gad.CuaClient(binary="/usr/bin/true")
+                with mock.patch("gemini_app_delegate.cli.CuaClient", return_value=fake_cua), \
+                     mock.patch("gemini_app_delegate.cli.dispatch_task", return_value={"job_id": "j_mcp"}) as m_disp:
+                    gad._handle_mcp_tool(
+                        "gemini_app_delegate",
+                        {"prompt": "Test", "auto_context": False, "skills": ["ui-craft"]},
+                    )
+                self.assertFalse(m_disp.call_args.kwargs["auto_context"])
+                self.assertEqual(m_disp.call_args.kwargs["skills"], ["ui-craft"])
+            finally:
+                gad.CACHE_DIR, gad.JOBS_DIR, gad.LOCK_FILE, gad.IN_FLIGHT_FILE = orig_attrs
+
+
 if __name__ == "__main__":
     unittest.main()
