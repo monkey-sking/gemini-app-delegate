@@ -134,9 +134,10 @@ gemini-app-delegate run \
   --prompt "系统对比 2026 年主流本地优先 CRDT 同步引擎的架构取舍，附一手参考链接" \
   --no-wait
 
-# 4. 查询状态 / 等待完成 / 读取结果（自动剔除结尾完成标记，不污染剪贴板）
-gemini-app-delegate status <job_id>
+# 4. 查询状态 / 等待完成（遇到“需要注意”确认卡立即返回退出码 3）/ 响应确认卡 / 读取结果
+gemini-app-delegate status <job_id> --check-ui
 gemini-app-delegate wait <job_id> --timeout 900
+gemini-app-delegate respond <job_id> --action continue --wait   # 或 --action stop / --button "<按钮文案>"
 gemini-app-delegate read <job_id>
 gemini-app-delegate jobs
 ```
@@ -145,7 +146,7 @@ gemini-app-delegate jobs
 
 ## 接入 MCP（Claude Code / Codex / Antigravity / Cursor）
 
-`gemini-app-delegate --mcp` 暴露 **12 个 MCP 工具**：
+`gemini-app-delegate --mcp` 暴露 **13 个 MCP 工具**：
 - `gemini_app_doctor` — 检查 `cua-driver`、`Gemini.app` 窗口、原生 AX 极速通道、账号状态、虚拟屏策略及目录缓存
 - `gemini_app_folders` — 查看已预授权关联文件夹并测试 `workdir` 最小权限匹配
 - `gemini_app_add_folder` — 通过纯 AX `NSOpenPanel` 自动在 `Gemini.app` 中添加关联文件夹（`path`、`allow_home`、`account`）
@@ -154,7 +155,7 @@ gemini-app-delegate jobs
 - `gemini_app_display` — 管理后台 `CGVirtualDisplay` 虚拟扩展屏（`action`: `"on"` | `"status"` | `"off"`、`width`、`height`、`name`），全屏看视频时保持 `Gemini.app` 拥有独立活跃 Space
 - `gemini_app_switch_account` — 安全切换 `Gemini.app` 当前登录账号（带 `in_flight.json` + UI 在途任务安全锁）
 - `gemini_app_delegate` — 后台派发 `task` / `ask` / `deep-research` 任务（支持 `title`、`account`、`auto_authorize_folder`、`reuse_conversation`、`max_concurrent`、`virtual_display`、`quota_threshold`、`force_switch`、`failover`、`mode`、`model`、`thinking`）
-- `gemini_app_status`、`gemini_app_wait`、`gemini_app_read_result`、`gemini_app_jobs`
+- `gemini_app_status`、`gemini_app_wait`、`gemini_app_respond`（检测并零抢焦点响应 `needs_attention` 确认卡，如 10 万文件备份上限提示或权限/命令审批）、`gemini_app_read_result`、`gemini_app_jobs`
 
 ```json
 {

@@ -92,6 +92,18 @@ DEFAULT_AGENT_DISPLAY_NAME = "Gemini Agent Display"
 AGENT_DISPLAY_KEEPALIVE_INTERVAL_SEC = 180.0
 VALID_VIRTUAL_DISPLAY_MODES = ("off", "auto", "persistent")
 DEFAULT_VIRTUAL_DISPLAY_MODE = "off"
+EXIT_NEEDS_ATTENTION = 3
+VALID_RESPOND_ACTIONS = (
+    "continue",
+    "stop",
+    "allow",
+    "always_allow",
+    "deny",
+    "cancel",
+    "approve",
+    "confirm",
+    "skip",
+)
 INLINE_CONTEXT_BUDGET_CHARS = 48_000
 GEMINI_APP_BUNDLE = Path("/Applications/Gemini.app")
 GEMINI_APP_BUNDLE_ID = "com.google.GeminiMacOS"
@@ -2937,6 +2949,31 @@ def _map_native_runtime_error(exc: RuntimeError, *, requested_model: Optional[st
             code="CONVERSATION_BUSY",
             details={"conversation_id": cid},
         )
+    if raw.startswith("CONVERSATION_NEEDS_ATTENTION:"):
+        cid = raw.split(":", 1)[1]
+        return DelegateError(
+            f"Conversation '{cid}' is currently paused waiting for user/agent attention. "
+            "Handle it with `gemini-app-delegate respond <job_id> --action continue|stop` before reusing it.",
+            code="CONVERSATION_NEEDS_ATTENTION",
+            details={"conversation_id": cid},
+        )
+    if raw.startswith("ATTENTION_BUTTON_NOT_FOUND:"):
+        parts = raw.split(":", 2)
+        req_btn = parts[1] if len(parts) > 1 else ""
+        avail = parts[2] if len(parts) > 2 else ""
+        return DelegateError(
+            f"Could not find an enabled attention prompt button matching '{req_btn}' "
+            f"(available: {avail or 'none'}).",
+            code="ATTENTION_BUTTON_NOT_FOUND",
+            details={"requested": req_btn, "available": avail},
+        )
+    if raw.startswith("ATTENTION_BUTTON_CLICK_FAILED:"):
+        rc = raw.split(":", 1)[1]
+        return DelegateError(
+            f"Failed to press attention prompt button via AXPress (rc={rc}).",
+            code="ATTENTION_BUTTON_CLICK_FAILED",
+            details={"ax_error": rc},
+        )
     if raw.startswith("REUSE_FOLDER_NOT_MOUNTED:"):
         cid = raw.split(":", 1)[1]
         return DelegateError(
@@ -3215,7 +3252,9 @@ def _cua_list_sidebar_conversations(elements: Sequence[Dict[str, Any]]) -> List[
                 "identifier": eid,
                 "description": text,
                 "selected": bool(el.get("selected")),
-                "in_progress": any(sfx in text for sfx in native_ax.IN_PROGRESS_SUFFIXES),
+                "in_progress": native_ax.text_has_in_progress(text),
+                "ready": native_ax.text_has_ready(text),
+                "needs_attention": native_ax.text_has_needs_attention(text),
                 "element_token": el.get("element_token"),
             }
         )
@@ -3372,7 +3411,7 @@ def _find_reuse_candidates(
     idle_by_id: Dict[str, Dict[str, Any]] = {}
     for r in sidebar_rows:
         cid = native_ax.normalize_conversation_id(str(r.get("conversation_id") or ""))
-        if cid and not r.get("in_progress"):
+        if cid and not r.get("in_progress") and not r.get("needs_attention"):
             idle_by_id[cid] = dict(r)
     if not idle_by_id:
         return []
@@ -3542,6 +3581,13 @@ def _cua_verify_and_select_reused_conversation(
             code="CONVERSATION_BUSY",
             details={"conversation_id": conv_id, "description": row.get("description")},
         )
+    if row.get("needs_attention"):
+        raise DelegateError(
+            f"Conversation '{conv_id}' is currently paused waiting for user/agent attention. "
+            "Handle it with `gemini-app-delegate respond <job_id> --action continue|stop` before reusing it.",
+            code="CONVERSATION_NEEDS_ATTENTION",
+            details={"conversation_id": conv_id, "description": row.get("description")},
+        )
 
     win_el_pre = find_element(els, roles=("AXWindow",))
     prev_title = str((win_el_pre or {}).get("title") or (win_el_pre or {}).get("label") or "")
@@ -3700,9 +3746,10 @@ def _cua_inspect_active_tasks(cua: CuaClient, pid: int, window_id: int) -> Dict[
                 "conversation_id": r["conversation_id"],
                 "description": r["description"],
                 "selected": r["selected"],
+                "needs_attention": bool(r.get("needs_attention")),
             }
             for r in rows
-            if r.get("in_progress")
+            if r.get("in_progress") or r.get("needs_attention")
         ]
         return {
             "has_active_task": bool(has_stop or active_convs),
@@ -6752,6 +6799,7 @@ def _cua_inspect_and_sync_thread(
         open_btns = find_all_elements(els, roles=("AXButton",), ids=ARTIFACT_OPEN_IDS, labels=ARTIFACT_OPEN_LABELS)
         copy_count = len(copy_btns)
         has_open_canvas = bool(open_btns)
+        sb_needs_att = bool(sidebar_row and sidebar_row.get("needs_attention"))
         is_generating = bool(has_stop or sb_in_prog or phase is not None)
 
         # Priority 1: `is_generating` ALWAYS takes precedence (never click persistent `开始研究` while generating!)
@@ -6770,6 +6818,19 @@ def _cua_inspect_and_sync_thread(
             if inferred_confirmed:
                 payload["inferred_plan_confirmed"] = True
             return _attach_cid(payload)
+
+        cua_att_prompt = _cua_inspect_attention_prompt(els, sidebar_row=sidebar_row)
+        if sb_needs_att or cua_att_prompt is not None:
+            return _attach_cid(
+                {
+                    "action": "needs_attention",
+                    "is_generating": False,
+                    "attention_prompt": cua_att_prompt,
+                    "ui_hint": (
+                        f"needs_attention: {(cua_att_prompt or {}).get('title') or 'Action required'}"
+                    ),
+                }
+            )
 
         ta_preview = _cua_read_non_composer_textareas(els)
         report_ready = (
@@ -7182,6 +7243,19 @@ def _sync_single_ui_step(
                                     if inferred_confirmed:
                                         gen_payload["inferred_plan_confirmed"] = True
                                     return _with_cid(gen_payload)
+
+                                if prog.get("needs_attention") or prog.get("sidebar_needs_attention"):
+                                    att_p = prog.get("attention_prompt")
+                                    return _with_cid(
+                                        {
+                                            "action": "needs_attention",
+                                            "is_generating": False,
+                                            "attention_prompt": att_p,
+                                            "ui_hint": (
+                                                f"needs_attention: {(att_p or {}).get('title') or 'Action required'}"
+                                            ),
+                                        }
+                                    )
 
                                 copy_count = int(prog.get("copy_button_count", 1 if prog.get("has_copy_button") else 0))
                                 has_open_canvas = bool(prog.get("has_open_canvas", False))
@@ -8917,6 +8991,392 @@ def _write_extracted_result_and_complete(
     return result_path, size, preview
 
 
+def _cua_inspect_attention_prompt(
+    elements: Sequence[Dict[str, Any]],
+    *,
+    sidebar_row: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """CUA-driver mirror of `NativeGeminiSession.inspect_attention_prompt(...)`."""
+    sb_desc = str(sidebar_row.get("description") or "") if sidebar_row else ""
+    sb_needs_att = bool(sidebar_row and (sidebar_row.get("needs_attention") or native_ax.text_has_needs_attention(sb_desc)))
+
+    buttons: List[Dict[str, Any]] = []
+    texts: List[Dict[str, Any]] = []
+    links: List[Dict[str, Any]] = []
+    known_phrases = (
+        native_ax._ATTENTION_BACKUP_PHRASES
+        + native_ax._ATTENTION_NETWORK_PHRASES
+        + native_ax._ATTENTION_COMMAND_PHRASES
+        + native_ax._ATTENTION_PERMISSION_PHRASES
+    )
+    for el in elements or ():
+        role = str(el.get("role") or "")
+        eid, lbl, desc, title = _el_texts(el)
+        val = str(el.get("value") or "").strip()
+        if role == "AXButton":
+            if el.get("enabled") is False:
+                continue
+            disp_lbl = desc or lbl or title
+            if native_ax.is_attention_action_button(disp_lbl, eid, allow_non_tab_stop=sb_needs_att):
+                buttons.append(
+                    {
+                        "identifier": eid,
+                        "label": disp_lbl or native_ax._strip_tab_stop_prefix(eid),
+                        "enabled": True,
+                        "element_token": el.get("element_token"),
+                    }
+                )
+        elif role == "AXLink":
+            if eid.startswith("gemini://"):
+                links.append({"role": role, "identifier": eid, "description": desc or lbl or title})
+        elif role in ("AXGroup", "AXStaticText"):
+            blob_low = f"{desc}\n{val}\n{lbl}\n{title}".lower()
+            if any(p in blob_low for p in known_phrases):
+                if role == "AXGroup":
+                    texts.append({"role": role, "description": desc or lbl or title})
+                else:
+                    texts.append({"role": role, "value": val, "description": desc or lbl or title})
+
+    return native_ax.parse_attention_prompt_snapshot(buttons, texts, links, sidebar_row=sidebar_row)
+
+
+def _build_attention_guidance(job_id: str, prompt: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    p = prompt if isinstance(prompt, dict) else {}
+    kind = str(p.get("kind") or "action_required")
+    avail_actions = [str(a) for a in (p.get("available_actions") or ()) if a]
+    buttons = [b for b in (p.get("buttons") or ()) if isinstance(b, dict)]
+
+    suggested: List[str] = []
+    if kind == "backup_limit":
+        guidance = (
+            "Gemini.app paused because the mounted Connected Folder exceeded its 100,000-file backup limit. "
+            "As the initiating conversation, decide whether to: "
+            "(1) continue without Gemini backup (safe if files are tracked in git) via "
+            f"`gemini-app-delegate respond {job_id} --action continue --wait`, or "
+            f"(2) stop via `gemini-app-delegate respond {job_id} --action stop`, authorize a narrower subfolder "
+            "with `gemini-app-delegate folders add <smaller-workdir>`, and re-dispatch."
+        )
+        suggested = [
+            f"gemini-app-delegate respond {job_id} --action continue --wait",
+            f"gemini-app-delegate respond {job_id} --action stop",
+        ]
+    else:
+        guidance = (
+            "Gemini.app paused and requested approval/confirmation before continuing this task. "
+            "Inspect `attention_prompt.title`, `attention_prompt.message`, and `attention_prompt.buttons`: "
+            "if the requested action is safe and within scope, call `gemini-app-delegate respond <job_id> --action <action> --wait` "
+            "(or `--button <label>` / MCP `gemini_app_respond`); for sensitive or destructive actions, ask the user first."
+        )
+        for act in avail_actions:
+            suffix = " --wait" if act in native_ax.ATTENTION_POSITIVE_ACTIONS else ""
+            cmd = f"gemini-app-delegate respond {job_id} --action {act}{suffix}"
+            if cmd not in suggested:
+                suggested.append(cmd)
+        if not suggested:
+            for b in buttons[:3]:
+                blbl = str(b.get("label") or "").strip()
+                if blbl:
+                    suggested.append(f'gemini-app-delegate respond {job_id} --button "{blbl}"')
+        if not suggested:
+            suggested = [
+                f"gemini-app-delegate status {job_id} --check-ui",
+                f"gemini-app-delegate respond {job_id} --action continue --wait",
+                f"gemini-app-delegate respond {job_id} --action stop",
+            ]
+    return {"guidance": guidance, "suggested_commands": suggested}
+
+
+def _inspect_job_attention_details(
+    meta: Dict[str, Any],
+    *,
+    respect_foreground_user: bool = True,
+    only_if_needs_attention: bool = True,
+) -> Dict[str, Any]:
+    """
+    Acquire `dispatch_lock` briefly to inspect whether `meta['conversation_id']` is paused on
+    `needs_attention` (`需要注意` / `Needs attention` / inline confirmation card), and when possible
+    (background Gemini or already selected) extract the full `attention_prompt` (`title`, `message`,
+    `buttons`) before restoring the previous conversation & sidebar.
+    """
+    conv_id = meta.get("conversation_id")
+    norm_cid = native_ax.normalize_conversation_id(str(conv_id)) if conv_id else None
+    if not norm_cid:
+        return {"needs_attention": False, "attention_prompt": None, "ui_hint": None}
+
+    cua = CuaClient()
+    try:
+        with dispatch_lock(timeout_sec=5.0):
+            pid, window_id, win_info = _find_gemini_window_waiting_lease(cua, timeout_sec=5.0)
+            with native_ax.session_focus_guard(pid):
+                if _can_use_native_ax(win_info):
+                    try:
+                        with _open_native_session(pid, window_id) as nax:
+                            gemini_frontmost = bool(nax.ax.is_pid_frontmost(pid))
+                            we_opened_sb = False
+                            prev_selected_cid: Optional[str] = None
+                            switched = False
+                            try:
+                                sb_open = nax.is_sidebar_open_readonly()
+                                if not sb_open:
+                                    if respect_foreground_user and gemini_frontmost:
+                                        return {
+                                            "needs_attention": False,
+                                            "attention_prompt": None,
+                                            "deferred_user_active": True,
+                                            "ui_hint": "deferred_user_active: sidebar collapsed while user is active in Gemini.app",
+                                        }
+                                    we_opened_sb = nax.ensure_sidebar_open()
+
+                                rows = nax.list_sidebar_conversations()
+                                prev_sel = next((r for r in rows if r.get("selected")), None)
+                                if prev_sel:
+                                    prev_selected_cid = str(prev_sel.get("conversation_id") or "") or None
+                                target_row = next((r for r in rows if r.get("conversation_id") == norm_cid), None)
+                                if not target_row:
+                                    return {"needs_attention": False, "attention_prompt": None, "ui_hint": None}
+
+                                is_selected = bool(target_row.get("selected"))
+                                sb_needs_att = bool(target_row.get("needs_attention"))
+                                sb_in_prog = bool(target_row.get("in_progress"))
+                                sb_ready = bool(target_row.get("ready"))
+
+                                if only_if_needs_attention and not sb_needs_att and not is_selected:
+                                    hint = (
+                                        "in_progress"
+                                        if sb_in_prog
+                                        else ("ready" if sb_ready else str(target_row.get("description") or ""))
+                                    )
+                                    return {
+                                        "needs_attention": False,
+                                        "attention_prompt": None,
+                                        "sidebar_row": target_row,
+                                        "ui_hint": hint or None,
+                                    }
+
+                                if not is_selected:
+                                    if respect_foreground_user and gemini_frontmost:
+                                        fallback_prompt = native_ax.parse_attention_prompt_snapshot(
+                                            [], [], [], sidebar_row=target_row
+                                        )
+                                        return {
+                                            "needs_attention": sb_needs_att,
+                                            "attention_prompt": fallback_prompt,
+                                            "sidebar_row": target_row,
+                                            "deferred_user_active": True,
+                                            "ui_hint": (
+                                                f"needs_attention: {target_row.get('description') or norm_cid} "
+                                                "(user active in another Gemini.app conversation)"
+                                                if sb_needs_att
+                                                else None
+                                            ),
+                                        }
+                                    _, sel_row, extra_sb = nax.select_conversation(norm_cid)
+                                    we_opened_sb = we_opened_sb or extra_sb
+                                    if sel_row:
+                                        target_row = sel_row
+                                        switched = bool(
+                                            sel_row.get("_switched")
+                                            or (prev_selected_cid and prev_selected_cid != norm_cid)
+                                        )
+
+                                prog = nax.inspect_thread_progress(sidebar_row=target_row)
+                                att_prompt = prog.get("attention_prompt")
+                                needs_att = bool(prog.get("needs_attention") or prog.get("sidebar_needs_attention"))
+                                if needs_att and att_prompt is None:
+                                    att_prompt = native_ax.parse_attention_prompt_snapshot(
+                                        [], [], [], sidebar_row=target_row
+                                    )
+                                return {
+                                    "needs_attention": needs_att,
+                                    "attention_prompt": att_prompt,
+                                    "sidebar_row": target_row,
+                                    "is_generating": bool(prog.get("is_generating")),
+                                    "ui_hint": (
+                                        f"needs_attention: {(att_prompt or {}).get('title') or 'Action required'}"
+                                        if needs_att
+                                        else (
+                                            "in_progress"
+                                            if prog.get("is_generating")
+                                            else ("ready" if prog.get("sidebar_ready") else str(target_row.get("description") or ""))
+                                        )
+                                    ),
+                                }
+                            finally:
+                                if (
+                                    switched
+                                    and prev_selected_cid
+                                    and prev_selected_cid != norm_cid
+                                    and not bool(nax.ax.is_pid_frontmost(pid))
+                                ):
+                                    try:
+                                        nax.select_conversation(prev_selected_cid)
+                                    except Exception:
+                                        pass
+                                nax.restore_sidebar(we_opened_sb)
+                    except native_ax.NativeAXUnavailable:
+                        pass
+
+                # CUA fallback path (e.g. cross-Space Gemini window)
+                ax = native_ax._get_ax()
+                gemini_frontmost = bool(ax.is_pid_frontmost(pid)) if ax is not None else False
+                cua.disable_cursor_overlay()
+                we_opened_sb, sb_els = _cua_ensure_sidebar_open(cua, pid, window_id)
+                prev_sel_cid: Optional[str] = None
+                prev_sel_tok: Optional[str] = None
+                switched_cua = False
+                try:
+                    rows = _cua_list_sidebar_conversations(sb_els)
+                    prev_sel = next((r for r in rows if r.get("selected")), None)
+                    if prev_sel:
+                        prev_sel_cid = str(prev_sel.get("conversation_id") or "") or None
+                        prev_sel_tok = prev_sel.get("element_token")
+                    target_row = next((r for r in rows if r.get("conversation_id") == norm_cid), None)
+                    if not target_row:
+                        return {"needs_attention": False, "attention_prompt": None, "ui_hint": None}
+
+                    is_selected = bool(target_row.get("selected"))
+                    sb_needs_att = bool(target_row.get("needs_attention"))
+                    if only_if_needs_attention and not sb_needs_att and not is_selected:
+                        return {
+                            "needs_attention": False,
+                            "attention_prompt": None,
+                            "sidebar_row": target_row,
+                            "ui_hint": "in_progress" if target_row.get("in_progress") else (
+                                "ready" if target_row.get("ready") else str(target_row.get("description") or "")
+                            ),
+                        }
+
+                    if not is_selected:
+                        if respect_foreground_user and gemini_frontmost:
+                            fallback_prompt = native_ax.parse_attention_prompt_snapshot(
+                                [], [], [], sidebar_row=target_row
+                            )
+                            return {
+                                "needs_attention": sb_needs_att,
+                                "attention_prompt": fallback_prompt,
+                                "sidebar_row": target_row,
+                                "deferred_user_active": True,
+                                "ui_hint": (
+                                    f"needs_attention: {target_row.get('description') or norm_cid}"
+                                    if sb_needs_att
+                                    else None
+                                ),
+                            }
+                        if target_row.get("element_token"):
+                            cua.click_token(pid, window_id, target_row["element_token"], post_action_wait="none")
+                            switched_cua = True
+                            time.sleep(0.2)
+
+                    els = cua.get_elements(pid, window_id, max_depth=18, max_elements=1200, timeout_ms=5000)["elements"]
+                    has_stop = find_element(els, roles=("AXButton",), ids=STOP_BTN_IDS, labels=STOP_BTN_LABELS) is not None
+                    is_gen = bool(has_stop or target_row.get("in_progress"))
+                    att_prompt = None if (is_gen and not sb_needs_att) else _cua_inspect_attention_prompt(els, sidebar_row=target_row)
+                    needs_att = bool(sb_needs_att or (att_prompt is not None and not is_gen))
+                    return {
+                        "needs_attention": needs_att,
+                        "attention_prompt": att_prompt,
+                        "sidebar_row": target_row,
+                        "is_generating": is_gen,
+                        "ui_hint": (
+                            f"needs_attention: {(att_prompt or {}).get('title') or 'Action required'}"
+                            if needs_att
+                            else ("in_progress" if is_gen else str(target_row.get("description") or ""))
+                        ),
+                    }
+                finally:
+                    if switched_cua and prev_sel_cid and prev_sel_cid != norm_cid:
+                        try:
+                            cur_rows = _cua_list_sidebar_conversations(
+                                cua.get_elements(pid, window_id, max_depth=16, max_elements=900, timeout_ms=3000)["elements"]
+                            )
+                            prev_now = next((r for r in cur_rows if r.get("conversation_id") == prev_sel_cid), None)
+                            tok = (prev_now or {}).get("element_token") or prev_sel_tok
+                            if tok:
+                                cua.click_token(pid, window_id, tok, post_action_wait="none")
+                                time.sleep(0.1)
+                        except Exception:
+                            pass
+                    _restore_sidebar(cua, pid, window_id, not we_opened_sb)
+    except Exception as exc:
+        return {"needs_attention": False, "attention_prompt": None, "ui_hint": f"ui_check_error: {exc}"}
+    finally:
+        cua.end_session()
+
+
+def _finalize_needs_attention_payload(
+    meta: Dict[str, Any],
+    attention_prompt: Optional[Dict[str, Any]],
+    *,
+    ui_hint: Optional[str] = None,
+    emit_peer_bus: bool = True,
+) -> Dict[str, Any]:
+    """
+    Persist `status='needs_attention'` + `attention_prompt` onto `meta` (keeping the job in
+    `in_flight.json` so concurrent callers never switch accounts and kill a paused task!),
+    emit a best-effort non-waking `peer-bus` notice, and build the structured status response.
+    """
+    job_id = str(meta["job_id"])
+    prompt_clean = dict(attention_prompt) if isinstance(attention_prompt, dict) else {
+        "kind": "action_required",
+        "title": "Needs attention",
+        "message": str(ui_hint or "Gemini.app paused and needs your decision to continue."),
+        "buttons": [],
+        "available_actions": [],
+        "sidebar_needs_attention": True,
+        "source": "sidebar_badge",
+    }
+    meta["status"] = "needs_attention"
+    meta["attention_prompt"] = prompt_clean
+    meta["attention_detected_at"] = datetime.now(timezone.utc).isoformat()
+    save_job(meta)
+
+    if emit_peer_bus:
+        wd_raw = str(meta.get("workdir") or "").strip()
+        wd_path = Path(os.path.expanduser(wd_raw)) if wd_raw else None
+        _maybe_emit_peer_bus_event(
+            f"[FYI|NO_REPLY] gemini-app-delegate: Job {job_id} ({meta.get('title') or meta.get('conversation_id')}) "
+            f"needs attention ({prompt_clean.get('kind')}: {prompt_clean.get('title')}). "
+            f"Handle via `gemini-app-delegate respond {job_id} --action continue|stop`.",
+            workdir=wd_path if (wd_path and wd_path.exists()) else None,
+        )
+
+    guidance_info = _build_attention_guidance(job_id, prompt_clean)
+    result_path = Path(meta["result_file"])
+    exists = result_path.exists()
+    size = result_path.stat().st_size if exists else 0
+    elapsed = round(time.time() - float(meta.get("created_ts", time.time())), 1)
+    res: Dict[str, Any] = {
+        "job_id": job_id,
+        "title": meta.get("title"),
+        "mode": str(meta.get("mode") or "task"),
+        "status": "needs_attention",
+        "attention_required": True,
+        "attention_prompt": prompt_clean,
+        "guidance": guidance_info["guidance"],
+        "suggested_commands": guidance_info["suggested_commands"],
+        "caller": meta.get("caller"),
+        "elapsed_sec": elapsed,
+        "workdir": meta.get("workdir"),
+        "task_file": meta.get("task_file"),
+        "result_file": meta.get("result_file"),
+        "mounted_folders": meta.get("mounted_folders", []),
+        "model": meta.get("model"),
+        "thinking": meta.get("thinking"),
+        "account": meta.get("account"),
+        "account_tier": meta.get("account_tier"),
+        "conversation_id": meta.get("conversation_id"),
+        "result_exists": exists,
+        "result_bytes": size,
+        "sentinel_found": False,
+        "preview": "",
+        "ui_hint": ui_hint or f"needs_attention: {prompt_clean.get('title') or 'Action required'}",
+    }
+    if str(meta.get("mode") or "task") == "deep-research":
+        res["plan_confirmed"] = bool(meta.get("plan_confirmed", False))
+        res["auto_confirm"] = bool(meta.get("auto_confirm", True))
+    return res
+
+
 def inspect_job_status(
     job_id: str,
     *,
@@ -8945,41 +9405,92 @@ def inspect_job_status(
     status = str(meta.get("status", "running"))
     ui_hint: Optional[str] = None
     meta_dirty = False
+    attention_prompt: Optional[Dict[str, Any]] = (
+        dict(meta["attention_prompt"]) if isinstance(meta.get("attention_prompt"), dict) else None
+    )
 
     if mode == "task":
         if sentinel_found:
             status = "completed"
+            if meta.pop("attention_prompt", None) is not None:
+                meta_dirty = True
+            attention_prompt = None
         elif exists and size > 0 and (time.time() - mtime) >= 20.0:
             status = "completed_no_sentinel"
+            if meta.pop("attention_prompt", None) is not None:
+                meta_dirty = True
+            attention_prompt = None
 
         if check_ui and status not in ("completed", "completed_no_sentinel"):
-            cua = CuaClient()
-            try:
-                with dispatch_lock(timeout_sec=3.0):
-                    pid, window_id, _ = _find_gemini_window_waiting_lease(cua, timeout_sec=5.0)
-                    st = cua.get_elements(
-                        pid,
-                        window_id,
-                        max_depth=6,
-                        max_elements=140,
-                        timeout_ms=3000,
-                        query="进行中|准备就绪|In progress|Ready|回答了|task.md|stop_button",
+            if meta.get("conversation_id"):
+                probe = _probe_job_passive_readonly(meta)
+                if probe.get("available") and (probe.get("needs_attention") or probe.get("sidebar_needs_attention")):
+                    att_p = probe.get("attention_prompt")
+                    if not att_p or not att_p.get("buttons"):
+                        det = _inspect_job_attention_details(meta, respect_foreground_user=True, only_if_needs_attention=False)
+                        att_p = det.get("attention_prompt") or att_p
+                        ui_hint = det.get("ui_hint") or ui_hint
+                    status = "needs_attention"
+                    attention_prompt = att_p or native_ax.parse_attention_prompt_snapshot(
+                        [], [], [], sidebar_row=probe.get("sidebar_row")
                     )
-                labels = [str(e.get("label") or "") for e in st["elements"] if e.get("label")]
-                ui_hint = " | ".join(labels[:8])
-            except DelegateError as exc:
-                ui_hint = (
-                    "ui_check_skipped: dispatch in progress"
-                    if exc.code == "LOCK_TIMEOUT"
-                    else f"ui_check_error: {exc}"
-                )
-            except Exception as exc:
-                ui_hint = f"ui_check_error: {exc}"
-            finally:
-                cua.end_session()
+                    meta["attention_prompt"] = attention_prompt
+                    meta["attention_detected_at"] = datetime.now(timezone.utc).isoformat()
+                    meta_dirty = True
+                    ui_hint = ui_hint or f"needs_attention: {(attention_prompt or {}).get('title') or 'Action required'}"
+                elif probe.get("available") and (probe.get("sidebar_row") is not None or probe.get("view_matches_target")):
+                    if probe.get("sidebar_in_progress") or (probe.get("progress") or {}).get("is_generating"):
+                        ui_hint = "in_progress"
+                        if status == "needs_attention":
+                            status = "running"
+                            meta.pop("attention_prompt", None)
+                            attention_prompt = None
+                            meta_dirty = True
+                    elif probe.get("sidebar_ready"):
+                        ui_hint = "ready"
+                    else:
+                        sb_row = probe.get("sidebar_row") or {}
+                        ui_hint = str(sb_row.get("description") or probe.get("window_title") or "idle")
+                else:
+                    det = _inspect_job_attention_details(meta, respect_foreground_user=True, only_if_needs_attention=True)
+                    ui_hint = det.get("ui_hint")
+                    if det.get("needs_attention"):
+                        status = "needs_attention"
+                        attention_prompt = det.get("attention_prompt")
+                        meta["attention_prompt"] = attention_prompt
+                        meta["attention_detected_at"] = datetime.now(timezone.utc).isoformat()
+                        meta_dirty = True
+            else:
+                cua = CuaClient()
+                try:
+                    with dispatch_lock(timeout_sec=3.0):
+                        pid, window_id, _ = _find_gemini_window_waiting_lease(cua, timeout_sec=5.0)
+                        st = cua.get_elements(
+                            pid,
+                            window_id,
+                            max_depth=6,
+                            max_elements=140,
+                            timeout_ms=3000,
+                            query="进行中|需要注意|准备就绪|In progress|Needs attention|Ready|回答了|task.md|stop_button",
+                        )
+                    labels = [str(e.get("label") or "") for e in st["elements"] if e.get("label")]
+                    ui_hint = " | ".join(labels[:8])
+                except DelegateError as exc:
+                    ui_hint = (
+                        "ui_check_skipped: dispatch in progress"
+                        if exc.code == "LOCK_TIMEOUT"
+                        else f"ui_check_error: {exc}"
+                    )
+                except Exception as exc:
+                    ui_hint = f"ui_check_error: {exc}"
+                finally:
+                    cua.end_session()
     else:
         if sentinel_found:
             status = "completed"
+            if meta.pop("attention_prompt", None) is not None:
+                meta_dirty = True
+            attention_prompt = None
         elif sync_ui:
             try:
                 auto_conf = bool(meta.get("auto_confirm", True))
@@ -8988,7 +9499,13 @@ def inspect_job_status(
                     meta_dirty = True
                 act = step.get("action")
                 ui_hint = step.get("ui_hint")
-                if act == "confirmed_plan":
+                if act == "needs_attention":
+                    status = "needs_attention"
+                    attention_prompt = step.get("attention_prompt")
+                    meta["attention_prompt"] = attention_prompt
+                    meta["attention_detected_at"] = datetime.now(timezone.utc).isoformat()
+                    meta_dirty = True
+                elif act == "confirmed_plan":
                     meta["plan_confirmed"] = True
                     status = "researching"
                     meta_dirty = True
@@ -9001,6 +9518,9 @@ def inspect_job_status(
                     # Preserve current job status while yielding foreground focus to user
                     pass
                 elif act == "generating":
+                    if meta.pop("attention_prompt", None) is not None:
+                        meta_dirty = True
+                    attention_prompt = None
                     phase = str(step.get("progress_phase") or "")
                     if mode == "deep-research" and (
                         meta.get("plan_confirmed")
@@ -9024,6 +9544,7 @@ def inspect_job_status(
                     exists = True
                     sentinel_found = True
                     status = "completed"
+                    attention_prompt = None
                     meta_dirty = False
             except DelegateError as exc:
                 ui_hint = (
@@ -9034,7 +9555,7 @@ def inspect_job_status(
             except Exception as exc:
                 ui_hint = f"ui_sync_error: {exc}"
 
-    if status in ("completed", "completed_no_sentinel", "timeout", "failed"):
+    if status in ("completed", "completed_no_sentinel", "timeout", "failed", "stopped"):
         _prune_in_flight_job(job_id)
 
     if status != meta.get("status") or meta_dirty:
@@ -9065,6 +9586,12 @@ def inspect_job_status(
         "preview": preview,
         "ui_hint": ui_hint,
     }
+    if status == "needs_attention":
+        guidance_info = _build_attention_guidance(job_id, attention_prompt)
+        res["attention_required"] = True
+        res["attention_prompt"] = attention_prompt
+        res["guidance"] = guidance_info["guidance"]
+        res["suggested_commands"] = guidance_info["suggested_commands"]
     if mode == "deep-research":
         res["plan_confirmed"] = bool(meta.get("plan_confirmed", False))
         res["auto_confirm"] = bool(meta.get("auto_confirm", True))
@@ -9074,6 +9601,7 @@ def inspect_job_status(
 
 
 PASSIVE_PROBE_INTERVAL_SEC = 8.0
+TASK_ATTENTION_PROBE_INTERVAL_SEC = 10.0
 BACKGROUND_VERIFY_INTERVAL_SEC = 35.0
 DEFERRED_USER_POLL_INTERVAL_SEC = 3.0
 
@@ -9081,11 +9609,14 @@ DEFERRED_USER_POLL_INTERVAL_SEC = 3.0
 def _passive_probe_indicates_action_needed(meta: Dict[str, Any], probe: Dict[str, Any]) -> bool:
     """
     Evaluate a pure read-only `probe_passive_readonly` snapshot and return True when a mutating
-    confirmation click or final extraction should be attempted.
+    confirmation click, attention-prompt inspection, or final extraction should be attempted.
     """
     mode = str(meta.get("mode") or "ask")
     if not probe.get("available"):
         return False
+
+    if probe.get("needs_attention") or probe.get("sidebar_needs_attention"):
+        return True
 
     if probe.get("sidebar_ready") and not probe.get("gemini_frontmost"):
         return True
@@ -9121,6 +9652,56 @@ def _sync_and_inspect_for_wait(job_id: str) -> Tuple[Dict[str, Any], Optional[st
     return info, info.get("ui_hint")
 
 
+def _check_task_attention_for_wait(
+    job_id: str,
+    *,
+    allow_bg_peek: bool = False,
+) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """
+    Lightweight zero-mutation `needs_attention` check for `wait_for_job` in Task Mode.
+    Returns `(needs_attention_payload_or_None, did_bg_peek)`.
+    """
+    meta = load_job(job_id)
+    if not meta.get("conversation_id"):
+        return None, False
+
+    probe = _probe_job_passive_readonly(meta)
+    if probe.get("available") and (probe.get("needs_attention") or probe.get("sidebar_needs_attention")):
+        att_prompt = probe.get("attention_prompt")
+        ui_hint: Optional[str] = None
+        if not att_prompt or not att_prompt.get("buttons"):
+            det = _inspect_job_attention_details(meta, respect_foreground_user=True, only_if_needs_attention=False)
+            att_prompt = det.get("attention_prompt") or att_prompt
+            ui_hint = det.get("ui_hint")
+        if att_prompt is None:
+            att_prompt = native_ax.parse_attention_prompt_snapshot([], [], [], sidebar_row=probe.get("sidebar_row"))
+        return _finalize_needs_attention_payload(meta, att_prompt, ui_hint=ui_hint, emit_peer_bus=True), True
+
+    # When sidebar is collapsed or window is on another Space, fall back to low-frequency background peek.
+    needs_bg_peek = bool(
+        allow_bg_peek
+        and not probe.get("gemini_frontmost")
+        and (
+            not probe.get("available")
+            or (not probe.get("sidebar_open") and not probe.get("view_matches_target"))
+        )
+    )
+    if needs_bg_peek:
+        det = _inspect_job_attention_details(meta, respect_foreground_user=True, only_if_needs_attention=True)
+        if det.get("needs_attention"):
+            return (
+                _finalize_needs_attention_payload(
+                    meta,
+                    det.get("attention_prompt"),
+                    ui_hint=det.get("ui_hint"),
+                    emit_peer_bus=True,
+                ),
+                True,
+            )
+        return None, True
+    return None, False
+
+
 def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: float = 5.0) -> Dict[str, Any]:
     deadline = time.monotonic() + float(timeout_sec)
     meta = load_job(job_id)
@@ -9135,9 +9716,23 @@ def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: floa
             _APP_LEASE_CLIENT.renew_lease(job_id, lease_seconds=APP_LEASE_DEFAULT_SECONDS)
             last_lease_renew = now_mono
 
-    # 1. Task mode: 100% pure local result.md polling — NEVER spawns `log stream` or touches UI!
+    # 1. Task mode: fast local result.md polling + zero-mutation passive `needs_attention` check (NEVER spawns `log stream`!)
     if mode == "task":
         task_sleep = max(0.2, min(float(poll_interval), 5.0))
+        has_cid = bool(meta.get("conversation_id"))
+        att_interval = (
+            max(0.08, float(poll_interval) * 2.0)
+            if 0 < float(poll_interval) < 1.0
+            else TASK_ATTENTION_PROBE_INTERVAL_SEC
+        )
+        bg_peek_interval = (
+            max(0.2, float(poll_interval) * 4.0)
+            if 0 < float(poll_interval) < 1.0
+            else BACKGROUND_VERIFY_INTERVAL_SEC
+        )
+        # Trigger an immediate first passive attention probe if `conversation_id` is already known and not finished
+        last_att_probe = 0.0
+        last_bg_peek = time.monotonic()
         while True:
             info = inspect_job_status(job_id, check_ui=False, sync_ui=False)
             if info["status"] in ("completed", "completed_no_sentinel"):
@@ -9145,10 +9740,23 @@ def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: floa
                 return info
             now = time.monotonic()
             _maybe_renew_app_lease(now)
+
+            if has_cid and (last_att_probe == 0.0 or (now - last_att_probe) >= att_interval):
+                allow_bg = (now - last_bg_peek) >= bg_peek_interval
+                att_info, did_bg = _check_task_attention_for_wait(job_id, allow_bg_peek=allow_bg)
+                last_att_probe = time.monotonic()
+                if did_bg:
+                    last_bg_peek = last_att_probe
+                if att_info is not None:
+                    return att_info
+
+            now = time.monotonic()
             if now >= deadline:
                 info = inspect_job_status(job_id, check_ui=True, sync_ui=False)
                 if info["status"] in ("completed", "completed_no_sentinel"):
                     _prune_in_flight_job(job_id)
+                    return info
+                if info["status"] == "needs_attention":
                     return info
                 info["status"] = "timeout"
                 meta_to = load_job(job_id)
@@ -9189,6 +9797,8 @@ def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: floa
         if info["status"] in ("completed", "completed_no_sentinel"):
             _prune_in_flight_job(job_id)
             return info
+        if info["status"] == "needs_attention":
+            return info
         if mode == "deep-research" and not info.get("auto_confirm", True):
             if info["status"] == "awaiting_plan_confirmation":
                 return info
@@ -9224,6 +9834,8 @@ def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: floa
                 if info["status"] in ("completed", "completed_no_sentinel"):
                     _prune_in_flight_job(job_id)
                     return info
+                if info["status"] == "needs_attention":
+                    return info
                 info["status"] = "timeout"
                 meta_to = load_job(job_id)
                 meta_to["status"] = "timeout"
@@ -9245,6 +9857,8 @@ def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: floa
                 last_bg_verify = time.monotonic()
                 if info["status"] in ("completed", "completed_no_sentinel"):
                     _prune_in_flight_job(job_id)
+                    return info
+                if info["status"] == "needs_attention":
                     return info
                 if mode == "deep-research" and not info.get("auto_confirm", True):
                     if info["status"] == "awaiting_plan_confirmation":
@@ -9288,18 +9902,22 @@ def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: floa
                     if info["status"] in ("completed", "completed_no_sentinel"):
                         _prune_in_flight_job(job_id)
                         return info
+                    if info["status"] == "needs_attention":
+                        return info
                     if mode == "deep-research" and not info.get("auto_confirm", True):
                         if info["status"] == "awaiting_plan_confirmation":
                             return info
                     pending_extract_after_notif = bool(hint and str(hint).startswith("deferred_user_active"))
                 continue
 
-            # Every 8.0s: if zero-mutation passive probe sees plan-ready or completion on target view
+            # Every 8.0s: if zero-mutation passive probe sees plan-ready, attention-required, or completion
             if _passive_probe_indicates_action_needed(meta, probe):
                 info, hint = _sync_and_inspect_for_wait(job_id)
                 last_bg_verify = time.monotonic()
                 if info["status"] in ("completed", "completed_no_sentinel"):
                     _prune_in_flight_job(job_id)
+                    return info
+                if info["status"] == "needs_attention":
                     return info
                 if mode == "deep-research" and not info.get("auto_confirm", True):
                     if info["status"] == "awaiting_plan_confirmation":
@@ -9318,6 +9936,8 @@ def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: floa
                     if info["status"] in ("completed", "completed_no_sentinel"):
                         _prune_in_flight_job(job_id)
                         return info
+                    if info["status"] == "needs_attention":
+                        return info
                     if mode == "deep-research" and not info.get("auto_confirm", True):
                         if info["status"] == "awaiting_plan_confirmation":
                             return info
@@ -9325,6 +9945,232 @@ def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: floa
                         pending_extract_after_notif = True
                 else:
                     last_bg_verify = now_after
+
+
+def respond_to_job(
+    cua: CuaClient,
+    job_id: str,
+    *,
+    action: Optional[str] = None,
+    button: Optional[str] = None,
+    wait: bool = False,
+    timeout_sec: float = 600.0,
+    poll_interval: float = 5.0,
+) -> Dict[str, Any]:
+    """
+    Programmatically respond to an active `needs_attention` confirmation/approval card inside
+    `job_id`'s Gemini.app conversation (zero focus steal, supports both native AX and CUA fallback),
+    enabling the initiating conversation to decide (`continue`, `stop`, `allow`, `deny`, or custom `--button`).
+    """
+    norm_action: Optional[str] = None
+    if action is not None and str(action).strip():
+        norm_action = str(action).strip().lower().replace("-", "_")
+        if norm_action not in VALID_RESPOND_ACTIONS:
+            raise DelegateError(
+                f"Invalid respond action '{action}'. Choose from: {', '.join(VALID_RESPOND_ACTIONS)} (or pass --button).",
+                code="INVALID_RESPOND_ACTION",
+                details={"action": action, "valid_actions": list(VALID_RESPOND_ACTIONS)},
+            )
+    norm_button = str(button).strip() if (button is not None and str(button).strip()) else None
+    if not norm_action and not norm_button:
+        raise DelegateError(
+            "Provide --action (continue|stop|allow|always_allow|deny|cancel|approve|confirm|skip) or --button <label>.",
+            code="MISSING_RESPOND_ACTION",
+        )
+
+    meta = load_job(job_id)
+    raw_cid = str(meta.get("conversation_id") or "").strip()
+    norm_cid = native_ax.normalize_conversation_id(raw_cid) if raw_cid else ""
+    if not norm_cid:
+        raise DelegateError(
+            f"Job '{job_id}' does not have a recorded conversation_id; cannot locate its Gemini.app thread.",
+            code="CONVERSATION_ID_MISSING",
+            details={"job_id": job_id},
+        )
+
+    backend_used = "cua"
+    click_res: Dict[str, Any] = {}
+    try:
+        with dispatch_lock():
+            pid, window_id, win_info = _find_gemini_window_waiting_lease(cua)
+            with native_ax.session_focus_guard(pid):
+                handled_native = False
+                if _can_use_native_ax(win_info):
+                    try:
+                        with _open_native_session(pid, window_id) as nax:
+                            we_opened_sb = False
+                            prev_selected_cid: Optional[str] = None
+                            switched = False
+                            try:
+                                if nax.is_sidebar_open_readonly():
+                                    pre_rows = nax.list_sidebar_conversations()
+                                else:
+                                    we_opened_sb = nax.ensure_sidebar_open()
+                                    pre_rows = nax.list_sidebar_conversations()
+                                prev_sel = next((r for r in pre_rows if r.get("selected")), None)
+                                if prev_sel:
+                                    prev_selected_cid = str(prev_sel.get("conversation_id") or "") or None
+                                found, sel_row, extra_sb = nax.select_conversation(norm_cid)
+                                we_opened_sb = we_opened_sb or extra_sb
+                                if not found:
+                                    raise RuntimeError(f"CONVERSATION_NOT_FOUND:{norm_cid}")
+                                switched = bool(
+                                    sel_row
+                                    and (
+                                        sel_row.get("_switched")
+                                        or (prev_selected_cid and prev_selected_cid != norm_cid)
+                                    )
+                                )
+                                click_res = nax.click_attention_prompt_button(
+                                    action=norm_action,
+                                    button=norm_button,
+                                    sidebar_row=sel_row,
+                                )
+                                backend_used = "native_ax"
+                                handled_native = True
+                            finally:
+                                if (
+                                    switched
+                                    and prev_selected_cid
+                                    and prev_selected_cid != norm_cid
+                                    and not bool(nax.ax.is_pid_frontmost(pid))
+                                ):
+                                    try:
+                                        nax.select_conversation(prev_selected_cid)
+                                    except Exception:
+                                        pass
+                                nax.restore_sidebar(we_opened_sb)
+                    except native_ax.NativeAXUnavailable:
+                        handled_native = False
+                    except RuntimeError as exc:
+                        raise _map_native_runtime_error(exc) from exc
+
+                if not handled_native:
+                    cua.disable_cursor_overlay()
+                    we_opened_sb, sb_els = _cua_ensure_sidebar_open(cua, pid, window_id)
+                    prev_sel_cid: Optional[str] = None
+                    prev_sel_tok: Optional[str] = None
+                    switched_cua = False
+                    try:
+                        rows = _cua_list_sidebar_conversations(sb_els)
+                        prev_sel = next((r for r in rows if r.get("selected")), None)
+                        if prev_sel:
+                            prev_sel_cid = str(prev_sel.get("conversation_id") or "") or None
+                            prev_sel_tok = prev_sel.get("element_token")
+                        row = next((r for r in rows if r.get("conversation_id") == norm_cid), None)
+                        if not row:
+                            raise DelegateError(
+                                f"Sidebar conversation '{norm_cid}' was not found in Gemini.app.",
+                                code="CONVERSATION_NOT_FOUND",
+                                details={"conversation_id": norm_cid},
+                            )
+                        if not row.get("selected") and row.get("element_token"):
+                            cua.click_token(pid, window_id, row["element_token"], post_action_wait="none")
+                            switched_cua = True
+                            time.sleep(0.2)
+                        els = cua.get_elements(pid, window_id, max_depth=18, max_elements=1200, timeout_ms=5000)["elements"]
+                        prompt = _cua_inspect_attention_prompt(els, sidebar_row=row)
+                        if prompt is None or not prompt.get("buttons"):
+                            click_res = {"already_resolved": True, "attention_prompt": prompt}
+                        else:
+                            chosen = native_ax.match_attention_button(
+                                prompt["buttons"], action=norm_action, button=norm_button
+                            )
+                            if chosen is None or not chosen.get("element_token"):
+                                avail = ",".join(f"{b.get('action')}:{b.get('label')}" for b in prompt["buttons"])
+                                raise DelegateError(
+                                    f"Could not find an enabled attention prompt button matching "
+                                    f"'{norm_action or norm_button}' (available: {avail or 'none'}).",
+                                    code="ATTENTION_BUTTON_NOT_FOUND",
+                                    details={"requested": norm_action or norm_button, "available_buttons": prompt["buttons"]},
+                                )
+                            cua.click_token(pid, window_id, chosen["element_token"], post_action_wait="none")
+                            time.sleep(0.25)
+                            after_els = cua.get_elements(pid, window_id, max_depth=16, max_elements=900, timeout_ms=4000)["elements"]
+                            has_stop = find_element(after_els, roles=("AXButton",), ids=STOP_BTN_IDS, labels=STOP_BTN_LABELS) is not None
+                            after_prompt = _cua_inspect_attention_prompt(after_els, sidebar_row=None)
+                            click_res = {
+                                "already_resolved": False,
+                                "clicked_action": str(chosen.get("action") or "custom"),
+                                "clicked_label": str(chosen.get("label") or ""),
+                                "clicked_identifier": str(chosen.get("identifier") or ""),
+                                "prompt_dismissed": bool(has_stop or after_prompt is None or not after_prompt.get("buttons")),
+                                "resumed_generating": bool(has_stop),
+                                "attention_prompt": prompt,
+                            }
+                        backend_used = "cua"
+                    finally:
+                        if switched_cua and prev_sel_cid and prev_sel_cid != norm_cid:
+                            try:
+                                cur_rows = _cua_list_sidebar_conversations(
+                                    cua.get_elements(pid, window_id, max_depth=16, max_elements=900, timeout_ms=3000)["elements"]
+                                )
+                                prev_now = next((r for r in cur_rows if r.get("conversation_id") == prev_sel_cid), None)
+                                tok = (prev_now or {}).get("element_token") or prev_sel_tok
+                                if tok:
+                                    cua.click_token(pid, window_id, tok, post_action_wait="none")
+                                    time.sleep(0.1)
+                            except Exception:
+                                pass
+                        _restore_sidebar(cua, pid, window_id, not we_opened_sb)
+    finally:
+        cua.end_session()
+
+    already_resolved = bool(click_res.get("already_resolved"))
+    clicked_action = str(click_res.get("clicked_action") or norm_action or "custom")
+    is_terminal = (not already_resolved) and (clicked_action in native_ax.ATTENTION_TERMINAL_ACTIONS)
+
+    prev_prompt = meta.pop("attention_prompt", None) or click_res.get("attention_prompt")
+    if prev_prompt is not None:
+        meta["last_attention_prompt"] = prev_prompt
+    if not already_resolved:
+        meta["last_attention_response"] = {
+            "action": clicked_action,
+            "button_label": click_res.get("clicked_label"),
+            "button_identifier": click_res.get("clicked_identifier"),
+            "prompt_dismissed": bool(click_res.get("prompt_dismissed")),
+            "resumed_generating": bool(click_res.get("resumed_generating")),
+            "responded_at": datetime.now(timezone.utc).isoformat(),
+            "backend": backend_used,
+        }
+        if is_terminal:
+            meta["status"] = "stopped"
+            save_job(meta)
+            _prune_in_flight_job(job_id)
+        else:
+            meta["status"] = "running"
+            save_job(meta)
+        wd_raw = str(meta.get("workdir") or "").strip()
+        wd_path = Path(os.path.expanduser(wd_raw)) if wd_raw else None
+        _maybe_emit_peer_bus_event(
+            f"[FYI|NO_REPLY] gemini-app-delegate: Responded to job {job_id} attention prompt "
+            f"with '{clicked_action}' ({click_res.get('clicked_label') or ''}) -> status={meta['status']}.",
+            workdir=wd_path if (wd_path and wd_path.exists()) else None,
+        )
+    else:
+        if meta.get("status") == "needs_attention":
+            meta["status"] = "running"
+            save_job(meta)
+
+    out: Dict[str, Any] = {
+        "ok": True,
+        "job_id": job_id,
+        "conversation_id": norm_cid,
+        "status": meta.get("status"),
+        "backend": backend_used,
+        "already_resolved": already_resolved,
+        "clicked_action": None if already_resolved else clicked_action,
+        "clicked_label": click_res.get("clicked_label"),
+        "clicked_identifier": click_res.get("clicked_identifier"),
+        "prompt_dismissed": bool(click_res.get("prompt_dismissed")) if not already_resolved else True,
+        "resumed_generating": bool(click_res.get("resumed_generating")),
+        "attention_prompt": prev_prompt,
+    }
+    if wait and not is_terminal:
+        wait_res = wait_for_job(job_id, timeout_sec=timeout_sec, poll_interval=poll_interval)
+        wait_res["attention_response"] = out
+        return wait_res
+    return out
 
 
 def read_job_result(job_id: str) -> Dict[str, Any]:
@@ -9701,7 +10547,10 @@ MCP_TOOLS = [
     },
     {
         "name": "gemini_app_status",
-        "description": "Check status of a delegated Gemini.app job (syncs & extracts result.md automatically for ask/deep-research).",
+        "description": (
+            "Check status of a delegated Gemini.app job (syncs & extracts result.md automatically for "
+            "ask/deep-research; detects 'needs_attention' prompts such as backup-limit or approval cards when check_ui=true)."
+        ),
         "inputSchema": {
             "type": "object",
             "required": ["job_id"],
@@ -9713,12 +10562,46 @@ MCP_TOOLS = [
     },
     {
         "name": "gemini_app_wait",
-        "description": "Wait until a delegated Gemini.app job completes and writes result.md (or times out).",
+        "description": (
+            "Wait until a delegated Gemini.app job completes and writes result.md, pauses with "
+            "status='needs_attention' (returning attention_prompt + guidance for the initiating agent to decide), or times out."
+        ),
         "inputSchema": {
             "type": "object",
             "required": ["job_id"],
             "properties": {
                 "job_id": {"type": "string"},
+                "timeout_sec": {"type": "number", "default": 600},
+                "poll_interval": {"type": "number", "default": 5},
+            },
+        },
+    },
+    {
+        "name": "gemini_app_respond",
+        "description": (
+            "Respond programmatically to a paused Gemini.app 'needs_attention' card (e.g. 'Backup can't be completed' "
+            "100,000-file limit, permission/network/command approval) for a delegated job without stealing focus, "
+            "and optionally resume waiting."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["job_id"],
+            "properties": {
+                "job_id": {"type": "string", "description": "Delegated job ID currently in 'needs_attention'."},
+                "action": {
+                    "type": "string",
+                    "enum": list(VALID_RESPOND_ACTIONS),
+                    "description": "Semantic button action to click (e.g. 'continue', 'stop', 'allow', 'always_allow', 'deny', 'cancel').",
+                },
+                "button": {
+                    "type": "string",
+                    "description": "Optional exact button label or AXIdentifier override (e.g. '继续', '停止', 'Continue').",
+                },
+                "wait": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Resume waiting for completion after clicking a continuing action.",
+                },
                 "timeout_sec": {"type": "number", "default": 600},
                 "poll_interval": {"type": "number", "default": 5},
             },
@@ -9904,6 +10787,19 @@ def _handle_mcp_tool(name: str, args: Dict[str, Any]) -> Any:
     if name == "gemini_app_wait":
         return wait_for_job(
             str(args["job_id"]),
+            timeout_sec=float(args.get("timeout_sec", 600)),
+            poll_interval=float(args.get("poll_interval", 5)),
+        )
+
+    if name == "gemini_app_respond":
+        if not args.get("job_id"):
+            raise DelegateError("gemini_app_respond requires 'job_id'.", code="MISSING_ARGUMENTS")
+        return respond_to_job(
+            cua,
+            str(args["job_id"]),
+            action=str(args["action"]) if args.get("action") is not None else None,
+            button=str(args["button"]) if args.get("button") is not None else None,
+            wait=bool(args.get("wait", False)),
             timeout_sec=float(args.get("timeout_sec", 600)),
             poll_interval=float(args.get("poll_interval", 5)),
         )
@@ -10292,11 +11188,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--check-ui", action="store_true", help="Also peek Gemini.app sidebar text read-only.")
     p_st.add_argument("--json", action="store_true")
 
-    p_wt = sub.add_parser("wait", help="Wait for a previously dispatched job to finish.")
+    p_wt = sub.add_parser("wait", help="Wait for a previously dispatched job to finish (exits 3 on needs_attention).")
     p_wt.add_argument("job_id")
     p_wt.add_argument("--timeout", type=float, default=600.0)
     p_wt.add_argument("--poll-interval", type=float, default=5.0)
     p_wt.add_argument("--json", action="store_true")
+
+    p_rs = sub.add_parser(
+        "respond",
+        help="Respond to a paused 'needs_attention' prompt card (e.g. backup limit or approval) for a delegated job.",
+    )
+    p_rs.add_argument("job_id")
+    p_rs.add_argument(
+        "--action",
+        choices=VALID_RESPOND_ACTIONS,
+        default=None,
+        help="Semantic action button to click (e.g. continue, stop, allow, always_allow, deny, cancel).",
+    )
+    p_rs.add_argument(
+        "--button",
+        default=None,
+        help="Optional exact button label or AXIdentifier override (e.g. '继续', '停止', 'Continue').",
+    )
+    p_rs.add_argument("--wait", action="store_true", default=False, help="Resume waiting after responding.")
+    p_rs.add_argument("--timeout", type=float, default=600.0, help="Wait timeout when --wait is passed (default: 600).")
+    p_rs.add_argument("--poll-interval", type=float, default=5.0, help="Poll interval when --wait is passed (default: 5).")
+    p_rs.add_argument("--json", action="store_true")
 
     p_rd = sub.add_parser("read", help="Read result.md of a completed job.")
     p_rd.add_argument("job_id")
@@ -10496,6 +11413,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             _emit(final)
             if final["status"].startswith("completed"):
                 return 0
+            if final["status"] == "needs_attention":
+                return EXIT_NEEDS_ATTENTION
             if args.mode == "deep-research" and not args.auto_confirm and final["status"] == "awaiting_plan_confirmation":
                 return 0
             return 1
@@ -10507,7 +11426,31 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.cmd == "wait":
             final = wait_for_job(args.job_id, timeout_sec=args.timeout, poll_interval=args.poll_interval)
             _emit(final)
-            return 0 if final["status"].startswith("completed") else 1
+            if final["status"].startswith("completed"):
+                return 0
+            if final["status"] == "needs_attention":
+                return EXIT_NEEDS_ATTENTION
+            return 1
+
+        if args.cmd == "respond":
+            res_resp = respond_to_job(
+                cua,
+                args.job_id,
+                action=args.action,
+                button=args.button,
+                wait=args.wait,
+                timeout_sec=args.timeout,
+                poll_interval=args.poll_interval,
+            )
+            _emit(res_resp)
+            if args.wait:
+                st = str(res_resp.get("status") or "")
+                if st.startswith("completed") or st == "stopped":
+                    return 0
+                if st == "needs_attention":
+                    return EXIT_NEEDS_ATTENTION
+                return 1
+            return 0
 
         if args.cmd == "read":
             res = read_job_result(args.job_id)

@@ -306,7 +306,354 @@ def match_deep_research_progress_phase(text: str) -> Optional[str]:
 
 
 IN_PROGRESS_SUFFIXES = ("，进行中", ", in progress", "进行中", "in progress")
-READY_SUFFIXES = ("，准备就绪", ", ready")
+READY_SUFFIXES = ("，准备就绪", ", ready", "，已有結果")
+NEEDS_ATTENTION_SUFFIXES = (
+    "，需要注意",
+    ", needs attention",
+    "，需要處理",
+    "需要注意",
+    "needs attention",
+    "需要處理",
+)
+
+ATTENTION_POSITIVE_ACTIONS = frozenset({"continue", "allow", "always_allow", "approve", "confirm"})
+ATTENTION_NEGATIVE_ACTIONS = frozenset({"stop", "deny", "cancel", "skip"})
+ATTENTION_TERMINAL_ACTIONS = frozenset({"stop", "cancel"})
+
+_ATTENTION_ACTION_LABEL_MAP: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("always_allow", ("始终允许", "一律允許", "always allow")),
+    ("deny", ("不允许", "不允許", "拒绝", "拒絕", "don't allow", "don’t allow", "deny", "reject", "decline")),
+    ("continue", ("继续执行", "繼續執行", "继续", "繼續", "continue", "proceed", "resume")),
+    ("allow", ("允许", "允許", "allow")),
+    ("approve", ("批准", "核准", "approve")),
+    ("confirm", ("确认", "確認", "确定", "確定", "confirm")),
+    ("stop", ("停止", "stop")),
+    ("cancel", ("取消", "cancel")),
+    ("skip", ("跳过", "略過", "skip")),
+)
+
+_NON_ATTENTION_BUTTON_IDS = frozenset(
+    {
+        "tab_stop_model_selector",
+        "sidebar_toggle",
+        "sidebar_header_search",
+        "mic_button",
+        "more_button",
+        "omnichatOverviewButton",
+        "send_button",
+        "stop_button",
+        "copy-button",
+        "cua_artifact_open_button",
+        "canvas-entry-chip",
+    }
+)
+
+_ATTENTION_BACKUP_PHRASES = (
+    "backup can’t be completed",
+    "backup can't be completed",
+    "100,000-file backup limit",
+    "without a backup",
+    "backup failed",
+    "connect a smaller folder",
+    "manage alerts for failed backups",
+    "无法完成备份",
+    "無法完成備份",
+    "备份失败",
+    "備份失敗",
+    "备份上限",
+    "備份上限",
+    "无法备份",
+    "無法備份",
+)
+
+_ATTENTION_NETWORK_PHRASES = (
+    "network access",
+    "allow network",
+    "网络访问",
+    "網路存取",
+    "访问网络",
+)
+
+_ATTENTION_COMMAND_PHRASES = (
+    "run command",
+    "execute command",
+    "terminal command",
+    "shell command",
+    "运行命令",
+    "执行命令",
+    "執行命令",
+)
+
+_ATTENTION_PERMISSION_PHRASES = (
+    "allow gemini",
+    "needs permission",
+    "requires permission",
+    "wants to browse",
+    "wants to",
+    "允许 gemini",
+    "允許 gemini",
+    "需要权限",
+    "需要權限",
+    "请求你批准",
+    "请求你确认",
+)
+
+
+def text_has_in_progress(text: str) -> bool:
+    low = (text or "").lower()
+    return any(sfx.lower() in low for sfx in IN_PROGRESS_SUFFIXES)
+
+
+def text_has_ready(text: str) -> bool:
+    low = (text or "").lower()
+    return any(sfx.lower() in low for sfx in READY_SUFFIXES)
+
+
+def text_has_needs_attention(text: str) -> bool:
+    low = (text or "").lower()
+    return any(sfx.lower() in low for sfx in NEEDS_ATTENTION_SUFFIXES)
+
+
+def _strip_tab_stop_prefix(identifier: str) -> str:
+    raw = (identifier or "").strip()
+    if raw.lower().startswith("tab_stop_"):
+        return raw[len("tab_stop_") :].strip()
+    return raw
+
+
+def _is_start_research_button(label: str, identifier: str = "") -> bool:
+    lbl_low = (label or "").strip().lower()
+    id_tail_low = _strip_tab_stop_prefix(identifier).lower()
+    for sr in START_RESEARCH_LABELS:
+        sr_low = sr.lower()
+        if lbl_low == sr_low or id_tail_low == sr_low:
+            return True
+    return False
+
+
+def classify_attention_button(label: str, identifier: str = "") -> Optional[str]:
+    """Map an inline confirmation/approval button's label/AXIdentifier to a canonical action name."""
+    eid = (identifier or "").strip()
+    if eid in _NON_ATTENTION_BUTTON_IDS or eid.startswith(SIDEBAR_CONV_PREFIX):
+        return None
+    if _is_start_research_button(label, eid):
+        return None
+    lbl_norm = re.sub(r"\s+", " ", (label or "").strip()).lower()
+    id_tail = re.sub(r"\s+", " ", _strip_tab_stop_prefix(eid)).lower()
+    candidates = [c for c in (lbl_norm, id_tail) if c]
+    if not candidates:
+        return None
+    for action_name, phrases in _ATTENTION_ACTION_LABEL_MAP:
+        for cand in candidates:
+            for p in phrases:
+                pl = p.lower()
+                if cand == pl or cand.startswith(pl + " ") or cand.startswith(pl + "（") or cand.startswith(pl + "("):
+                    return action_name
+    return None
+
+
+def is_attention_action_button(
+    label: str,
+    identifier: str = "",
+    *,
+    allow_non_tab_stop: bool = False,
+) -> bool:
+    eid = (identifier or "").strip()
+    if eid in _NON_ATTENTION_BUTTON_IDS or eid.startswith(SIDEBAR_CONV_PREFIX):
+        return False
+    if _is_start_research_button(label, eid):
+        return False
+    if eid.lower().startswith("tab_stop_"):
+        return bool((label or _strip_tab_stop_prefix(eid)).strip())
+    if allow_non_tab_stop:
+        return classify_attention_button(label, eid) is not None
+    return False
+
+
+def parse_attention_prompt_snapshot(
+    buttons: Sequence[Dict[str, Any]],
+    texts: Sequence[Dict[str, Any]] = (),
+    links: Sequence[Dict[str, Any]] = (),
+    *,
+    sidebar_row: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Parse inline Gemini.app approval / attention card elements (shared by native AX and CUA fallback)
+    into a structured `attention_prompt` dict, or return `None` when no blocking prompt is active.
+    """
+    sb_desc = str(sidebar_row.get("description") or "").strip() if sidebar_row else ""
+    sb_needs_att = bool(sidebar_row and (sidebar_row.get("needs_attention") or text_has_needs_attention(sb_desc)))
+
+    parsed_buttons: List[Dict[str, Any]] = []
+    seen_btn_keys: set[Tuple[str, str]] = set()
+    has_tab_stop_btn = False
+    for raw_b in buttons or ():
+        if raw_b.get("enabled") is False:
+            continue
+        eid = str(raw_b.get("identifier") or raw_b.get("id") or "").strip()
+        lbl = str(raw_b.get("label") or raw_b.get("description") or raw_b.get("title") or "").strip()
+        if not lbl and eid.lower().startswith("tab_stop_"):
+            lbl = _strip_tab_stop_prefix(eid)
+        if not is_attention_action_button(lbl, eid, allow_non_tab_stop=sb_needs_att):
+            continue
+        act = classify_attention_button(lbl, eid)
+        if eid.lower().startswith("tab_stop_"):
+            has_tab_stop_btn = True
+        elif act is None:
+            continue
+        key = (eid.lower(), lbl.lower())
+        if key in seen_btn_keys:
+            continue
+        seen_btn_keys.add(key)
+        entry: Dict[str, Any] = {
+            "action": act or "custom",
+            "label": lbl,
+            "identifier": eid,
+            "enabled": True,
+        }
+        if raw_b.get("element_token"):
+            entry["element_token"] = raw_b["element_token"]
+        parsed_buttons.append(entry)
+
+    # Extract card title, message, and settings links
+    settings_url: Optional[str] = None
+    for lk in links or ():
+        lid = str(lk.get("identifier") or lk.get("id") or "").strip()
+        if lid.startswith("gemini://"):
+            settings_url = lid
+            break
+
+    title_candidates: List[str] = []
+    body_candidates: List[str] = []
+    for t_item in texts or ():
+        role = str(t_item.get("role") or "")
+        val = str(t_item.get("value") or t_item.get("val") or "").strip()
+        desc = str(t_item.get("description") or t_item.get("desc") or "").strip()
+        if role == "AXGroup" and desc:
+            if desc not in title_candidates:
+                title_candidates.append(desc)
+        elif val:
+            if val not in body_candidates:
+                body_candidates.append(val)
+        elif desc:
+            if desc not in body_candidates:
+                body_candidates.append(desc)
+
+    combined_low = "\n".join(title_candidates + body_candidates + ([settings_url] if settings_url else [])).lower()
+    has_known_card_signal = bool(
+        settings_url == "gemini://settings/tasks"
+        or any(p in combined_low for p in _ATTENTION_BACKUP_PHRASES)
+        or any(p in combined_low for p in _ATTENTION_NETWORK_PHRASES)
+        or any(p in combined_low for p in _ATTENTION_COMMAND_PHRASES)
+        or any(p in combined_low for p in _ATTENTION_PERMISSION_PHRASES)
+    )
+
+    actions_present = [str(b["action"]) for b in parsed_buttons if b.get("action") and b["action"] != "custom"]
+    has_pos_and_neg = bool(
+        any(a in ATTENTION_POSITIVE_ACTIONS for a in actions_present)
+        and any(a in ATTENTION_NEGATIVE_ACTIONS for a in actions_present)
+    )
+
+    # Guard against false positives on normal idle threads:
+    # Require sidebar `needs_attention`, OR enabled `tab_stop_*` action button(s) (with known semantic action,
+    # paired buttons, or card text signal), OR paired positive+negative buttons with a known card signal.
+    inline_active = bool(
+        (has_tab_stop_btn and (bool(actions_present) or len(parsed_buttons) >= 2 or has_known_card_signal))
+        or (has_pos_and_neg and has_known_card_signal)
+        or (sb_needs_att and bool(parsed_buttons))
+    )
+
+    if not inline_active and not sb_needs_att:
+        return None
+
+    kind = "action_required"
+    if settings_url == "gemini://settings/tasks" or any(p in combined_low for p in _ATTENTION_BACKUP_PHRASES):
+        kind = "backup_limit"
+    elif any(p in combined_low for p in _ATTENTION_NETWORK_PHRASES):
+        kind = "network_access"
+    elif any(p in combined_low for p in _ATTENTION_COMMAND_PHRASES):
+        kind = "command_approval"
+    elif any(p in combined_low for p in _ATTENTION_PERMISSION_PHRASES):
+        kind = "permission_approval"
+
+    title = title_candidates[0] if title_candidates else ""
+    if not title and body_candidates:
+        first_line = body_candidates[0].splitlines()[0].strip()
+        if len(first_line) <= 120:
+            title = first_line
+    if not title:
+        title = "Backup can’t be completed" if kind == "backup_limit" else "Needs attention"
+
+    # Prefer substantive body lines over repetitive footer lines like "Manage alerts for failed backups in Settings"
+    cleaned_bodies: List[str] = []
+    for b in body_candidates:
+        if b == title:
+            continue
+        if b not in cleaned_bodies:
+            cleaned_bodies.append(b)
+    message = "\n\n".join(cleaned_bodies[:3]).strip()
+    if not message and sb_desc:
+        message = sb_desc
+
+    dedup_actions: List[str] = []
+    for b in parsed_buttons:
+        act = str(b.get("action") or "")
+        if act and act != "custom" and act not in dedup_actions:
+            dedup_actions.append(act)
+
+    out: Dict[str, Any] = {
+        "kind": kind,
+        "title": title,
+        "message": message,
+        "buttons": parsed_buttons,
+        "available_actions": dedup_actions,
+        "sidebar_needs_attention": sb_needs_att,
+        "source": "inline_card" if inline_active else "sidebar_badge",
+    }
+    if settings_url:
+        out["settings_url"] = settings_url
+    return out
+
+
+def match_attention_button(
+    buttons: Sequence[Dict[str, Any]],
+    *,
+    action: Optional[str] = None,
+    button: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Select the target enabled button dict matching `button` label/id or semantic `action`."""
+    enabled_btns = [b for b in (buttons or ()) if b.get("enabled") is not False]
+    if not enabled_btns:
+        return None
+    if button is not None and str(button).strip():
+        want = str(button).strip().lower()
+        for b in enabled_btns:
+            lbl = str(b.get("label") or "").strip().lower()
+            eid = str(b.get("identifier") or "").strip().lower()
+            tail = _strip_tab_stop_prefix(eid).lower()
+            if want in (lbl, eid, tail):
+                return b
+        for b in enabled_btns:
+            lbl = str(b.get("label") or "").strip().lower()
+            if want and want in lbl:
+                return b
+        return None
+
+    if action is not None and str(action).strip():
+        want_act = str(action).strip().lower().replace("-", "_")
+        for b in enabled_btns:
+            if str(b.get("action") or "").lower() == want_act:
+                return b
+        # Convenience synonyms: approve/confirm/allow <-> continue when only one positive button exists
+        if want_act in ATTENTION_POSITIVE_ACTIONS:
+            pos = [b for b in enabled_btns if str(b.get("action") or "") in ATTENTION_POSITIVE_ACTIONS]
+            if len(pos) == 1:
+                return pos[0]
+        if want_act in ATTENTION_NEGATIVE_ACTIONS:
+            neg = [b for b in enabled_btns if str(b.get("action") or "") in ATTENTION_NEGATIVE_ACTIONS]
+            if len(neg) == 1:
+                return neg[0]
+    return None
 
 KNOWN_PERIODIC_MODELS = (
     "helium",
@@ -4303,9 +4650,10 @@ class NativeGeminiSession:
                     "conversation_id": r["conversation_id"],
                     "description": r["description"],
                     "selected": r["selected"],
+                    "needs_attention": bool(r.get("needs_attention")),
                 }
                 for r in rows
-                if r.get("in_progress")
+                if r.get("in_progress") or r.get("needs_attention")
             ]
             return {
                 "has_active_task": bool(has_stop or active_convs),
@@ -6267,8 +6615,9 @@ class NativeGeminiSession:
                         seen_ids.add(conv_id)
                         desc = self.ax.attr_str(node, "AXDescription") or self.ax.attr_str(node, "AXTitle")
                         sel = self.ax.attr_bool(node, "AXSelected") is True
-                        in_prog = any(sfx in desc for sfx in IN_PROGRESS_SUFFIXES)
-                        is_ready = any(sfx in desc for sfx in READY_SUFFIXES)
+                        in_prog = text_has_in_progress(desc)
+                        is_ready = text_has_ready(desc)
+                        needs_att = text_has_needs_attention(desc)
                         rows.append(
                             {
                                 "conversation_id": conv_id,
@@ -6277,6 +6626,7 @@ class NativeGeminiSession:
                                 "selected": sel,
                                 "in_progress": in_prog,
                                 "ready": is_ready,
+                                "needs_attention": needs_att,
                             }
                         )
                     return
@@ -6362,8 +6712,9 @@ class NativeGeminiSession:
                     time.sleep(0.15)
                     fg.restore(only_if_gemini_raised=True)
             desc = self.ax.attr_str(btn, "AXDescription") or self.ax.attr_str(btn, "AXTitle")
-            in_prog = any(sfx in desc for sfx in IN_PROGRESS_SUFFIXES)
-            is_ready = any(sfx in desc for sfx in READY_SUFFIXES)
+            in_prog = text_has_in_progress(desc)
+            is_ready = text_has_ready(desc)
+            needs_att = text_has_needs_attention(desc)
             row = {
                 "conversation_id": conv_id,
                 "identifier": target_id,
@@ -6371,6 +6722,7 @@ class NativeGeminiSession:
                 "selected": True,
                 "in_progress": in_prog,
                 "ready": is_ready,
+                "needs_attention": needs_att,
                 "_switched": not is_sel,
             }
             return True, row, we_opened
@@ -6407,6 +6759,8 @@ class NativeGeminiSession:
 
         if row.get("in_progress"):
             raise RuntimeError(f"CONVERSATION_BUSY:{conv_id}")
+        if row.get("needs_attention"):
+            raise RuntimeError(f"CONVERSATION_NEEDS_ATTENTION:{conv_id}")
 
         switched = bool(row.get("_switched"))
 
@@ -6561,13 +6915,219 @@ class NativeGeminiSession:
             return True
         return False
 
+    def _collect_attention_prompt_elements(
+        self, *, sidebar_row: Optional[Dict[str, Any]] = None
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Tuple[Dict[str, Any], int]]]:
+        """
+        Inspect the active thread read-only for inline approval / attention card elements.
+        Returns `(button_dicts, text_dicts, link_dicts, retained_button_pairs)`.
+        Caller MUST release every AX ref inside `retained_button_pairs`.
+        """
+        sb_desc = str(sidebar_row.get("description") or "") if sidebar_row else ""
+        sb_needs_att = bool(sidebar_row and (sidebar_row.get("needs_attention") or text_has_needs_attention(sb_desc)))
+
+        cand_refs: List[int] = []
+        _walk_collect(
+            self.ax,
+            self.win,
+            lambda e, r: r == "AXButton",
+            cand_refs,
+            max_depth=18,
+            skip_roles=_SKIP_ROLES,
+        )
+        retained_btns: List[Tuple[Dict[str, Any], int]] = []
+        button_dicts: List[Dict[str, Any]] = []
+        try:
+            for ref in cand_refs:
+                if self.ax.attr_bool(ref, "AXEnabled") is False:
+                    continue
+                eid = self.ax.attr_str(ref, "AXIdentifier")
+                lbl = self.ax.attr_str(ref, "AXDescription") or self.ax.attr_str(ref, "AXTitle")
+                if not is_attention_action_button(lbl, eid, allow_non_tab_stop=sb_needs_att):
+                    continue
+                info = {
+                    "identifier": eid,
+                    "label": lbl or _strip_tab_stop_prefix(eid),
+                    "enabled": True,
+                }
+                self.ax.retain(ref)
+                retained_btns.append((info, ref))
+                button_dicts.append(info)
+        finally:
+            _release_all(self.ax, cand_refs)
+
+        text_dicts: List[Dict[str, Any]] = []
+        link_dicts: List[Dict[str, Any]] = []
+
+        def _extract_texts_and_links(root_ref: int, *, max_depth: int, filter_known_only: bool) -> None:
+            nodes: List[int] = []
+            _walk_collect(
+                self.ax,
+                root_ref,
+                lambda e, r: r in ("AXGroup", "AXStaticText", "AXLink"),
+                nodes,
+                max_depth=max_depth,
+                skip_roles=_SKIP_ROLES,
+            )
+            try:
+                for n in nodes:
+                    role = self.ax.attr_str(n, "AXRole")
+                    eid = self.ax.attr_str(n, "AXIdentifier")
+                    desc = self.ax.attr_str(n, "AXDescription").strip()
+                    val = self.ax.attr_str(n, "AXValue").strip() if role == "AXStaticText" else ""
+                    if role == "AXLink":
+                        if eid.startswith("gemini://") or not filter_known_only:
+                            link_dicts.append({"role": role, "identifier": eid, "description": desc})
+                        continue
+                    blob_low = f"{desc}\n{val}".lower()
+                    if filter_known_only:
+                        if not any(
+                            p in blob_low
+                            for p in (
+                                _ATTENTION_BACKUP_PHRASES
+                                + _ATTENTION_NETWORK_PHRASES
+                                + _ATTENTION_COMMAND_PHRASES
+                                + _ATTENTION_PERMISSION_PHRASES
+                            )
+                        ):
+                            continue
+                    if role == "AXGroup" and desc:
+                        text_dicts.append({"role": role, "description": desc})
+                    elif role == "AXStaticText" and (val or desc):
+                        text_dicts.append({"role": role, "value": val, "description": desc})
+            finally:
+                _release_all(self.ax, nodes)
+
+        # Scope card text/links tightly by walking up 1..5 AXParent hops from the first action button.
+        if retained_btns:
+            anchor_btn = retained_btns[0][1]
+            cur = anchor_btn
+            owned_cur = False
+            try:
+                for _ in range(5):
+                    parent = self.ax.attr_raw(cur, "AXParent")
+                    if owned_cur:
+                        self.ax.release(cur)
+                        owned_cur = False
+                    if not parent:
+                        break
+                    cur = int(parent)
+                    owned_cur = True
+                    if self._ax_equal(cur, self.win):
+                        break
+                    text_dicts.clear()
+                    link_dicts.clear()
+                    _extract_texts_and_links(cur, max_depth=8, filter_known_only=False)
+                    if text_dicts or link_dicts:
+                        break
+            finally:
+                if owned_cur:
+                    self.ax.release(cur)
+
+        if not text_dicts and not link_dicts and (retained_btns or sb_needs_att):
+            _extract_texts_and_links(self.win, max_depth=16, filter_known_only=True)
+
+        return button_dicts, text_dicts, link_dicts, retained_btns
+
+    def inspect_attention_prompt(self, *, sidebar_row: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+        """Read-only inspection of any active inline approval/backup/attention card on the current thread."""
+        btn_dicts, txt_dicts, lk_dicts, retained_btns = self._collect_attention_prompt_elements(
+            sidebar_row=sidebar_row
+        )
+        try:
+            return parse_attention_prompt_snapshot(btn_dicts, txt_dicts, lk_dicts, sidebar_row=sidebar_row)
+        finally:
+            _release_all(self.ax, [ref for _, ref in retained_btns])
+
+    def click_attention_prompt_button(
+        self,
+        *,
+        action: Optional[str] = None,
+        button: Optional[str] = None,
+        sidebar_row: Optional[Dict[str, Any]] = None,
+        verify_timeout_sec: float = 1.5,
+    ) -> Dict[str, Any]:
+        """
+        Press a specific action button on an active inline Gemini.app attention/approval card
+        inside `_FocusGuard` and verify dismissal / resumption.
+        """
+        btn_dicts, txt_dicts, lk_dicts, retained_btns = self._collect_attention_prompt_elements(
+            sidebar_row=sidebar_row
+        )
+        try:
+            prompt = parse_attention_prompt_snapshot(btn_dicts, txt_dicts, lk_dicts, sidebar_row=sidebar_row)
+            if prompt is None or not prompt.get("buttons"):
+                return {
+                    "already_resolved": True,
+                    "attention_prompt": prompt,
+                }
+            chosen_btn = match_attention_button(prompt["buttons"], action=action, button=button)
+            if chosen_btn is None:
+                avail = ",".join(
+                    f"{b.get('action')}:{b.get('label')}" for b in prompt["buttons"]
+                )
+                raise RuntimeError(f"ATTENTION_BUTTON_NOT_FOUND:{action or button or ''}:{avail}")
+
+            chosen_ref: Optional[int] = None
+            want_id = str(chosen_btn.get("identifier") or "")
+            want_lbl = str(chosen_btn.get("label") or "")
+            for info, ref in retained_btns:
+                if want_id and str(info.get("identifier") or "") == want_id:
+                    chosen_ref = ref
+                    break
+                if str(info.get("label") or "") == want_lbl:
+                    chosen_ref = ref
+                    break
+            if chosen_ref is None:
+                raise RuntimeError(f"ATTENTION_BUTTON_NOT_FOUND:{action or button or ''}:")
+
+            with _acquire_focus_guard(self.ax, self.pid) as fg:
+                rc = self._perform_action(chosen_ref, "AXPress")
+                if rc not in (kAXErrorSuccess, -25204, -25205):
+                    raise RuntimeError(f"ATTENTION_BUTTON_CLICK_FAILED:{rc}")
+                fg.restore(only_if_gemini_raised=True)
+        finally:
+            _release_all(self.ax, [ref for _, ref in retained_btns])
+
+        # Verify card dismissed or task resumed generating
+        dismissed = False
+        resumed_generating = False
+        deadline = time.monotonic() + max(0.1, float(verify_timeout_sec))
+        while True:
+            stop_btn = self._find_button(ids=self.stop_btn_ids, labels=self.stop_btn_labels)
+            if stop_btn:
+                self.ax.release(stop_btn)
+                resumed_generating = True
+                dismissed = True
+                break
+            after_prompt = self.inspect_attention_prompt(sidebar_row=None)
+            if after_prompt is None or not after_prompt.get("buttons"):
+                dismissed = True
+                break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.08)
+
+        return {
+            "already_resolved": False,
+            "clicked_action": str(chosen_btn.get("action") or "custom"),
+            "clicked_label": str(chosen_btn.get("label") or ""),
+            "clicked_identifier": str(chosen_btn.get("identifier") or ""),
+            "prompt_dismissed": dismissed,
+            "resumed_generating": resumed_generating,
+            "attention_prompt": prompt,
+        }
+
     def inspect_thread_progress(self, *, sidebar_row: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """
         Inspect the currently displayed conversation thread for:
           - `has_start_research`: enabled `开始研究` / `Start research` plan confirmation button
           - `has_stop_button`: `stop_button` active
           - `sidebar_in_progress`: sidebar conversation row has `"，进行中"` / `", in progress"`
-          - `sidebar_ready`: sidebar conversation row has `"，准备就绪"` / `", ready"`
+          - `sidebar_ready`: sidebar conversation row has `"，准备就绪"` / `", ready"` / `"，已有結果"`
+          - `sidebar_needs_attention`: sidebar conversation row has `"，需要注意"` / `", needs attention"` / `"，需要處理"`
+          - `attention_prompt`: parsed inline approval/backup card when paused for user/agent decision
+          - `needs_attention`: True when thread is paused waiting on a confirmation/approval prompt
           - `progress_phase`: matched static or dynamic Deep Research progress string if visible
           - `is_plan_loading`: True when `progress_phase` is the pre-plan `'正在加载研究计划'` / `'Loading research plan'` phase
           - `has_copy_button`: `copy-button` (`复制回答` / `Copy response`) present
@@ -6633,25 +7193,30 @@ class NativeGeminiSession:
 
         is_plan_loading = bool(phase and _DEEP_RESEARCH_PLAN_LOADING_RE.search(phase))
         sb_desc = str(sidebar_row.get("description") or "") if sidebar_row else ""
-        sb_in_prog = bool(
-            sidebar_row
-            and (sidebar_row.get("in_progress") or any(sfx in sb_desc for sfx in IN_PROGRESS_SUFFIXES))
-        )
-        sb_ready = bool(
-            sidebar_row
-            and (sidebar_row.get("ready") or any(sfx in sb_desc for sfx in READY_SUFFIXES))
-        )
+        sb_in_prog = bool(sidebar_row and (sidebar_row.get("in_progress") or text_has_in_progress(sb_desc)))
+        sb_ready = bool(sidebar_row and (sidebar_row.get("ready") or text_has_ready(sb_desc)))
+        sb_needs_att = bool(sidebar_row and (sidebar_row.get("needs_attention") or text_has_needs_attention(sb_desc)))
+        is_generating = bool(has_stop or sb_in_prog or phase is not None)
+
+        attention_prompt: Optional[Dict[str, Any]] = None
+        if sb_needs_att or (not is_generating and not sb_ready):
+            attention_prompt = self.inspect_attention_prompt(sidebar_row=sidebar_row)
+        needs_attention = bool(sb_needs_att or (attention_prompt is not None and not is_generating))
+
         return {
             "has_start_research": has_start,
             "has_stop_button": has_stop,
             "sidebar_in_progress": sb_in_prog,
             "sidebar_ready": sb_ready,
+            "sidebar_needs_attention": sb_needs_att,
+            "attention_prompt": attention_prompt,
+            "needs_attention": needs_attention,
             "progress_phase": phase,
             "is_plan_loading": is_plan_loading,
             "copy_button_count": copy_count,
             "has_copy_button": copy_count > 0,
             "has_open_canvas": has_open,
-            "is_generating": bool(has_stop or sb_in_prog or phase is not None),
+            "is_generating": is_generating,
         }
 
     def probe_passive_readonly(
@@ -6710,17 +7275,20 @@ class NativeGeminiSession:
         sb_desc = str(sidebar_row.get("description") or "") if sidebar_row else ""
         sidebar_ready = bool(
             (progress and progress.get("sidebar_ready"))
-            or (
-                sidebar_row
-                and (sidebar_row.get("ready") or any(sfx in sb_desc for sfx in READY_SUFFIXES))
-            )
+            or (sidebar_row and (sidebar_row.get("ready") or text_has_ready(sb_desc)))
         )
         sidebar_in_progress = bool(
             (progress and progress.get("sidebar_in_progress"))
-            or (
-                sidebar_row
-                and (sidebar_row.get("in_progress") or any(sfx in sb_desc for sfx in IN_PROGRESS_SUFFIXES))
-            )
+            or (sidebar_row and (sidebar_row.get("in_progress") or text_has_in_progress(sb_desc)))
+        )
+        sidebar_needs_attention = bool(
+            (progress and progress.get("sidebar_needs_attention"))
+            or (sidebar_row and (sidebar_row.get("needs_attention") or text_has_needs_attention(sb_desc)))
+        )
+        attention_prompt = progress.get("attention_prompt") if isinstance(progress, dict) else None
+        needs_attention = bool(
+            sidebar_needs_attention
+            or (isinstance(progress, dict) and progress.get("needs_attention"))
         )
 
         out: Dict[str, Any] = {
@@ -6733,6 +7301,9 @@ class NativeGeminiSession:
             "sidebar_row": sidebar_row,
             "sidebar_ready": sidebar_ready,
             "sidebar_in_progress": sidebar_in_progress,
+            "sidebar_needs_attention": sidebar_needs_attention,
+            "attention_prompt": attention_prompt,
+            "needs_attention": needs_attention,
         }
         if captured_cid and not norm_cid:
             out["captured_conversation_id"] = captured_cid

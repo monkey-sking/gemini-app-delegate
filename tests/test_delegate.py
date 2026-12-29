@@ -2,6 +2,7 @@
 """Unit tests and public-repo hygiene guardrails for gemini-app-delegate v0.4.0."""
 
 import contextlib
+import io
 import json
 import os
 import re
@@ -1123,11 +1124,17 @@ class TestMcpProtocolAndRepoHygiene(unittest.TestCase):
             "gemini_app_delegate",
             "gemini_app_status",
             "gemini_app_wait",
+            "gemini_app_respond",
             "gemini_app_read_result",
             "gemini_app_jobs",
             "gemini_app_doctor",
         }
         self.assertEqual(set(tools_by_name.keys()), expected_tools)
+
+        resp_schema = tools_by_name["gemini_app_respond"]["inputSchema"]
+        self.assertEqual(resp_schema["required"], ["job_id"])
+        self.assertIn("continue", resp_schema["properties"]["action"]["enum"])
+        self.assertIn("stop", resp_schema["properties"]["action"]["enum"])
 
         add_folder_schema = tools_by_name["gemini_app_add_folder"]["inputSchema"]
         self.assertEqual(add_folder_schema["required"], ["path"])
@@ -6817,6 +6824,348 @@ class TestWave5VideoAssertionAppLeaseInProcessAXFocusAndQuotaReset(unittest.Test
                 m_rm_leak.assert_called_once_with(88, session=gad.DEFAULT_AGENT_DISPLAY_SESSION)
             finally:
                 gad.LOCK_FILE, gad.VIRTUAL_DISPLAY_STATE_FILE = orig_lock, orig_vd
+
+
+class TestNeedsAttentionDetectionAndRespond(unittest.TestCase):
+    def test_parse_attention_prompt_backup_limit_localized_badges_and_false_positive_guards(self):
+        # 1. Exact live Gemini.app AX snapshot for `"Backup can’t be completed"` (100,000-file backup limit)
+        live_buttons = [
+            {"identifier": "sidebar_toggle", "label": "打开/关闭边栏", "enabled": True},
+            {"identifier": "tab_stop_model_selector", "label": "Carbon，选择模型", "enabled": True},
+            {"identifier": "tab_stop_停止", "label": "停止", "enabled": True},
+            {"identifier": "tab_stop_继续", "label": "继续", "enabled": True},
+        ]
+        live_texts = [
+            {"role": "AXGroup", "description": "Backup can’t be completed"},
+            {
+                "role": "AXStaticText",
+                "value": "“dev” is over the 100,000-file backup limit\n\nTo back up files, connect a smaller folder with just the files Gemini needs. You can also continue without a backup.",
+            },
+            {"role": "AXStaticText", "value": "Manage alerts for failed backups in Settings"},
+        ]
+        live_links = [{"role": "AXLink", "identifier": "gemini://settings/tasks", "description": "Settings"}]
+        sb_zh = {
+            "conversation_id": "c_backup_1",
+            "description": "“DemoTask”，需要注意",
+            "needs_attention": True,
+        }
+        parsed = native_ax.parse_attention_prompt_snapshot(
+            live_buttons, live_texts, live_links, sidebar_row=sb_zh
+        )
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["kind"], "backup_limit")
+        self.assertEqual(parsed["title"], "Backup can’t be completed")
+        self.assertIn("100,000-file backup limit", parsed["message"])
+        self.assertEqual(parsed["settings_url"], "gemini://settings/tasks")
+        self.assertEqual(parsed["available_actions"], ["stop", "continue"])
+        self.assertEqual(parsed["source"], "inline_card")
+        self.assertEqual(native_ax.match_attention_button(parsed["buttons"], action="continue")["identifier"], "tab_stop_继续")
+        self.assertEqual(native_ax.match_attention_button(parsed["buttons"], action="stop")["identifier"], "tab_stop_停止")
+        self.assertEqual(native_ax.match_attention_button(parsed["buttons"], button="继续")["action"], "continue")
+
+        # 2. Localized sidebar badge helpers (`zh_CN`, `en`, `zh_TW`)
+        self.assertTrue(native_ax.text_has_needs_attention("“DemoTask”，需要注意"))
+        self.assertTrue(native_ax.text_has_needs_attention("DemoTask, Needs attention"))
+        self.assertTrue(native_ax.text_has_needs_attention("DemoTask, needs attention"))
+        self.assertTrue(native_ax.text_has_needs_attention("「DemoTask」，需要處理"))
+        self.assertFalse(native_ax.text_has_needs_attention("“DemoTask”，进行中"))
+        self.assertTrue(native_ax.text_has_ready("「DemoTask」，已有結果"))
+
+        # 3. False-positive guards: Deep Research `tab_stop_开始研究` & `tab_stop_model_selector` MUST NOT trigger attention!
+        normal_btns = [
+            {"identifier": "tab_stop_model_selector", "label": "Carbon，选择模型", "enabled": True},
+            {"identifier": "tab_stop_开始研究", "label": "开始研究", "enabled": True},
+            {"identifier": "tab_stop_Start research", "label": "Start research", "enabled": True},
+            {"identifier": "send_button", "label": "提交", "enabled": True},
+        ]
+        self.assertIsNone(native_ax.parse_attention_prompt_snapshot(normal_btns, [], [], sidebar_row=None))
+
+        # 4. Network / permission approval card classification
+        perm_prompt = native_ax.parse_attention_prompt_snapshot(
+            [
+                {"identifier": "tab_stop_Deny", "label": "Deny", "enabled": True},
+                {"identifier": "tab_stop_Allow", "label": "Allow", "enabled": True},
+                {"identifier": "tab_stop_Always allow", "label": "Always allow", "enabled": True},
+            ],
+            [
+                {"role": "AXGroup", "description": "Allow Gemini to use example.com?"},
+                {"role": "AXStaticText", "value": "Gemini wants to access network access for this task."},
+            ],
+            [],
+        )
+        self.assertIsNotNone(perm_prompt)
+        self.assertEqual(perm_prompt["kind"], "network_access")
+        self.assertEqual(perm_prompt["available_actions"], ["deny", "allow", "always_allow"])
+        self.assertEqual(native_ax.match_attention_button(perm_prompt["buttons"], action="always_allow")["label"], "Always allow")
+
+        # 5. `_find_reuse_candidates` skips `needs_attention` rows so paused tasks are never hijacked!
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td).resolve() / "sample-app"
+            proj.mkdir()
+            cands = gad._find_reuse_candidates(
+                proj,
+                [
+                    {
+                        "conversation_id": "c_paused",
+                        "description": "“sample-app 任务”，需要注意",
+                        "in_progress": False,
+                        "needs_attention": True,
+                    }
+                ],
+                [],
+            )
+            self.assertEqual(cands, [])
+
+    def test_wait_for_job_task_mode_detects_needs_attention_and_respond_unblocks_or_stops(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td).resolve()
+            orig_cache, orig_jobs, orig_lock, orig_inf = (
+                gad.CACHE_DIR,
+                gad.JOBS_DIR,
+                gad.LOCK_FILE,
+                gad.IN_FLIGHT_FILE,
+            )
+            try:
+                gad.CACHE_DIR = td_path / "cache"
+                gad.JOBS_DIR = gad.CACHE_DIR / "jobs"
+                gad.LOCK_FILE = gad.CACHE_DIR / "dispatch.lock"
+                gad.IN_FLIGHT_FILE = gad.CACHE_DIR / "in_flight.json"
+
+                jid = "gem-20261229-082500-att001"
+                res_file = td_path / "result.md"
+                gad.save_job(
+                    {
+                        "job_id": jid,
+                        "title": "[dev] Cross-repo sync",
+                        "mode": "task",
+                        "status": "running",
+                        "caller": "antigravity",
+                        "account": "acct@example.com",
+                        "workdir": str(td_path),
+                        "task_file": str(td_path / "task.md"),
+                        "result_file": str(res_file),
+                        "conversation_id": "c_att_live_1",
+                        "created_ts": time.time(),
+                        "sentinel": gad.make_sentinel(jid),
+                    }
+                )
+                gad._register_in_flight_job(
+                    job_id=jid,
+                    account="acct@example.com",
+                    mode="task",
+                    caller="antigravity",
+                    workdir=str(td_path),
+                    result_file=str(res_file),
+                    sentinel=gad.make_sentinel(jid),
+                )
+
+                backup_prompt = {
+                    "kind": "backup_limit",
+                    "title": "Backup can’t be completed",
+                    "message": "“dev” is over the 100,000-file backup limit",
+                    "settings_url": "gemini://settings/tasks",
+                    "buttons": [
+                        {"action": "stop", "label": "停止", "identifier": "tab_stop_停止", "enabled": True},
+                        {"action": "continue", "label": "继续", "identifier": "tab_stop_继续", "enabled": True},
+                    ],
+                    "available_actions": ["stop", "continue"],
+                    "sidebar_needs_attention": True,
+                    "source": "inline_card",
+                }
+
+                # 1. `wait_for_job` in Task Mode detects `sidebar_needs_attention` passively (WITHOUT spawning
+                #    UsernotedNotificationWatcher!), enriches full prompt card, keeps job in `in_flight.json`,
+                #    and exits CLI `wait` with `EXIT_NEEDS_ATTENTION` (3)!
+                passive_sidebar_only = {
+                    "available": True,
+                    "view_matches_target": False,
+                    "gemini_frontmost": False,
+                    "human_idle_sec": 20.0,
+                    "sidebar_open": True,
+                    "sidebar_needs_attention": True,
+                    "needs_attention": True,
+                    "attention_prompt": None,
+                    "sidebar_row": {
+                        "conversation_id": "c_att_live_1",
+                        "description": "“Cross-repo sync”，需要注意",
+                        "selected": False,
+                        "in_progress": False,
+                        "needs_attention": True,
+                    },
+                }
+                with mock.patch("gemini_app_delegate.cli.UsernotedNotificationWatcher") as m_watcher, mock.patch(
+                    "gemini_app_delegate.cli._probe_job_passive_readonly", return_value=passive_sidebar_only
+                ), mock.patch(
+                    "gemini_app_delegate.cli._inspect_job_attention_details",
+                    return_value={"needs_attention": True, "attention_prompt": backup_prompt, "ui_hint": "needs_attention: Backup can’t be completed"},
+                ):
+                    waited = gad.wait_for_job(jid, timeout_sec=5.0, poll_interval=0.05)
+
+                m_watcher.assert_not_called()
+                self.assertEqual(waited["status"], "needs_attention")
+                self.assertTrue(waited["attention_required"])
+                self.assertEqual(waited["attention_prompt"]["kind"], "backup_limit")
+                self.assertEqual(waited["attention_prompt"]["available_actions"], ["stop", "continue"])
+                self.assertTrue(any("--action continue --wait" in c for c in waited["suggested_commands"]))
+                # Job MUST remain in `in_flight.json` while paused so sibling agents cannot switch accounts!
+                self.assertTrue(any(j["job_id"] == jid for j in gad._load_active_in_flight_jobs()))
+
+                # CLI `wait` exit code MUST be `EXIT_NEEDS_ATTENTION` (3), halting `&&` / `set -e` pipelines!
+                buf_out = io.StringIO()
+                with mock.patch("gemini_app_delegate.cli.wait_for_job", return_value=waited), contextlib.redirect_stdout(buf_out):
+                    rc_wait = gad.main(["wait", jid])
+                self.assertEqual(rc_wait, gad.EXIT_NEEDS_ATTENTION)
+
+                # 2. `respond_to_job(..., action="continue", wait=True)` clicks `继续` via native AX, restores
+                #    previous conversation, marks running, and resumes `wait_for_job` until sentinel completes!
+                class FakeRespondSession:
+                    def __init__(self):
+                        self.selected_history = []
+                        self.clicked = []
+                        self.ax = mock.MagicMock()
+                        self.ax.is_pid_frontmost.return_value = False
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *a):
+                        pass
+
+                    def is_sidebar_open_readonly(self):
+                        return True
+
+                    def list_sidebar_conversations(self):
+                        return [
+                            {"conversation_id": "c_prev_other", "selected": True, "in_progress": False, "needs_attention": False},
+                            {"conversation_id": "c_att_live_1", "selected": False, "in_progress": False, "needs_attention": True},
+                        ]
+
+                    def select_conversation(self, cid):
+                        self.selected_history.append(cid)
+                        return True, {"conversation_id": cid, "selected": True, "needs_attention": cid == "c_att_live_1", "_switched": True}, False
+
+                    def click_attention_prompt_button(self, *, action=None, button=None, sidebar_row=None, verify_timeout_sec=1.5):
+                        self.clicked.append((action, button))
+                        if action == "continue":
+                            # Simulate task resuming and finishing immediately after Continue
+                            res_file.write_text(f"Completed!\n{gad.make_sentinel(jid)}\n", encoding="utf-8")
+                            return {
+                                "already_resolved": False,
+                                "clicked_action": "continue",
+                                "clicked_label": "继续",
+                                "clicked_identifier": "tab_stop_继续",
+                                "prompt_dismissed": True,
+                                "resumed_generating": True,
+                                "attention_prompt": backup_prompt,
+                            }
+                        return {
+                            "already_resolved": False,
+                            "clicked_action": "stop",
+                            "clicked_label": "停止",
+                            "clicked_identifier": "tab_stop_停止",
+                            "prompt_dismissed": True,
+                            "resumed_generating": False,
+                            "attention_prompt": backup_prompt,
+                        }
+
+                    def restore_sidebar(self, we_opened):
+                        pass
+
+                fake_sess = FakeRespondSession()
+                cua_resp = gad.CuaClient(binary="/usr/bin/true")
+                with mock.patch.object(
+                    cua_resp, "find_gemini_window", return_value=(77, 99, {"on_current_space": True})
+                ), mock.patch("gemini_app_delegate.cli._can_use_native_ax", return_value=True), mock.patch(
+                    "gemini_app_delegate.cli._open_native_session", return_value=fake_sess
+                ), mock.patch("gemini_app_delegate.native_ax.session_focus_guard", return_value=contextlib.nullcontext()):
+                    res_cont = gad.respond_to_job(cua_resp, jid, action="continue", wait=True, timeout_sec=5.0, poll_interval=0.05)
+
+                self.assertEqual(fake_sess.clicked, [("continue", None)])
+                self.assertEqual(fake_sess.selected_history, ["c_att_live_1", "c_prev_other"])
+                self.assertEqual(res_cont["status"], "completed")
+                self.assertEqual(res_cont["attention_response"]["clicked_action"], "continue")
+                self.assertEqual(res_cont["attention_response"]["clicked_label"], "继续")
+
+                # 3. `respond_to_job(..., action="stop")` via CUA fallback marks `stopped` & prunes `in_flight.json`,
+                #    and MCP `gemini_app_respond` is registered as the 13th MCP tool!
+                jid2 = "gem-20261229-082501-att002"
+                gad.save_job(
+                    {
+                        "job_id": jid2,
+                        "title": "[dev] Stop test",
+                        "mode": "task",
+                        "status": "needs_attention",
+                        "caller": "antigravity",
+                        "account": "acct@example.com",
+                        "workdir": str(td_path),
+                        "task_file": str(td_path / "task2.md"),
+                        "result_file": str(td_path / "result2.md"),
+                        "conversation_id": "c_att_cua_2",
+                        "created_ts": time.time(),
+                        "sentinel": gad.make_sentinel(jid2),
+                        "attention_prompt": backup_prompt,
+                    }
+                )
+                gad._register_in_flight_job(
+                    job_id=jid2,
+                    account="acct@example.com",
+                    mode="task",
+                    caller="antigravity",
+                    workdir=str(td_path),
+                    result_file=str(td_path / "result2.md"),
+                    sentinel=gad.make_sentinel(jid2),
+                )
+                cua_els_before = [
+                    {"role": "AXButton", "identifier": "new_chat", "label": "发起新对话", "element_token": "s1:0"},
+                    {
+                        "role": "AXButton",
+                        "identifier": "sidebar.conversation.c_att_cua_2",
+                        "description": "“Stop test”，需要注意",
+                        "selected": True,
+                        "element_token": "s1:1",
+                    },
+                    {"role": "AXGroup", "description": "Backup can’t be completed"},
+                    {"role": "AXStaticText", "value": "“dev” is over the 100,000-file backup limit"},
+                    {"role": "AXButton", "identifier": "tab_stop_停止", "description": "停止", "enabled": True, "element_token": "s1:stop"},
+                    {"role": "AXButton", "identifier": "tab_stop_继续", "description": "继续", "enabled": True, "element_token": "s1:cont"},
+                ]
+                cua_els_after = [
+                    {"role": "AXButton", "identifier": "new_chat", "label": "发起新对话", "element_token": "s2:0"},
+                ]
+                cua_seq = iter([cua_els_before, cua_els_before, cua_els_after])
+                cua_clicks = []
+                with mock.patch.object(
+                    cua_resp, "find_gemini_window", return_value=(77, 99, {"on_current_space": False})
+                ), mock.patch("gemini_app_delegate.cli._can_use_native_ax", return_value=False), mock.patch.object(
+                    cua_resp, "disable_cursor_overlay"
+                ), mock.patch.object(
+                    cua_resp, "get_elements", side_effect=lambda *a, **kw: {"elements": next(cua_seq, cua_els_after)}
+                ), mock.patch.object(
+                    cua_resp, "click_token", side_effect=lambda pid, wid, tok, **kw: cua_clicks.append(tok) or {"ok": True}
+                ), mock.patch("gemini_app_delegate.cli._restore_sidebar"), mock.patch(
+                    "gemini_app_delegate.native_ax.session_focus_guard", return_value=contextlib.nullcontext()
+                ):
+                    res_stop = gad.respond_to_job(cua_resp, jid2, action="stop")
+
+                self.assertEqual(cua_clicks, ["s1:stop"])
+                self.assertEqual(res_stop["status"], "stopped")
+                self.assertEqual(res_stop["backend"], "cua")
+                self.assertEqual(res_stop["clicked_action"], "stop")
+                self.assertFalse(any(j["job_id"] == jid2 for j in gad._load_active_in_flight_jobs()))
+
+                self.assertEqual(len(gad.MCP_TOOLS), 13)
+                self.assertIn("gemini_app_respond", [t["name"] for t in gad.MCP_TOOLS])
+                with mock.patch("gemini_app_delegate.cli.respond_to_job", return_value={"ok": True, "status": "running"}) as m_mcp_resp:
+                    mcp_out = gad._handle_mcp_tool("gemini_app_respond", {"job_id": jid2, "action": "continue", "wait": False})
+                self.assertTrue(mcp_out["ok"])
+                m_mcp_resp.assert_called_once()
+            finally:
+                gad.CACHE_DIR, gad.JOBS_DIR, gad.LOCK_FILE, gad.IN_FLIGHT_FILE = (
+                    orig_cache,
+                    orig_jobs,
+                    orig_lock,
+                    orig_inf,
+                )
 
 
 if __name__ == "__main__":

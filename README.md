@@ -183,9 +183,10 @@ gemini-app-delegate run \
   --prompt "Refactor docs/ according to the new API spec and list all changed files" \
   --no-wait
 
-# 5. Check status, wait, or read result.md (sentinel stripped automatically)
-gemini-app-delegate status <job_id>
+# 5. Check status, wait (exits 3 on `needs_attention` prompts), respond, or read result.md
+gemini-app-delegate status <job_id> --check-ui
 gemini-app-delegate wait <job_id> --timeout 900
+gemini-app-delegate respond <job_id> --action continue --wait   # or --action stop / --button "<label>"
 gemini-app-delegate read <job_id>
 gemini-app-delegate jobs
 ```
@@ -194,7 +195,7 @@ gemini-app-delegate jobs
 
 ## MCP Integration (Claude Code / Codex / Antigravity / Cursor)
 
-`gemini-app-delegate --mcp` exposes **12 MCP tools**:
+`gemini-app-delegate --mcp` exposes **13 MCP tools**:
 - `gemini_app_doctor` — diagnose `cua-driver`, `Gemini.app` window, native AX fast path, accounts state, virtual display mode, and folder cache
 - `gemini_app_folders` — list pre-authorized Connected Folders and match a `workdir`
 - `gemini_app_add_folder` — programmatically authorize a local directory in `Gemini.app` Connected Folders via pure-AX `NSOpenPanel` (`path`, `allow_home`, `account`)
@@ -203,7 +204,7 @@ gemini-app-delegate jobs
 - `gemini_app_display` — manage a persistent background `CGVirtualDisplay` workspace (`action`: `"on"` | `"status"` | `"off"`, `width`, `height`, `name`) so `Gemini.app` stays `on_current_space: true` during Fullscreen Video
 - `gemini_app_switch_account` — safely switch active `Gemini.app` account (guarded by `in_flight.json` + UI Active-Task Safety Lock)
 - `gemini_app_delegate` — dispatch `task`, `ask`, or `deep-research` jobs (`mode`, `model`, `thinking`, `title`, `account`, `quota_threshold`, `force_switch`, `failover`, `auto_authorize_folder`, `reuse_conversation`, `max_concurrent`, `virtual_display`, `auto_confirm`, `plan_confirm_timeout`)
-- `gemini_app_status`, `gemini_app_wait`, `gemini_app_read_result`, `gemini_app_jobs`
+- `gemini_app_status`, `gemini_app_wait`, `gemini_app_respond` (detect & programmatically handle paused `needs_attention` prompts like 100,000-file backup warnings or approval cards), `gemini_app_read_result`, `gemini_app_jobs`
 
 Add to your MCP config (`claude_desktop_config.json`, `.mcp.json`, `~/.codex/config.toml`, Cursor MCP settings, or Antigravity `mcp_config.json`):
 

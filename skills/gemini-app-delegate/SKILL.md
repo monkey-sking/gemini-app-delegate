@@ -135,14 +135,15 @@ gemini-app-delegate run \
   --prompt "Update copy in src/views/ according to docs/copy-spec.md and list changed files" \
   --no-wait
 
-# Poll / wait / read results (extracts Ask & Deep Research responses losslessly without clobbering clipboard)
+# Poll / wait / respond to paused `needs_attention` cards (wait exits 3) / read results
 gemini-app-delegate status <job_id> --check-ui
 gemini-app-delegate wait <job_id> --timeout 900
+gemini-app-delegate respond <job_id> --action continue --wait   # or --action stop / --button "<label>"
 gemini-app-delegate read <job_id>
 gemini-app-delegate jobs
 ```
 
-## 4. MCP Tools (`gemini-app-delegate --mcp` — 12 Tools)
+## 4. MCP Tools (`gemini-app-delegate --mcp` — 13 Tools)
 - `gemini_app_doctor` — verify `cua-driver`, `Gemini.app` window, native AX trust, accounts state, virtual display policy, and folder cache
 - `gemini_app_folders` — list pre-authorized Connected Folders & match a `workdir`
 - `gemini_app_add_folder` — programmatically authorize a local directory in `Gemini.app` Connected Folders via pure-AX `NSOpenPanel` (`path`, `allow_home`, `account`)
@@ -151,7 +152,7 @@ gemini-app-delegate jobs
 - `gemini_app_display` — manage a persistent background `CGVirtualDisplay` workspace (`action`: `"on"` | `"status"` | `"off"`, `width`, `height`, `name`) for zero-interruption Fullscreen Video dispatch
 - `gemini_app_switch_account` — safely switch active `Gemini.app` account (guarded by `in_flight.json` + UI Active-Task Safety Lock)
 - `gemini_app_delegate` — dispatch a background `task`, `ask`, or `deep-research` job (`mode`, `model`, `thinking`, `title`, `account`, `quota_threshold`, `force_switch`, `failover`, `auto_authorize_folder`, `reuse_conversation`, `max_concurrent`, `virtual_display`, `auto_confirm`, `plan_confirm_timeout`, `wait: false` by default)
-- `gemini_app_status` / `gemini_app_wait` / `gemini_app_read_result` / `gemini_app_jobs`
+- `gemini_app_status` / `gemini_app_wait` / `gemini_app_respond` (`action`: `continue` | `stop` | `allow` | `always_allow` | `deny` | `cancel` | `approve` | `confirm` | `skip`, or `button`, `wait`) / `gemini_app_read_result` / `gemini_app_jobs`
 
 ## 5. Field-Tested Dispatch & Recovery Practices
 
@@ -163,6 +164,9 @@ gemini-app-delegate jobs
 - **Stage External Attachments Inside `--workdir`**: Files outside narrow Connected Folders cannot be read in Task Mode. Copy them into `<workdir>/.gemini-handoff/shared-inputs/` (git-excluded via `.git/info/exclude`) before referencing them via `--context-file`.
 - **Authorized-Folder Worktrees for Parallel `--direct` Edits**: When isolating delegated edits in a `git worktree`, create the worktree inside a pre-authorized Connected Folder (e.g. `~/projects/<repo>-<slug>-wt`), **never** `/tmp` (fails with `FOLDER_NOT_AUTHORIZED`). Partition parallel waves into strictly disjoint `Owned Files`, run read-only jobs (omit `--direct`) during release freezes, and chain `run --wait --timeout 1200` with host build/test gates in one command when conserving host turns.
 - **Don't Downgrade Tiers Over a Missing Folder**: If a healthy `Ultra` account returns `FOLDER_NOT_AUTHORIZED`, authorize the folder via `folders add <path>` or `--auto-authorize-folder` instead of letting work drop onto an `unknown`/`Free`/`Pro` account.
+- **Handle `needs_attention` Prompts in the Initiating Conversation (`wait` exit code `3`)**: During Task/Ask/Deep Research execution, `Gemini.app` can pause on inline confirmation cards (sidebar badge `需要注意` / `Needs attention` / `需要處理` — e.g. `Backup can’t be completed` when a broad folder like `~/dev` exceeds the 100,000-file backup limit, or network/permission/command approvals). `wait` immediately returns `status: "needs_attention"` (CLI exit code `3`) with structured `attention_prompt` (`kind`, `title`, `message`, `buttons`), `guidance`, and `suggested_commands` while keeping the job protected in `in_flight.json`. As the initiating agent:
+  - For `backup_limit`: either continue without Gemini backup when files are already git-tracked (`gemini-app-delegate respond <job_id> --action continue --wait`), or stop (`--action stop`), authorize a narrower subfolder (`folders add <smaller-workdir>`), and re-dispatch.
+  - For network/command/permission prompts: inspect `attention_prompt.message`, respond via `respond <job_id> --action <action> --wait` (or MCP `gemini_app_respond`) only if clearly safe within task scope, or ask the user before approving sensitive actions.
 - **Check Disk & UI Before Retrying After `--wait` Timeout**: VM cold-starts or large multi-file edits can exceed 600–900s while still writing files. Check `gemini-app-delegate status <job_id> --check-ui`, `git diff --stat`, and recent file mtimes before re-dispatching; extend `wait` if files are advancing. If neither active status nor recent mtimes appear, inspect `Gemini.app` read-only for transient unexpected-end abort banners before retrying, and split oversized 10+ file prompts into 2 focused 4–6 file sub-waves.
 - **Deep Research `researching` / `copy-button` Stub Recovery**: If another caller switches the active thread as Deep Research finishes, `wait` may remain at `status: researching` and `copy-button` may return only a short completion banner. Confirm sidebar readiness, reselect the exact `conversation_id`, and fall back to reading the longest non-composer `AXTextArea` (`len > 500`) under `_FocusGuard` when `copy-button` returns `< 1000` chars.
 - **Spot-Check External Claims & Live Deploys on Host**: Independently verify 3–5 load-bearing URLs, prices, or licenses from delegated research. Never trust `google:browse` for live production deploy parity or unindexed routes (it can read stale cache or fail on unindexed paths) — verify directly with host `curl`.
