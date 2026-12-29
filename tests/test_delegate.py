@@ -7773,7 +7773,7 @@ class TestLayer2AndLayer3AutoContextSkillsSyncBack(unittest.TestCase):
             orgn_skills = td_path / "organon_skills"
             agents_skills = td_path / "agents_skills"
             (orgn_skills / "ui-craft" / "references").mkdir(parents=True)
-            (orgn_skills / "ui-craft" / "SKILL.md").write_text("# UI Craft\nUse porcelain tokens.\n", encoding="utf-8")
+            (orgn_skills / "ui-craft" / "SKILL.md").write_text("# UI Craft\nUse shared design tokens.\n", encoding="utf-8")
             (orgn_skills / "ui-craft" / "references" / "checklist.md").write_text("# Checklist\n- Contrast\n", encoding="utf-8")
             (orgn_skills / "ui-craft" / "references" / "helper.py").write_text("print('ignore non-md')\n", encoding="utf-8")
 
@@ -7912,7 +7912,7 @@ class TestLayer2AndLayer3AutoContextSkillsSyncBack(unittest.TestCase):
     def test_layer3_idempotent_sync_back_and_cli_mcp_wiring(self):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td).resolve()
-            repo_dir = td_path / "LifeOS"
+            repo_dir = td_path / "sample-app"
             repo_dir.mkdir()
             orig_attrs = (gad.CACHE_DIR, gad.JOBS_DIR, gad.LOCK_FILE, gad.IN_FLIGHT_FILE)
             try:
@@ -7925,7 +7925,7 @@ class TestLayer2AndLayer3AutoContextSkillsSyncBack(unittest.TestCase):
                 jid1 = "gem-20261229-090001-sync01"
                 res1 = td_path / "result1.md"
                 decisions = [
-                    {"fact": "Use porcelain tokens in Settings", "kind": "project", "project": "LifeOS"},
+                    {"fact": "Use shared design tokens in Settings", "kind": "project", "project": "sample-app"},
                     {"fact": "Always run smoke build", "kind": "workflow"},
                     {"fact": "Do NOT leak Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig", "kind": "project"},
                 ]
@@ -7938,7 +7938,7 @@ class TestLayer2AndLayer3AutoContextSkillsSyncBack(unittest.TestCase):
                 gad.save_job(
                     {
                         "job_id": jid1,
-                        "title": "[LifeOS] Settings polish",
+                        "title": "[sample-app] Settings polish",
                         "mode": "task",
                         "status": "running",
                         "caller": "antigravity",
@@ -7984,8 +7984,8 @@ class TestLayer2AndLayer3AutoContextSkillsSyncBack(unittest.TestCase):
                 self.assertEqual(len(pb_calls), 1)
                 self.assertIn("[FYI|NO_REPLY]", pb_calls[0][2])
                 self.assertEqual(len(amh_calls), 2)
-                self.assertEqual(amh_calls[0][1:], ["record", "Use porcelain tokens in Settings", "--source", "gemini", "--kind", "project", "--project", "LifeOS"])
-                self.assertEqual(amh_calls[1][1:], ["record", "Always run smoke build", "--source", "gemini", "--kind", "workflow", "--project", "LifeOS"])
+                self.assertEqual(amh_calls[0][1:], ["record", "Use shared design tokens in Settings", "--source", "gemini", "--kind", "project", "--project", "sample-app"])
+                self.assertEqual(amh_calls[1][1:], ["record", "Always run smoke build", "--source", "gemini", "--kind", "workflow", "--project", "sample-app"])
 
                 # 2. Direct `read_job_result` without prior `wait_for_job` triggers sync-back once even if JSON is malformed
                 jid2 = "gem-20261229-090002-sync02"
@@ -7997,7 +7997,7 @@ class TestLayer2AndLayer3AutoContextSkillsSyncBack(unittest.TestCase):
                 gad.save_job(
                     {
                         "job_id": jid2,
-                        "title": "[LifeOS] Malformed block test",
+                        "title": "[sample-app] Malformed block test",
                         "mode": "task",
                         "status": "running",
                         "caller": "antigravity",

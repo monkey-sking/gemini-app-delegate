@@ -158,7 +158,7 @@ gemini-app-delegate run \
   --title "Architecture audit & refactor plan" \
   --workdir ~/dev/my-app \
   --auto-authorize-folder \
-  --skill flagship-ui-craft-pipeline \
+  --skill architecture-review \
   --context-file ~/dev/my-app/README.md \
   --prompt "Audit the architecture and propose a minimal refactor plan" \
   --no-wait
