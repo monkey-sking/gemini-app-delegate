@@ -8821,9 +8821,12 @@ def _attempt_single_account_ui_dispatch_unlocked(
                         _write_cached_folders(live_folders, account=observed_active_account)
 
                     # Layer 2 model selection & silent-downgrade popover gate
-                    if model or thinking or (guard_silent_downgrade and mode == "task"):
+                    # Deep Research defaults to Carbon when no explicit model is passed
+                    # so it never silently inherits a leftover Helium selection.
+                    effective_model = model or ("carbon" if mode == "deep-research" else None)
+                    if effective_model or thinking or (guard_silent_downgrade and mode == "task"):
                         model_selection_info = nax.select_model(
-                            model,
+                            effective_model,
                             thinking,
                             mode=mode,
                             guard_default_quota=guard_default and guard_silent_downgrade,
