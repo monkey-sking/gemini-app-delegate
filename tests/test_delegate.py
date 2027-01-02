@@ -7169,6 +7169,99 @@ class TestNeedsAttentionDetectionAndRespond(unittest.TestCase):
                     orig_inf,
                 )
 
+    def test_stalled_unflagged_sidebar_row_and_account_mismatch_detection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            jid = "gem-20270102-203000-flag01"
+            meta = {
+                "job_id": jid,
+                "title": "Stalled Unflagged Task",
+                "mode": "task",
+                "status": "running",
+                "account": "8caifei@gmail.com",
+                "conversation_id": "c_stalled_flag_1",
+                "workdir": str(troot),
+                "result_file": str(troot / "result.md"),
+                "sentinel": f"<!-- GEMINI_DELEGATE_DONE:{jid} -->",
+            }
+            approval_prompt = {
+                "kind": "command_approval",
+                "title": "Allow Gemini to run command?",
+                "message": "Run swift test",
+                "buttons": [
+                    {"action": "deny", "label": "不允许", "identifier": "tab_stop_deny", "enabled": True},
+                    {"action": "allow", "label": "允许", "identifier": "tab_stop_allow", "enabled": True},
+                ],
+                "available_actions": ["deny", "allow"],
+                "sidebar_needs_attention": False,
+                "source": "inline_card",
+            }
+            stalled_probe = {
+                "available": True,
+                "view_matches_target": False,
+                "gemini_frontmost": False,
+                "human_idle_sec": 30.0,
+                "sidebar_open": True,
+                "sidebar_needs_attention": False,
+                "needs_attention": False,
+                "attention_prompt": None,
+                "sidebar_row": {
+                    "conversation_id": "c_stalled_flag_1",
+                    "description": "Stalled Unflagged Task",
+                    "selected": False,
+                    "in_progress": False,
+                    "ready": False,
+                    "needs_attention": False,
+                },
+            }
+            with mock.patch("gemini_app_delegate.cli.JOBS_DIR", troot / "jobs"), mock.patch(
+                "gemini_app_delegate.cli._probe_job_passive_readonly", return_value=stalled_probe
+            ), mock.patch(
+                "gemini_app_delegate.cli._inspect_job_attention_details",
+                return_value={
+                    "needs_attention": True,
+                    "attention_prompt": approval_prompt,
+                    "ui_hint": "needs_attention: Allow Gemini to run command?",
+                },
+            ) as m_inspect, mock.patch("gemini_app_delegate.cli._maybe_emit_peer_bus_event"):
+                gad.save_job(meta)
+                att, did_bg = gad._check_task_attention_for_wait(jid, allow_bg_peek=True)
+                self.assertTrue(did_bg)
+                self.assertIsNotNone(att)
+                self.assertEqual(att["status"], "needs_attention")
+                self.assertEqual(att["attention_prompt"]["kind"], "command_approval")
+                m_inspect.assert_called_once()
+                self.assertFalse(m_inspect.call_args.kwargs.get("only_if_needs_attention", True))
+
+            # Verify expanded Chinese/English approval suffixes
+            self.assertTrue(native_ax.text_has_needs_attention("“Task”，等待批准"))
+            self.assertTrue(native_ax.text_has_needs_attention("“Task”，需要确认"))
+            self.assertTrue(native_ax.text_has_needs_attention("Task, requires approval"))
+
+            # Verify multi-account mismatch surfaces explicit ui_hint & emits peer-bus warning once
+            mismatch_probe = {
+                "available": True,
+                "view_matches_target": False,
+                "gemini_frontmost": False,
+                "sidebar_open": True,
+                "sidebar_needs_attention": False,
+                "needs_attention": False,
+                "sidebar_row": None,
+            }
+            meta2 = dict(meta, job_id="gem-20270102-203001-acct02", account="delgercalumpita@gmail.com")
+            with mock.patch("gemini_app_delegate.cli.JOBS_DIR", troot / "jobs"), mock.patch(
+                "gemini_app_delegate.cli._probe_job_passive_readonly", return_value=mismatch_probe
+            ), mock.patch(
+                "gemini_app_delegate.cli.load_accounts_state", return_value={"active_account": "8caifei@gmail.com"}
+            ), mock.patch("gemini_app_delegate.cli._maybe_emit_peer_bus_event") as m_bus:
+                gad.save_job(meta2)
+                att2, _ = gad._check_task_attention_for_wait(meta2["job_id"], allow_bg_peek=False)
+                self.assertIsNone(att2)
+                saved2 = gad.load_job(meta2["job_id"])
+                self.assertIn("account_mismatch", saved2.get("ui_hint", ""))
+                self.assertTrue(saved2.get("_account_mismatch_notified"))
+                m_bus.assert_called_once()
+
     def test_deep_research_plan_card_never_hijacked_by_needs_attention(self):
         # 1. Exact live Deep Research plan card buttons (`修改方案` / `修改计划` / `Edit plan` +
         #    `不使用 Deep Research，再试一次` / `Try again without Deep Research` + `开始研究`),

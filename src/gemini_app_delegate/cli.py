@@ -10838,17 +10838,58 @@ def _check_task_attention_for_wait(
             att_prompt = native_ax.parse_attention_prompt_snapshot([], [], [], sidebar_row=probe.get("sidebar_row"))
         return _finalize_needs_attention_payload(meta, att_prompt, ui_hint=ui_hint, emit_peer_bus=True), True
 
-    # When sidebar is collapsed or window is on another Space, fall back to low-frequency background peek.
+    # Detect multi-account switch blind spot: job belongs to account A while Gemini.app is currently on account B
+    job_acct = str(meta.get("account") or "").strip().lower()
+    if job_acct and probe.get("available") and probe.get("sidebar_open") and not probe.get("sidebar_row") and not probe.get("view_matches_target"):
+        try:
+            acct_state = load_accounts_state()
+            live_acct = str(acct_state.get("active_account") or "").strip()
+            if live_acct and live_acct.lower() != job_acct:
+                hint_msg = (
+                    f"account_mismatch: job belongs to {meta.get('account')} while active Gemini.app account is {live_acct} "
+                    f"(switch back to {meta.get('account')} if it is waiting on an approval flag)"
+                )
+                if meta.get("ui_hint") != hint_msg:
+                    meta["ui_hint"] = hint_msg
+                    save_job(meta)
+                if not meta.get("_account_mismatch_notified"):
+                    meta["_account_mismatch_notified"] = True
+                    save_job(meta)
+                    wd_str = meta.get("workdir")
+                    _maybe_emit_peer_bus_event(
+                        f"gemini-app-delegate: {job_id} ({hint_msg})",
+                        workdir=Path(wd_str) if wd_str else None,
+                    )
+        except Exception:
+            pass
+
+    # When sidebar is collapsed, window is on another Space, OR target sidebar row is stalled without
+    # `in_progress`/`ready`/`needs_attention` suffix (e.g. silent small-flag badge), run a low-frequency
+    # background peek (`only_if_needs_attention=False` for stalled rows) without stealing focus.
+    sb_row = probe.get("sidebar_row") if isinstance(probe.get("sidebar_row"), dict) else None
+    stalled_unflagged_row = bool(
+        probe.get("available")
+        and sb_row
+        and not probe.get("view_matches_target")
+        and not sb_row.get("in_progress")
+        and not sb_row.get("ready")
+        and not sb_row.get("needs_attention")
+    )
     needs_bg_peek = bool(
         allow_bg_peek
         and not probe.get("gemini_frontmost")
         and (
             not probe.get("available")
             or (not probe.get("sidebar_open") and not probe.get("view_matches_target"))
+            or stalled_unflagged_row
         )
     )
     if needs_bg_peek:
-        det = _inspect_job_attention_details(meta, respect_foreground_user=True, only_if_needs_attention=True)
+        det = _inspect_job_attention_details(
+            meta,
+            respect_foreground_user=True,
+            only_if_needs_attention=not stalled_unflagged_row,
+        )
         if det.get("needs_attention"):
             return (
                 _finalize_needs_attention_payload(
