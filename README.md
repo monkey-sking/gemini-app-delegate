@@ -239,6 +239,12 @@ You can also install the bundled Agent Skill from [`skills/gemini-app-delegate/S
 - **Local-only config & state**: User overrides live in `~/.config/gemini-app-delegate/accounts.json` and runtime quota/folder/in-flight state lives in `~/.cache/gemini-app-delegate/` (never inside your git repositories).
 - **Disclaimer**: This is an unofficial local macOS Accessibility bridge intended for personal single-user productivity with your own installed `Gemini.app`. It never extracts OAuth tokens, scrapes cookies, or bypasses sandboxes. Please respect Google's Terms of Service and avoid abusive high-frequency automation.
 
+## Built by ProcessZero
+
+Open-source development is funded by our local-first, one-time-purchase macOS & iOS apps at [ProcessZero Studio](https://www.7caifei.com/?utm_source=github&utm_medium=readme&utm_campaign=gemini_app_delegate):
+- **[Aether](https://aether.7caifei.com/?utm_source=github&utm_medium=readme&utm_campaign=gemini_app_delegate)** — 100% offline macOS voice dictation, spoken app shortcuts & AirPods head-tracked cursor.
+- **[Aion](https://aion.7caifei.com/?utm_source=github&utm_medium=readme&utm_campaign=gemini_app_delegate)** — Context-aware macOS auto-quit manager that protects active downloads, calls & local AI agents.
+
 ## License
 
 [MIT](LICENSE)
